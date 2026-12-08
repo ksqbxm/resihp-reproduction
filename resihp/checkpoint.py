@@ -61,13 +61,28 @@ def _clone(value):
     return value.detach().clone() if torch.is_tensor(value) else value
 
 
+def _device_rng_state():
+    """This process's GPU RNG state, and only its own.
+
+    ``get_rng_state_all`` walks every visible device, and touching a device creates a
+    context on it. With one process per card and eight cards to a node that is
+    sixty-four contexts per node instead of eight -- hundreds of megabytes of device
+    memory, and a slow start, spent carrying seven RNG states no rank in this process
+    will ever draw from. A rank owns exactly one device
+    (:func:`resihp.train._select_device`), so one state is the whole of what it has.
+
+    Still a list, because that is what the payload and its digest already describe.
+    """
+    return [torch.cuda.get_rng_state()] if torch.cuda.is_available() else None
+
+
 def _build_payload(run: ReferenceRun, plan_version: int) -> dict:
     params = {name: param.detach().clone() for name, param in run.model.logical_state_dict().items()}
     optim = {
         run.name_by_param[param]: {key: _clone(state[key]) for key in _OPTIM_STATES}
         for param, state in run.optimizer.state.items()
     }
-    cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    cuda_rng = _device_rng_state()
     return {
         "format_version": _FORMAT_VERSION,
         "completed_steps": run.cursor,
@@ -215,7 +230,7 @@ def _restore(payload: dict, run: ReferenceRun) -> None:
         run.optimizer.state[param_by_name[name]] = {key: _clone(state[key]) for key in _OPTIM_STATES}
     torch.set_rng_state(payload["cpu_rng_state"])
     if payload["cuda_rng_state"] is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(payload["cuda_rng_state"])
+        torch.cuda.set_rng_state(payload["cuda_rng_state"][0])
     run.cursor = payload["completed_steps"]
 
 

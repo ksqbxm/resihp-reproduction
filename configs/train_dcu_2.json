@@ -1,0 +1,13 @@
+{
+  "model_dim": 512,
+  "num_layers": 16,
+  "num_heads": 8,
+  "batch_size": 16,
+  "micro_batch_size": 2,
+  "seed": 1234,
+  "tp": 2,
+  "pp": 1,
+  "dp": 1,
+  "iterations": 8,
+  "memory_budget_bytes": null
+}

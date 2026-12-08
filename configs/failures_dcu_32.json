@@ -1,0 +1,20 @@
+{
+  "events": [
+    {
+      "after_iteration": 2,
+      "failed_rank": 1
+    },
+    {
+      "after_iteration": 3,
+      "failed_rank": 9
+    },
+    {
+      "after_iteration": 4,
+      "failed_rank": 17
+    },
+    {
+      "after_iteration": 5,
+      "failed_rank": 25
+    }
+  ]
+}

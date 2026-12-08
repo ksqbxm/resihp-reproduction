@@ -163,12 +163,17 @@ class Supervisor:
             time.sleep(POLL_SECONDS)
 
     def kill_all(self) -> None:
-        """Last resort for a stuck run: nothing here is part of the failure model."""
-        import os
-        import signal
+        """Last resort for a stuck run: nothing here is part of the failure model.
 
+        Asking the child to kill itself rather than signalling its pid is what lets the
+        same supervisor drive a rank on another node: ``Popen.kill`` and
+        ``Process.kill`` both send ``SIGKILL``, and
+        :class:`resihp.cluster.RemoteProcess` forwards the request to the agent that is
+        the real parent. A remote pid would mean nothing here, and one that happened to
+        match a local process would be signalled by mistake.
+        """
         for rank in self.alive:
             try:
-                os.kill(self._children[rank].pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+                self._children[rank].kill()
+            except (ProcessLookupError, PermissionError, OSError):
                 pass

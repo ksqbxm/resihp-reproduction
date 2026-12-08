@@ -28,6 +28,7 @@ memory gate on for a launched run. Left ``null``, no artificial ceiling applies.
 import argparse
 import json
 import os
+import socket
 from pathlib import Path
 
 from .config import load_config
@@ -37,7 +38,9 @@ from .config import load_config
 VOCAB_SIZE = 256
 SEQUENCE_LENGTH = 16
 #: The single canonical checkpoint every rank shares (plan 3.6: exactly one file).
-CHECKPOINT_PATH = Path("checkpoint.pt")
+#: Across nodes that one file has to sit where every rank can read it, so where it sits
+#: is settable. It is still exactly one file, and still the same one for every rank.
+CHECKPOINT_PATH = Path(os.environ.get("RESIHP_CHECKPOINT_PATH", "checkpoint.pt"))
 
 
 def parse_args(argv=None):
@@ -55,6 +58,44 @@ def _select_device():
         return torch.device("cpu")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
     return torch.device("cuda", torch.cuda.current_device())
+
+
+def runtime_identity() -> dict:
+    """What this rank actually ran on, recorded in the line the run is judged from.
+
+    Every field is best effort: a build that cannot answer one of these questions gets
+    ``null`` for it rather than failing a run that is otherwise complete.
+
+    ``cuda`` falls back to ``torch.version.hip``, which is how a ROCm/HIP build names
+    its toolkit while still presenting the ``torch.cuda`` interface -- which is why
+    ``device`` stays ``"cuda"`` on one: that names the interface the build provides,
+    not the silicon underneath. ``hip`` is reported separately so the two can be told
+    apart from the record alone.
+
+    ``container_check_skipped`` reports whether ``RESIHP_SKIP_CONTAINER_CHECK`` was set.
+    Nothing in this project validates a container or a toolchain version, so the switch
+    turns nothing off; the field is here so a report can say that plainly instead of
+    leaving a reader to wonder what a run did or did not check.
+    """
+    import torch
+
+    def attempt(read):
+        try:
+            return read()
+        except Exception:
+            return None
+
+    return {
+        "torch": attempt(lambda: torch.__version__),
+        "cuda": attempt(lambda: torch.version.cuda or torch.version.hip),
+        "hip": attempt(lambda: torch.version.hip),
+        "device_count": attempt(torch.cuda.device_count),
+        "local_rank": os.environ.get("LOCAL_RANK"),
+        "node": attempt(socket.gethostname),
+        "default_dtype": attempt(lambda: str(torch.get_default_dtype())),
+        "matmul_precision": attempt(torch.get_float32_matmul_precision),
+        "container_check_skipped": os.environ.get("RESIHP_SKIP_CONTAINER_CHECK") == "1",
+    }
 
 
 def fail_stop(schedule, rank: int, iteration: int) -> None:
@@ -163,6 +204,7 @@ def run_distributed(loaded):
                     "rank": control.rank,
                     "device": device.type,
                     "training_backend": control.training_backend,
+                    "runtime": runtime_identity(),
                     "trained_iterations": trained,
                     "plan_versions": versions,
                     "plan_digests": digests,

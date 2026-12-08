@@ -1,0 +1,8 @@
+{
+  "events": [
+    {
+      "after_iteration": 2,
+      "failed_rank": 1
+    }
+  ]
+}

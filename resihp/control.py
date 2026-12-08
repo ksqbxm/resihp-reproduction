@@ -70,6 +70,30 @@ _DIGEST_STOP = {"plan": "plan_disagreement", "state": "state_mismatch"}
 #: raised error instead of a job that hangs forever.
 GROUP_TIMEOUT = timedelta(seconds=300)
 
+#: Set to ``0`` to skip the post-build communicator warm-up, so that what it is worth
+#: can be measured rather than argued about (:meth:`ControlPlane._warm_up_groups`).
+WARMUP_ENV = "RESIHP_GROUP_WARMUP"
+#: Set to ``1`` to hand ``init_process_group`` a ``device_id``. Off by default, and the
+#: default is the contract -- see :func:`_device_id`.
+DEVICE_ID_ENV = "RESIHP_PG_DEVICE_ID"
+
+
+def _device_id() -> dict:
+    """The ``device_id`` keyword for ``init_process_group`` -- by default, none at all.
+
+    Giving it one makes torch initialize the default group's communicator eagerly, and
+    ``new_group`` under an eagerly initialized parent is built by *splitting* that
+    parent's communicator rather than by a full init. The world group here is Gloo, so
+    no split is possible and every training group is built from scratch -- which is the
+    behaviour this run wants and the one every backend implements the same way. The
+    switch exists so the assumption can be tested on real hardware, not to be turned on.
+    """
+    if os.environ.get(DEVICE_ID_ENV) != "1":
+        return {}
+    import torch
+
+    return {"device_id": torch.device("cuda", int(os.environ.get("LOCAL_RANK", 0)))}
+
 
 @dataclass(frozen=True)
 class StopReason:
@@ -206,6 +230,7 @@ class ControlPlane:
             rank=self.torch_rank(self.rank),
             world_size=self.world_size,
             timeout=GROUP_TIMEOUT,
+            **_device_id(),
         )
         self.world_group = dist.group.WORLD
 
@@ -268,9 +293,54 @@ class ControlPlane:
         self.tp_group = tp_group
         self.boundary_groups = boundaries
         self.executor_group = executors if self.is_training_rank(plan) else None
+        self._warm_up_groups()
+
+    def _warm_up_groups(self) -> None:
+        """Create this rank's training communicators now, in the order they were built.
+
+        A NCCL/RCCL communicator is created on a group's *first* collective, and
+        creating one is itself collective -- every member has to arrive. For the TP and
+        executor groups that happens by itself: their first collective is an
+        ``all_reduce`` or an ``all_gather_object`` every member issues at the same point
+        of the iteration. The boundary groups are the exception this method exists for.
+        Their first collective is the pipeline's ``batch_isend_irecv``
+        (:meth:`resihp.parallel.pp.PipelineRuntime._exchange`), which the upstream stage
+        issues as sends and the downstream stage as receives -- from different lines of
+        the schedule, at different micro-batches. Nothing in between touches the group:
+        step 7's recovery runs entirely on the Gloo world group. So the communicator
+        would be built inside a batched P2P call with the two halves of the hop arriving
+        far apart, which is the shape that hangs.
+
+        One one-element ``all_reduce`` per group settles it, and costs one small
+        collective per group per plan version.
+
+        The order is the order the groups were created in -- stages by ``(replica_id,
+        stage_id)``, then hops sorted, then the executors -- which is one total order
+        every rank agrees on. Each rank warms only the groups it belongs to, and a
+        subsequence of a single total order cannot close a cycle, so this cannot
+        deadlock on itself.
+        """
+        import torch
+        import torch.distributed as dist
+
+        if self.training_backend != "nccl" or os.environ.get(WARMUP_ENV) == "0":
+            return
+        device = torch.device("cuda", torch.cuda.current_device())
+        for group in (self.tp_group, *self.boundary_groups.values(), self.executor_group):
+            if group is None:
+                continue
+            dist.all_reduce(torch.zeros(1, device=device), group=group)
+            torch.cuda.synchronize(device)
 
     def _new_group(self, plan_ranks):
-        """One training group, named by plan ranks and built from this epoch's torch ranks."""
+        """One training group, named by plan ranks and built from this epoch's torch ranks.
+
+        Always ``new_group``, never ``split_group``: the parent is the Gloo world group,
+        so there is no NCCL communicator to split from and every training group is built
+        by a full init. That is a property to keep, not an oversight to tidy away -- do
+        not turn these into splits, and do not make the parent eager by giving
+        ``init_process_group`` a ``device_id`` (:func:`_device_id`).
+        """
         import torch.distributed as dist
 
         return dist.new_group(

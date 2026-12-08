@@ -1574,3 +1574,111 @@ P14（`test_fault_sequence_cuda_nccl` 没适配 partial account）。中间还�
   `build_plan` / `choose_tp` / `owner_ranges` / `reference.adamw` / `reference.next_token_loss` /
   `checkpoint.install_anchor` / `validate.py`，并写明 `config.py`、`checkpoint.py` 里那两条
   整数校验是**有意**不并的（异常类型属于各自模块的对外契约）。
+
+## P16 多机 DCU baseline 改造（分支 `feat/dcu-multinode`，2026-12-08）
+
+目标机从单机 8 卡 NVIDIA 换到 Slurm + 海光 HCU 集群（每节点 8 卡、共享盘
+`/public/home/qianyj1`），要在 32 / 64 卡上打通训练 + 故障恢复主路径，同时不破坏既有回归。
+
+### 扫描结论：预想的五类阻塞点，三类是空的
+
+全仓 54 个 tracked 文件两轮扫描，结果与预期出入很大：
+
+- **硬编码容器/版本校验：不存在。** 没有 Dockerfile / requirements.txt / pyproject.toml /
+  conftest.py；容器与版本契约只写在 `docs/*.md` 的散文里，没有任何可执行校验。
+  `resihp/verify.py` 只验数值契约，`resihp/validate.py` 只验整数参数，都不碰环境。
+- **NVIDIA/CUDA 专属依赖：不存在。** 全仓 0 处 `torch.version.cuda`、`torch.cuda.nccl`、
+  `nvidia-smi`、`pynvml`、`transformer_engine`、`get_device_capability`、`CUDA_VISIBLE_DEVICES`。
+  仅有的 `torch.cuda.*` 都是 HIP 别名能直接接的接口。
+- **float64：0 处。** 配置里根本没有 dtype 字段，`config.py:95-97` 还会拒绝未知字段，
+  FP32 是设计不变量 —— "大规模不用 float64" 无需任何改动即成立。
+- **真正的主战场是单机架构假设**，外加一处通信雷区和一处显存问题。
+
+被改掉的具体位置：
+
+| 位置 | 问题 | 本轮处理 |
+|---|---|---|
+| `launch.py` LOCAL_RANK | 全局 rank 直接当本机卡号，rank≥8 绑 `cuda:8` 必崩 | `rank % local_world_size`，`RESIHP_LOCAL_WORLD_SIZE` 未设时与原行为逐字节等价 |
+| `membership.py` `Supervisor(host="127.0.0.1")` | store 绑 loopback，`launch.py` 从不覆盖 | 不改默认值；多机路径显式传 `host=HEAD_IP, port=PORT`（`host`/`port` 本来就是现成关键字参数） |
+| `membership.py` `_reap` 用 `Popen.poll()` | 要求控制器是每个 rank 的父进程 | 新增 `cluster.RemoteProcess`，`poll()` 与 `Popen.poll()` 同语义，`Supervisor` **一行未改** |
+| `membership.py` `kill_all` 用 `os.kill(child.pid, …)` | 远端 pid 会误杀本机同号进程 | 改 `child.kill()`；`Popen` / `Process` / `RemoteProcess` 三者通用，单机语义不变 |
+| `pp.py:239` `batch_isend_irecv` | hop 组建好后恢复期全走 gloo 世界组，它的**第一次** collective 就是 batched P2P，上下游从不同代码行、不同流水级进入 → RCCL 懒初始化挂死 | `control._warm_up_groups()`：按建组全序对本 rank 所属组各做一次 1 元素 `all_reduce` + `synchronize` |
+| `checkpoint.py:70/217` `get/set_rng_state_all` | 遍历所有可见设备 → 每进程在 8 张卡上各建一个 HIP context，**64 个/节点** | 只取/只恢复当前设备；payload 仍是单元素列表，摘要结构不变，`_FORMAT_VERSION` 不升 |
+
+**结构上已免疫 `ncclCommSplit`**：默认 PG 永远是 gloo，`new_group(backend="nccl")` 没有父
+通信器可 split，只能走完整 init。这条性质已写成注释钉在 `control._new_group` 上，
+并写明禁止 `split_group`、禁止默认传 `device_id`。全仓 `split_group` / `FileStore` 本来就是 0 处。
+
+### 多机控制面的取舍：不引入第二套协议
+
+原架构的控制面**不是** `Pipe`，而是已经跨进程的 `TCPStore`（`membership.py` 的 `boundary/*`
+键 + env 传递）。所以"按帧 TCP 中继"是不必要的：把 agent 的存活上报放进同一个 store，
+就能完全复用现有恢复协议。`resihp/cluster.py` = 每节点 agent + node0 控制器 +
+`RemoteProcess` 代理，三者共 ~230 行，`membership.Supervisor` 零改动。
+
+rank 按 **node-major** 排布（`rank = node_id*8 + local_rank`）：`plan.py` 的布局约定让每个
+`(replica, stage)` 占一段连续 rank，所以 tp≤8 时 TP 组自然落在节点内，只有流水线边界跨节点走 IB。
+
+### 验证
+
+离线（纯函数，不需要卡）：5 档配置全部过 `build_plan`，3–4 次连续 fail-stop 后仍可行，
+每次重规划都产出**不同的 digest**：
+
+| 配置 | tp×pp×dp | hop 数 | 每版本 `new_group` | 被杀 rank 所在节点 |
+|---|---|---|---|---|
+| `train_dcu_2.json` | 2×1×1 | 0 | 2 | [0] |
+| `train_dcu_8.json` | 2×2×2 | 1 | 5 | [0] |
+| `train_dcu_16.json` | 2×4×2 | 6 | 15 | [0,1] |
+| `train_dcu_32.json` | 2×4×4 | 12 | 29 | [0,1,2,3] |
+| `train_dcu_64.json` | 2×8×4 | 28 | 61 | [0,2,4,6] |
+
+本机（Windows CPU）：`python -m pytest -q` 改动前后都是 **24 failed / 188 passed /
+37 skipped**，失败集合逐条相同。那 24 条全是本机 torch 2.14 CPU 构建没编 libuv、
+`TCPStore` 起不来导致的，**与本轮改动无关**，Linux 镜像上不存在；37 skipped 是没有 GPU。
+
+本机还实跑了两条新路径（用 `sitecustomize` 绕开 libuv，生产代码未动）：
+
+- `resihp.cluster` 控制器 + agent 跑 2 rank CPU：两 rank 各训 2 轮、plan digest 一致、
+  `LOCAL_RANK` 分别是 0 和 1（证明 agent 的本机卡号分配正确）、checkpoint 落在可设置路径上，
+  控制器打印的 `{"launch": …}` 与单机启动器**同格式**。
+- 同一配置走 `resihp.launch` 单机路径，plan digest 与上面**逐字节相同** —— 同一个纯函数
+  计划器，换启动器不该换计划。设 `RESIHP_LOCAL_WORLD_SIZE=1` 后两 rank 的 `LOCAL_RANK` 都变成 0。
+- `RemoteProcess` 的 poll/缓存/kill 转发、`node_ranks` 的 node-major 切分、`summarize` 的
+  判定口径，各自直接断言过。
+
+### 待目标机执行的阶梯
+
+```bash
+python3 -m pytest -q tests/test_reference.py::test_cuda_and_cpu_agree_at_float32 -v   # 第 0 级
+python3 -m resihp.launch --config configs/train_dcu_2.json --failures configs/failures_dcu_2.json
+python3 -m pytest -q                                                                  # 8 卡，期望 0 skipped
+bash scripts/launch_dcu.sh --scale 16 --jobid $JOBID --nodelist $NODELIST --nodes 2
+bash scripts/launch_dcu.sh --scale 32 --jobid $JOBID --nodelist $NODELIST --nodes 4
+bash scripts/launch_dcu.sh --scale 64 --jobid $JOBID --nodelist $NODELIST --nodes 8
+```
+
+第 0 级是**最该先跑的一条**：A2 的容差带（`verify.py:64-65` 的 `RTOL=1e-4`/`ATOL=1e-5`）和
+`test_reference.py:156` 的 `1e-6 * scale` 都是在 NVIDIA kernel 上标定的，这条直接测 DCU 的
+FP32 GEMM 与 CPU 是否一致。它炸了先查 hipBLASLt 的降精度路径，**不要先去调容差**。
+
+### 已知限制（有意不在本轮处理）
+
+1. **整节点宕机不走恢复路径。** agent 自己死了就不会上报退出码，控制器走
+   `Supervisor.serve` 的 timeout 分支 → `kill_all` → 非零退出：响亮失败，不静默挂死。
+   现有故障表里也没有节点级故障。（顺带：节点存活探测的自然措辞 `heartbeat` 正好是
+   `test_no_banned_constructs` 的禁词。）
+2. **checkpoint 在共享盘上的可见性。** 写读之间除世界组 collective 外没有显式屏障。NFS
+   若喂回旧内容，要么 `torch.load` 失败 → `checkpoint_unusable`，要么被 step 8 的 state
+   digest 比对抓成 `state_mismatch`。两条都是响亮失败。32/64 卡上真看到这两个 stop code，
+   第一嫌疑是这里而不是算法。
+3. **`destroy_process_group` 对已死对端。** 单机 NCCL 已验证；RCCL 上若在 `dissolve_world`
+   挂住，备选方案见 P11 结尾（`_abort_process_group`）。
+4. **`tests/test_fault_sequences.py:307` 用私有 API** `distributed_c10d._world.pg_map`，
+   PyTorch 2.13 / DTK 26.10 上可能失效。按约定不动外围回归脚本，真炸了先如实报告。
+
+### 改测试前必读（本轮新增的一条）
+
+`tests/test_acceptance.py::test_no_banned_constructs` 用 `re.IGNORECASE` 扫
+`resihp/**/*.py` + `configs/*.json` + 根目录 `*.py`。写新代码时会被自然措辞撞上的禁词：
+`heartbeat`、`\bspeed`、`slower`、`slowdown`、`nvidia.?smi`、`detector`、`standby`、
+`\blegacy`、`\bdeprecated`、`backward.?compat`、`\bpi\b`。`scripts/*.sh` 不在扫描范围内。
