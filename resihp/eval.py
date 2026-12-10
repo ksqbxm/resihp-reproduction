@@ -7,7 +7,7 @@ import math
 import os
 import subprocess
 import sys
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 
 from .config import TrainConfig, _parse_failures, _parse_train
@@ -87,9 +87,10 @@ def workload(spec):
     compare("SOFT schema version", SCHEMA_VERSION, spec["schema_version"])
     name, world = spec["model_name"], spec["world_size"]
     l, h, f, a, tp = MODELS[name]
+    tp, pp = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}[name] if world == 256 else (tp, 4)
     m = dict(layers=l, hidden=h, ffn=f, heads=a, groups=8, kv=128)
-    compare("initial model layout", dict(m, tp=tp, pp=4), spec["model"])
-    gbs = 16 * world // (tp * 4)
+    compare("initial model layout", dict(m, tp=tp, pp=pp), spec["model"])
+    gbs = 16 * world // (tp * pp)
     contract = dict(
         model=m,
         model_name=name,
@@ -140,7 +141,7 @@ def workload(spec):
     if spec["recompute"] is not (name != "8b"):
         raise ValueError("unexpected recompute")
     compare("method", "soft", spec["method"])
-    if world not in (64, 128):
+    if world not in (64, 128, 256):
         raise ValueError("unexpected world size")
     fixed = {
         "single_gpu": [13],
@@ -208,10 +209,10 @@ def effective_model(c, eod_mask_loss):
     return {k: str(v) for k, v in fields.items()}
 
 
-def translate(spec, cache, evidence, effective):
+def translate(spec, cache, evidence, effective, layout):
     contract = workload(spec)
-    name, world = spec["model_name"], spec["world_size"]
-    l, h, f, a, tp = MODELS[name]
+    l, h, f, a, _ = MODELS[spec["model_name"]]
+    compare("parallel identity", topology(spec, layout["tp"], layout["pp"]), layout)
     gbs = contract["gbs"]
     em = evidence["effective_model"]
     fixed = dict(
@@ -244,9 +245,9 @@ def translate(spec, cache, evidence, effective):
         gbs,
         1,
         spec["seed"],
-        tp,
-        4,
-        world // (tp * 4),
+        layout["tp"],
+        layout["pp"],
+        layout["dp"],
         spec["train_iters"],
         model_family="qwen3",
         ffn=f,
@@ -260,7 +261,7 @@ def translate(spec, cache, evidence, effective):
         cache=str(cache),
         per_token_loss=effective["calculate_per_token_loss"],
         scaled_init=effective["scaled_init"],
-        config_id=digest([contract, effective, evidence, tp, 4]),
+        config_id=digest([contract, effective, evidence, layout]),
     )
     _parse_train(asdict(c))
     compare("effective_model", effective_model(c, effective["eod_mask_loss"]), em)
@@ -290,6 +291,7 @@ def generate(args):
     runs = []
     for path in manifest["runs"]:
         spec = read(path)
+        compare("world_size", args.world_size, spec["world_size"])
         if spec["method"] != "soft" or any(
             value and spec[key] != value
             for key, value in (
@@ -301,7 +303,6 @@ def generate(args):
             continue
         workload(spec)
         check_environment(spec)
-        compare("world_size", args.world_size, spec["world_size"])
         stem = f"resihp-{spec['model_name']}-{spec['case_id']}-r{int(spec['repeat_id'])}"
         layout = topology(spec, args.tp, args.pp)
         if (layout["tp"], layout["pp"]) != (spec["model"]["tp"], spec["model"]["pp"]):
@@ -369,17 +370,7 @@ def prepare(run, verify):
     cache = Path(meta["cache"]) if meta["cache"] else ref / "data_cache/samples.json"
     ev = read(ref / "evidence.json")
     effective = read(meta["effective"] or ref / "effective.json")
-    c, contract, failures = translate(spec, cache, ev, effective)
-    layout = meta["parallel_identity"]
-    compare("parallel identity", topology(spec, layout["tp"], layout["pp"]), layout)
-    c = replace(
-        c,
-        tp=layout["tp"],
-        pp=layout["pp"],
-        dp=layout["dp"],
-        config_id=digest([c.config_id, layout]),
-    )
-    _parse_train(asdict(c))
+    c, contract, failures = translate(spec, cache, ev, effective, meta["parallel_identity"])
     from .sample_cache import Samples, file_hash, witness
 
     data = Samples(c, verify=verify)
@@ -516,7 +507,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     gen = commands.add_parser("generate")
-    gen.add_argument("--world-size", type=int, choices=(64, 128), default=128)
+    gen.add_argument("--world-size", type=int, choices=(64, 128, 256), default=128)
     gen.add_argument("--soft-manifest", required=True)
     gen.add_argument("--output-dir", required=True)
     gen.add_argument("--model", choices=MODELS)

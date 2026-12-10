@@ -103,14 +103,14 @@ def test_matrix_bind():
     from resihp.config import ConfigError, _parse_failures
 
     s, ev, eff = reference()
-    c, contract, schedule = translate(s, "cache.json", ev, eff)
+    c, contract, schedule = translate(s, "cache.json", ev, eff, topology(s))
     assert c.world_size == 64 and c.batch_size == s["gbs"]
     assert contract == s["contract"] and schedule["events"][0]["failed_ranks"] == [13]
     with pytest.raises(ConfigError, match="failed_rank"):
         _parse_failures({"events": [{"after_iteration": 30, "failed_rank": 13}]}, c)
     eff["exp_avg_dtype"] = "bf16"
     with pytest.raises(ValueError, match="exp_avg_dtype"):
-        translate(s, "cache.json", ev, eff)
+        translate(s, "cache.json", ev, eff, topology(s))
 
 
 def test_reject_old_semantics_and_wrong_fault():
@@ -221,6 +221,13 @@ def test_materialize_matches_sample_bytes_and_rejects_changed_reference(tmp_path
     measured = ref / "measurements/measurements.json"
     write(measured, dict(schema_version=3, status="ok", evidence_identity=identity))
     assert materialize(run, verify=False)["evidence_identity"] == identity
+    layout = topology(spec, tp=1, pp=8)
+    meta = read(run / "manifest.json")
+    write(run / "manifest.json", dict(meta, parallel_identity=layout))
+    materialize(run, verify=False)
+    direct, _, _ = translate(spec, cache / "samples.json", ev, eff, layout)
+    assert (direct.tp, direct.pp, direct.dp) == (1, 8, 8)
+    assert read(run / "configs/train.json") == asdict(direct)
     arguments = (run, run / "configs/train.json", run / "configs/faults.json", 64)
     validate(*arguments)
     identity["sample_anchors"]["0"] = "changed"
@@ -257,7 +264,7 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
         files[key] = dict(file=path.name, sha256=file_hash(path))
     cache = cache_dir / "samples.json"
     write(cache, dict(schema_version=1, seq_length=seq, seed=1234, split="98,1,1", arrays=files))
-    c, _, _ = translate(spec, cache, ev, eff)
+    c, _, _ = translate(spec, cache, ev, eff, topology(spec))
     write(cfg_dir / "train.json", asdict(c))
     write(cfg_dir / "soft-spec.json", spec)
     write(run / "manifest.json", dict(parallel_identity=topology(spec)))
@@ -429,7 +436,7 @@ def test_corrupt_phase_preserves_observations_and_marks_incomplete(tmp_path):
 
 
 @pytest.mark.skipif(not SOFT_CLI.exists(), reason="requires SOFT_REPO for live interoperability")
-@pytest.mark.parametrize("world", [64, 128])
+@pytest.mark.parametrize("world", [64, 128, 256])
 def test_live_soft_matrix_and_import(tmp_path, world):
     soft, base = tmp_path / "soft", tmp_path / "baseline"
 
@@ -455,7 +462,8 @@ def test_live_soft_matrix_and_import(tmp_path, world):
         main(["run", "--run-dir", str(run), "--jobid", "test", "--nodelist", "test", "--dry-run"])
         s = read(run / "configs/soft-spec.json")
         _, ev, eff = reference(s)
-        c, contract, _ = translate(s, "fixture", ev, eff)
+        c, contract, _ = translate(s, "fixture", ev, eff, topology(s))
+        assert (c.tp, c.pp, c.dp) == (s["model"]["tp"], s["model"]["pp"], s["gbs"] // 16)
         assert c.world_size == world and s["gbs"] == c.batch_size and contract == s["contract"]
         if s["model_name"] == "32b" and s["case_id"] == "no_fault" and s["repeat_id"] == 0:
             from collections import Counter
@@ -470,9 +478,8 @@ def test_live_soft_matrix_and_import(tmp_path, world):
                     assert len({r % (c.tp * c.pp) // c.tp for r in owners}) == 1
                     if len(owners) > 1:
                         calls.update(owners)
-            # 16 layers per PP stage, 11 parameters per layer, two endpoint
-            # parameters, plus one executor-wide scalar for clipping.
-            assert max(calls.values()) + 1 == 179
+            # 11 parameters per layer, two endpoint parameters and one scalar for clipping.
+            assert max(calls.values()) + 1 == (64 // c.pp) * 11 + 3
     for repeat, status in enumerate(("blocked", "ok", "aborted")):
         case = "continuous4" if status == "aborted" else "single_gpu"
         run = base / f"resihp-14b-{case}-r{repeat}"

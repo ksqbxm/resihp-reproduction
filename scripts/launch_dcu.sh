@@ -34,7 +34,7 @@ usage() {
     cat >&2 <<'USAGE'
 usage: launch_dcu.sh --scale {2|8|16|32|64} --jobid JOBID --nodelist NODELIST --nodes N
                      [--port 29500] [--timeout 1800] [--head-ip ADDR]
-       launch_dcu.sh --world-size {64|128} --config TRAIN --faults FAULTS
+       launch_dcu.sh --world-size {64|128|256} --config TRAIN --faults FAULTS
                      --output-dir RUN --jobid JOBID --nodelist NODELIST [--dry-run]
 env overrides: REPO_DIR RUN_ROOT RESIHP_IMAGE RESIHP_IFACE
                RESIHP_GROUP_WARMUP RESIHP_PG_DEVICE_ID RESIHP_SKIP_CONTAINER_CHECK
@@ -44,7 +44,7 @@ USAGE
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --world-size)      SCALE="$2"; [[ "$SCALE" == 64 || "$SCALE" == 128 ]] || usage; NODES=$((SCALE / 8)); E2E=1; shift 2 ;;
+        --world-size)      SCALE="$2"; [[ "$SCALE" == 64 || "$SCALE" == 128 || "$SCALE" == 256 ]] || usage; NODES=$((SCALE / 8)); E2E=1; shift 2 ;;
         --config)          export RESIHP_CONFIG="$2"; shift 2 ;;
         --faults|--failures) export RESIHP_FAULTS="$2"; shift 2 ;;
         --output-dir)      export RESIHP_RUN_DIR="$2"; shift 2 ;;
