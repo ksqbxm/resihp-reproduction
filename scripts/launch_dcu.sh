@@ -77,12 +77,17 @@ if [ "$PHASE" = "login" ]; then
         RUN_DIR=$(realpath -m "$RESIHP_RUN_DIR")
         REPO_REAL=$(realpath "$REPO_DIR")
         [[ "$RUN_DIR" != "$REPO_REAL" && "$RUN_DIR" != "$REPO_REAL/"* ]] || usage
+        probe=("${PYTHON:-python3}" "${SOFT_REPO:-$REPO_DIR/../SOFT}/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
         if [[ ${DRY:-0} == 1 ]]; then
+            "${probe[@]}" --dry-run
             echo "$NODES nodes x 8 workers; config=$CONFIG faults=$FAILURES output=$RUN_DIR image=$IMAGE"
             exit 0
         fi
-        [[ $(scontrol show hostnames "$NODELIST" | wc -l) -eq $NODES ]] || usage
         python3 -m resihp.eval_preflight "$RUN_DIR" "$CONFIG" "$FAILURES" "$SCALE"
+        if ! "${probe[@]}"; then
+            cp "$RUN_DIR/preflight/result.json" "$RUN_DIR/status.json"
+            exit 1
+        fi
     fi
     [ -f "$CONFIG" ] || { echo "no such config: $CONFIG" >&2; exit 2; }
     [ -f "$FAILURES" ] || { echo "no such failure schedule: $FAILURES" >&2; exit 2; }

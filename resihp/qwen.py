@@ -75,11 +75,13 @@ class QwenStage(nn.Module):
                 x.dtype
             ) * weight
 
+        sample = self.sample  # Stays fixed for delayed PP backward/recomputation.
+
         def drop(x, gid, role, shard=0):
             if not self.training or not c.dropout:
                 return x
             gen = torch.Generator(device=x.device).manual_seed(
-                seed_for(c.seed, self.sample, gid, role, shard)
+                seed_for(c.seed, sample, gid, role, shard)
             )
             mask = torch.rand(x.shape, device=x.device, generator=gen) >= c.dropout
             return x * mask / (1 - c.dropout)
@@ -105,7 +107,7 @@ class QwenStage(nn.Module):
             a, b = t.chunk(2, -1)
             return t * cos + torch.cat((-b, a), -1) * sin
 
-        for gid in self.layer_ids:
+        def block(x, gid):
             prefix = f"layers.{gid}."
             a = copy(norm(x, w(prefix + "attn_norm")))
             q, k, v = (
@@ -117,7 +119,7 @@ class QwenStage(nn.Module):
             q = rotate(norm(q, w(prefix + "attn.q_norm")))
             k = rotate(norm(k, w(prefix + "attn.k_norm")))
 
-            def core(q, k, v, layer=gid, sample=self.sample):
+            def core(q, k, v):
                 copies = c.num_heads // c.groups
                 logits = (q @ k.repeat_interleave(copies, 1).transpose(-2, -1)) / math.sqrt(c.kv)
                 mask = torch.ones((q.size(2), k.size(2)), device=q.device, dtype=torch.bool).triu(1)
@@ -125,7 +127,7 @@ class QwenStage(nn.Module):
                 values = v.repeat_interleave(copies, 1)
                 if self.training and c.dropout:
                     gen = torch.Generator(device=q.device).manual_seed(
-                        seed_for(c.seed, sample, layer, "attn", self.tp_rank)
+                        seed_for(c.seed, sample, gid, "attn", self.tp_rank)
                     )
                     prob = (
                         prob
@@ -134,12 +136,15 @@ class QwenStage(nn.Module):
                     )
                 return prob @ values
 
-            out = checkpoint(core, q, k, v, use_reentrant=False) if c.recompute else core(q, k, v)
+            out = core(q, k, v)
             out = out.transpose(1, 2).reshape(*x.shape[:2], -1)
             x = x + drop(reduce(F.linear(out, w(prefix + "attn.out_proj"))), gid, "residual1")
             a = copy(norm(x, w(prefix + "mlp_norm")))
             out = F.silu(F.linear(a, w(prefix + "mlp.gate"))) * F.linear(a, w(prefix + "mlp.up"))
-            x = x + drop(reduce(F.linear(out, w(prefix + "mlp.down"))), gid, "residual2")
+            return x + drop(reduce(F.linear(out, w(prefix + "mlp.down"))), gid, "residual2")
+
+        for gid in self.layer_ids:
+            x = checkpoint(block, x, gid, use_reentrant=False) if c.recompute and self.training else block(x, gid)
         if self.is_last:
             logits = F.linear(copy(norm(x, w("final_norm"))), w("lm_head"))
             return _GatherLastDim.apply(logits, self.group, self.tp_rank, self.tp_size)

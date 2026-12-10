@@ -1,19 +1,20 @@
 """Generate, launch and export ResiHP measurements paired with a SOFT matrix."""
 
 import argparse
-from dataclasses import asdict, replace
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import subprocess
+import sys
+from dataclasses import asdict, replace
+from pathlib import Path
 
 from .config import TrainConfig, _parse_failures, _parse_train
 from .qwen_layout import weights
 
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MODELS = {
     "8b": (36, 4096, 12288, 32, 4),
     "14b": (40, 5120, 17408, 40, 4),
@@ -101,7 +102,8 @@ def workload(spec):
         tokenizer=TOKENIZER,
         data_path=DATA,
         split="98,1,1",
-        recompute=spec["recompute"],
+        recompute=dict(granularity="full",method="uniform",num_layers=1) if name!="8b" else None,
+        steady_window=dict(skip=2,take_last=5,minimum=3) if spec["mode"]=="formal" else None,
         fault_trace_hash=digest(spec["faults"]),
         architecture=dict(
             position="rope",
@@ -128,13 +130,14 @@ def workload(spec):
             hidden_dropout=0.1,
             attention_dropout=0.1,
         ),
-        measurement_semantics="committed-batch-v2",
+        measurement_semantics="compact-committed-batch-v3",
     )
-    for k in sorted(set(contract) | set(spec["contract"])):
+    compare("contract fields", contract.keys(), spec["contract"].keys())
+    for k in contract:
         compare(k, contract.get(k), spec["contract"].get(k))
     compare("gbs", gbs, spec["gbs"])
     compare("image", IMAGE, spec["image"])
-    if spec["recompute"] and name != "32b":
+    if spec["recompute"] is not (name != "8b"):
         raise ValueError("unexpected recompute")
     compare("method", "soft", spec["method"])
     if world not in (64, 128):
@@ -150,9 +153,15 @@ def workload(spec):
         case in set(fixed) - {"single_gpu"} and name != "14b"
     ):
         raise ValueError("invalid scenario")
-    times = [30, 50, 70, 90] if spec["mode"] == "formal" else [3, 7, 11, 15]
+    times = [6, 14, 22, 30] if spec["mode"] == "formal" else [3, 7, 11, 15]
     expected_times = times if case == "continuous4" else [] if case == "no_fault" else times[:1]
     compare("fault boundaries", expected_times, [e["iteration"] for e in faults])
+    if spec["mode"] not in ("formal", "smoke"):
+        raise ValueError("unknown run mode")
+    formal = spec["mode"] == "formal"
+    compare("reference checkpoint interval", 4 if formal else 2, spec["checkpoint_interval"])
+    horizon = expected_times[-1] + (6 if formal else 11) if faults else (8 if formal else 20)
+    compare("training horizon", horizon, spec["train_iters"])
     used = set()
     for i, e in enumerate(faults):
         ranks = e["kill_ranks"]
@@ -170,6 +179,9 @@ def workload(spec):
 def effective_model(c, eod_mask_loss):
     fields = dict(
         num_layers=c.num_layers,
+        recompute_granularity="full" if c.recompute else None,
+        recompute_method="uniform" if c.recompute else None,
+        recompute_num_layers=1 if c.recompute else None,
         hidden_size=c.model_dim,
         ffn_hidden_size=c.ffn,
         num_attention_heads=c.num_heads,
@@ -458,6 +470,12 @@ def launch(args):
         checkpoint_interval=1,
     )
     if args.dry_run:
+        probe = Path(env.get("SOFT_REPO", ROOT.parent / "SOFT")) / "experiments/e2e_eval/preflight.py"
+        preview = subprocess.check_output(
+            [sys.executable, str(probe), args.jobid, args.nodelist, str(info["nodes"]), str(run), "--dry-run"],
+            text=True,
+        )
+        info["preflight_argv"] = json.loads(preview)
         info["faults"] = spec["faults"]
         info["contract"] = spec["contract"]
         info["input_status"] = (

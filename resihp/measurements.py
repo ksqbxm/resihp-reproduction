@@ -1,4 +1,4 @@
-"""Reconstruct verified Qwen commits and observed physical faults for SOFT v2."""
+"""Reconstruct verified Qwen commits and observed physical faults for SOFT v3."""
 
 import csv
 import json
@@ -11,8 +11,10 @@ from .eval import SCHEMA_VERSION, digest, read, workload, write
 from .sample_cache import Samples, committed_batch, witness
 
 
-def events_by_kind(run, issues):
+def events_by_kind(run, faults, issues):
     events = {}
+    phase_keys = set()
+    boundaries = {f["iteration"] for f in faults}
     required = {
         "commit": (
             "iteration",
@@ -50,6 +52,17 @@ def events_by_kind(run, issues):
                         raise ValueError("invalid event identity or fields")
                     if key in events and events[key] != e:
                         raise ValueError("conflicting events")
+                    if e["event"] == "recovery_phase" and key not in events:
+                        phase, iteration, duration = e["phase"], e["iteration"], e["duration_s"]
+                        if (phase not in ("decision", "world_rebuild", "plan_agreement", "training_groups",
+                                          "state_transfer_and_verify", "state_agreement")
+                                or type(iteration) is not int or iteration not in boundaries
+                                or type(duration) not in (float, int) or not math.isfinite(duration) or duration < 0):
+                            raise ValueError("invalid recovery_phase name, iteration or duration_s")
+                        phase_key = (e["rank"], iteration, phase)
+                        if phase_key in phase_keys:
+                            raise ValueError("duplicate recovery_phase")
+                        phase_keys.add(phase_key)
                     events[key] = e
                 except (KeyError, ValueError, TypeError) as exc:
                     issues.append(f"{path}:{line_no}: {exc}")
@@ -126,6 +139,7 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
                     iteration=i,
                     generation=gen,
                     commit_interval_s=wall,
+                    losses_by_rank={e["rank"]:e["loss"] for e in active if e["loss"] is not None},
                     compute_s=None if crossed_fault else wall - save,
                     save_s=save,
                     consumed_samples=i * spec["gbs"],
@@ -235,8 +249,8 @@ def export(run):
     workload(spec)
     info = read(run / "launch.json") if (run / "launch.json").exists() else {}
     outcome = read(run / "status.json") if (run / "status.json").exists() else {}
-    issues = []
-    events = events_by_kind(run, issues)
+    issues = list(outcome.get("issues", []))
+    events = events_by_kind(run, spec["faults"], issues)
     layouts = {}
     for e in events["placement"]:
         if layouts.setdefault(e["generation"], e)["layout_hash"] != e["layout_hash"]:
@@ -259,17 +273,38 @@ def export(run):
     aborted = bool(recs and recs[-1].get("aborted"))
     high = len(steps)
     bounds = [0] + [r["iteration"] for r in recs]
-    if not aborted:
+    if not aborted and high:
         bounds.append(high)
     stages = []
     for a, b in zip(bounds, bounds[1:]):
         ordinary = [s for s in steps if a < s["iteration"] <= b and s["compute_s"] is not None]
         window = (
-            ordinary[5:10] if len(ordinary) >= 10 else (ordinary if spec["mode"] == "smoke" else [])
+            (ordinary[5:10] if len(ordinary) >= 10 else ordinary) if spec["mode"] == "smoke" else ordinary[2:][-5:]
         )
+        if spec["mode"] == "formal" and len(window) < 3:
+            window = []
+        stage_idx = len(stages)
+        alive = spec["world_size"] - len({rank for r in recs[:stage_idx] for rank in r["failed_ranks"]})
+        members = list(range(spec["world_size"])) if stage_idx == 0 else recs[stage_idx - 1].get("active_ranks")
+        active = len(members) if members is not None else None
+        stage_steps = [s for s in steps if a < s["iteration"] <= b]
+        for s in stage_steps:
+            wall = s["commit_interval_s"]
+            s.update(
+                tokens_per_s=spec["gbs"] * spec["contract"]["seq_length"] / wall,
+                effective_tokens_per_s=s["new_effective_tokens"] / wall,
+                effective_tokens_per_s_alive_gpu=s["new_effective_tokens"] / wall / alive,
+            )
         stages.append(
             dict(
-                stage=len(stages),
+                stage=stage_idx,
+                initial_gpus=spec["world_size"],
+                alive_gpus=alive,
+                active_gpus=active,
+                gbs=spec["gbs"],
+                gbs_consistent=True if stage_steps else None,
+                gpu_retention_ratio=active / alive if active is not None and alive else None,
+                active_fraction_of_initial=active/spec["world_size"] if active is not None else None,
                 t_s=mean(s["compute_s"] for s in window) if window else None,
                 save_s=mean(s["save_s"] for s in window) if window else None,
                 effective_tokens_per_sample=mean(s["new_effective_tokens"] for s in window)
@@ -282,6 +317,31 @@ def export(run):
                 valid_steps=len(ordinary),
                 window_iterations=[s["iteration"] for s in window],
             )
+        )
+    for r in recs:
+        phases = {
+            e["phase"]: e["duration_s"]
+            for e in events["recovery_phase"]
+            if e["rank"] == 0 and e["iteration"] == r["iteration"]
+        }
+        comm = (
+            phases["world_rebuild"] + phases["training_groups"]
+            if {"world_rebuild", "training_groups"} <= phases.keys()
+            else None
+        )
+        r.update(
+            detection_s=None,
+            decision_s=phases.get("decision"),
+            comm_rebuild_s=comm,
+            state_transfer_s=phases.get("state_transfer_and_verify"),
+            restart_init_s=None,
+            rollback_loss_s=r.get("rollback_s"),
+            phases_disjoint=True,
+            phase_sources=dict(
+                decision_s="rank 0 plan",
+                comm_rebuild_s="rank 0 world rebuild plus training groups",
+                state_transfer_s="rank 0 transfer and verify",
+            ),
         )
     cleanup = {p.stem: p.read_text().strip() for p in run.glob("attempts/0/nodes/*.cleanup")}
     statuses = {e["status"] for e in errors} | {outcome.get("status")}
@@ -329,7 +389,7 @@ def export(run):
             issues.append("insufficient ordinary steps")
         status = "incomplete" if issues else ("aborted" if aborted else "ok")
     if aborted and status != "aborted":
-        # v2 reserves a terminal aborted record for a verified usable prefix.
+        # The contract reserves a terminal aborted record for a verified usable prefix.
         recs[-1].pop("aborted")
         recs[-1].pop("active_ranks")
     oom = next((e for e in errors if e["status"] == "oom"), None)
@@ -349,6 +409,7 @@ def export(run):
         evidence_identity=info.get("evidence_identity"),
         parallel_identity=read(run / "manifest.json")["parallel_identity"],
         stages=stages,
+        steps=steps,
         recoveries=recs,
         checkpoint_interval=1,
         progress_highwater=high,

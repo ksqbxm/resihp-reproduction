@@ -1705,3 +1705,10 @@ FP32 GEMM 与 CPU 是否一致。它炸了先查 hipBLASLt 的降精度路径，
 - 用相邻 SOFT 工作树的生成器验证了 64/128 卡各 36 个正式配置的 dry-run，并用其导入器验证了两种规模的 `ok`、`blocked` 和 `aborted` 合成记录。四次连续故障在第一次恢复中止时，有效进度停在第 30 步，只导出一次故障和一个阶段。32b 初始布局每 rank 每步最多调用 179 次优化器归约（含裁剪标量）。此数来自布局检查，尚无 DCU 通信耗时或吞吐实测。
 - 全量 `python -m pytest -q -rs --tb=line --disable-warnings` 共 214 项通过、38 项跳过、24 项失败。24 项都在 Windows PyTorch 2.14.0+cpu 创建 TCPStore 时遇到同一 libuv 错误；单独设置 `USE_LIBUV=0` 后直接创建该 Supervisor 也复现了错误。Python 编译、Ruff 未定义名称和未用导入检查、Git Bash 启动脚本语法及差异空白检查通过。
 - 最终专项回归 `python -m pytest -q -rs --tb=short tests/test_eval_contract.py tests/test_eval_supervisor.py tests/test_qwen_e2e.py` 共 26 项通过、1 项因缺少双 HIP 设备跳过。Gloo 多进程实测覆盖单 rank 的索引分块错误、各 rank 索引分别有效但摘要不同，以及故障后 TP1/TP2 混合布局连续两步与稠密参考模型的参数和 Adam 状态对照。
+
+
+## 2026-12-10 · 紧凑正式窗口
+
+14b、32b 使用完整 Transformer block 重算，按前向 microbatch 固定 dropout 种子，兼容流水线延迟反向。8b 关闭重算。导出各阶段实际卡数、每卡吞吐、各 rank 的实测 loss 及 rank 0 观测到的恢复分量，半模拟沿用 ResiHP 的逐步同步保存成本。
+
+正式矩阵读取 SOFT v3 合同，无故障、单故障、连续四次故障分别运行 8、12、36 步。每段跳过两个普通提交后取末尾 3–5 步，smoke 的原有窗口保持不变。启动 Docker 前在所有节点使用 SOFT 的裸 hy-smi 探测。显存或计算占用非零、缺卡或探测失败均阻止启动。原始表保留在外部运行目录。当前验证使用 CPU 和合成故障证据，尚无对应 DCU 真机吞吐或显存实测。

@@ -96,7 +96,8 @@ def estimate_memory(
         saved = tokens * (4*config.model_dim + (3*config.ffn + 2*config.kv*
                          (config.num_heads + config.groups))//tp_degree) * b
         live = stage_layers * in_flight_micro_batches
-        activations = live * saved + (1 if config.recompute else live) * score * (4+b)
+        activations = (live * tokens * config.model_dim * b + saved + score * (4+b)
+                       if config.recompute else live * (saved + score * (4+b)))
         if last:
             activations += in_flight_micro_batches * tokens * vocab_size * (4+b)
         return MemoryBreakdown(layer*b, boundary*b, persistent, persistent, persistent,

@@ -31,7 +31,7 @@ SOFT_CLI = (
     Path(os.environ.get("SOFT_REPO", Path(__file__).resolve().parents[2] / "SOFT"))
     / "experiments/e2e_eval/eval.py"
 )
-FIXTURE = Path(__file__).parent / "fixtures/soft_14b_single_v2.json"
+FIXTURE = Path(__file__).parent / "fixtures/soft_14b_single_v3.json"
 
 
 def reference(spec=None):
@@ -80,6 +80,9 @@ def reference(spec=None):
     )
     em = ev["effective_model"]
     em.update(
+        recompute_granularity="full" if spec["recompute"] else None,
+        recompute_method="uniform" if spec["recompute"] else None,
+        recompute_num_layers=1 if spec["recompute"] else None,
         eod_mask_loss=False,
         reset_position_ids=False,
         reset_attention_mask=False,
@@ -115,7 +118,7 @@ def test_reject_old_semantics_and_wrong_fault():
     s["schema_version"] = 1
     with pytest.raises(ValueError, match="schema version"):
         workload(s)
-    s["schema_version"] = 2
+    s["schema_version"] = 3
     s["faults"][0]["kill_ranks"] = [0, 13]
     with pytest.raises(ValueError, match="fault_trace_hash"):
         workload(s)
@@ -144,7 +147,7 @@ def test_missing_or_duplicate_evidence(tmp_path):
     events.write_text(json.dumps(e) + "\n" + json.dumps(e) + "\n")
     m = export(tmp_path)
     assert m["status"] == "oom" and len(m["errors"]) == 1
-    assert m["stages"][0]["t_s"] is None and m["checkpoint_interval"] == 1
+    assert m["stages"] == [] and m["checkpoint_interval"] == 1
     events.write_text(events.read_text() + "{")
     assert export(tmp_path)["issues"]
 
@@ -216,12 +219,12 @@ def test_materialize_matches_sample_bytes_and_rejects_changed_reference(tmp_path
     h = hashlib.sha256(b"".join(arrays[k][0].tobytes() for k in ("tokens", "labels", "loss_mask")))
     identity = dict(ev, sample_anchors={str(i): h.hexdigest() for i in range(8)})
     measured = ref / "measurements/measurements.json"
-    write(measured, dict(schema_version=2, status="ok", evidence_identity=identity))
+    write(measured, dict(schema_version=3, status="ok", evidence_identity=identity))
     assert materialize(run, verify=False)["evidence_identity"] == identity
     arguments = (run, run / "configs/train.json", run / "configs/faults.json", 64)
     validate(*arguments)
     identity["sample_anchors"]["0"] = "changed"
-    write(measured, dict(schema_version=2, status="ok", evidence_identity=identity))
+    write(measured, dict(schema_version=3, status="ok", evidence_identity=identity))
     with pytest.raises(ValueError, match="measured reference identity"):
         materialize(run, verify=False)
     (run / "attempts").mkdir()
@@ -399,11 +402,30 @@ def test_commit_interval_includes_host_overhead_and_excludes_fault(tmp_path):
     fake_commits(tmp_path, read(FIXTURE), host_overhead=4)
     result = export(tmp_path)
     assert result["status"] == "ok", result["issues"]
-    assert result["stages"][1]["window_iterations"] == [37, 38, 39, 40, 41]
+    assert result["stages"][1]["window_iterations"] == [10, 11, 12]
     for stage in result["stages"]:
         assert stage["t_s"] == 6.5 and stage["save_s"] == 3
     assert result["recoveries"][0]["net_s"] == 9
-    assert result["effective_tokens"] == 41 * 64 * 2047
+    assert result["effective_tokens"] == 12 * 64 * 2047
+    step = result["steps"][-1]
+    assert step["effective_tokens_per_s"] == pytest.approx(64 * 2047 / 9.5)
+
+
+def test_corrupt_phase_preserves_observations_and_marks_incomplete(tmp_path):
+    fake_commits(tmp_path, read(FIXTURE))
+    path = tmp_path / "attempts/0/events/rank-0.jsonl"
+    lines = path.read_text().splitlines()
+    event = dict(json.loads(lines[-1]), event="recovery_phase", iteration=6, phase="decision")
+    bad = [{}, {"duration_s": float("nan")}, {"duration_s": -1}, {"duration_s": 1, "phase": "other"},
+           {"duration_s": 1, "iteration": 9}, {"duration_s": 0.5}, {"duration_s": 0.25}]
+    with path.open("a") as stream:
+        for i, values in enumerate(bad, 1):
+            stream.write("\n" + json.dumps(dict(event, sequence=event["sequence"]+i, **values)))
+    m = export(tmp_path)
+    assert m["status"] == "incomplete" and m["progress_highwater"] == 12
+    assert m["recoveries"][0]["decision_s"] == 0.5
+    for i in (1, 2, 3, 4, 5, 7):
+        assert any(f"{path}:{len(lines)+i}:" in issue for issue in m["issues"])
 
 
 @pytest.mark.skipif(not SOFT_CLI.exists(), reason="requires SOFT_REPO for live interoperability")
@@ -460,16 +482,17 @@ def test_live_soft_matrix_and_import(tmp_path, world):
             write(
                 Path(s["output_dir"]) / "measurements/measurements.json",
                 dict(
-                    schema_version=2,
+                    schema_version=3,
                     status="ok",
                     evidence_identity=identity,
-                    **{k: s[k] for k in ("world_size", "model_name", "case_id", "mode")},
+                    **{k: s[k] for k in ("method", "world_size", "model_name", "case_id", "mode",
+                                         "repeat_id", "config_id", "contract")},
                 ),
             )
         result = export(run)
         assert result["status"] == status, result["issues"]
         if status == "blocked":
-            assert result["recoveries"] == []
+            assert result["recoveries"] == result["steps"] == result["stages"] == []
         if status == "aborted":
             assert len(s["faults"]) == 4 and len(result["recoveries"]) == len(result["stages"]) == 1
             assert result["progress_highwater"] == s["faults"][0]["iteration"]

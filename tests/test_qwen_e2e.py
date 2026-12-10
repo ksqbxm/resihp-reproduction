@@ -11,12 +11,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-
 from resihp.config import TrainConfig
 from resihp.plan import build_plan
 from resihp.qwen import QwenStage
 from resihp.qwen_layout import weights
-from resihp.qwen_state import Run, save, restore
+from resihp.qwen_state import Run, restore, save
 from resihp.sample_cache import Samples, file_hash
 
 
@@ -444,7 +443,37 @@ def test_initial_shards_reconstruct_the_same_weights(tmp_path, monkeypatch, degr
 
 def test_qwen_requires_one_sample_per_microbatch(tmp_path):
     from dataclasses import asdict
+
     from resihp.config import ConfigError, _parse_train
 
     with pytest.raises(ConfigError, match="micro_batch_size=1"):
         _parse_train(asdict(replace(cache(tmp_path), micro_batch_size=2)))
+
+
+def test_full_layer_recompute_with_delayed_backward(tmp_path, monkeypatch):
+    import resihp.qwen as qwen
+
+    c = replace(cache(tmp_path), dropout=0.2)
+    ids = torch.tensor([[1, 2, 3, 4]])
+    plain = QwenStage(c, range(2), True, True, None, "cpu", single=True)
+    full = QwenStage(replace(c, recompute=True), range(2), True, True, None, "cpu", single=True)
+    calls = []
+    orig = qwen.checkpoint
+
+    def check(fn, x, gid, **kwargs):
+        calls.append(gid)
+        return orig(fn, x, gid, **kwargs)
+
+    monkeypatch.setattr(qwen, "checkpoint", check)
+    for m in (plain, full):
+        m.sample = 13
+        y = m(tokens=ids)
+        m.sample = 29
+        y.sum().backward()
+        if m is plain:
+            expected = y.detach()
+        else:
+            torch.testing.assert_close(y, expected)
+    assert calls == [0, 1]
+    for a, b in zip(plain.parameters(), full.parameters()):
+        torch.testing.assert_close(a.grad,b.grad)

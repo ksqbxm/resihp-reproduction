@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "run_id": "soft-14b-single_gpu-r0",
   "method": "soft",
   "model_name": "14b",
@@ -22,16 +22,16 @@
   "faults": [
     {
       "event_id": 0,
-      "iteration": 30,
+      "iteration": 6,
       "kill_ranks": [
         13
       ]
     }
   ],
   "fault_seed": 1234,
-  "checkpoint_interval": 20,
-  "train_iters": 41,
-  "recompute": false,
+  "checkpoint_interval": 4,
+  "train_iters": 12,
+  "recompute": true,
   "image": "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146",
   "env": {
     "PYTHONUNBUFFERED": "1",
@@ -73,8 +73,17 @@
     "tokenizer": "/public/home/qianyj1/yuhui/models/Qwen3-8B",
     "data_path": "/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document",
     "split": "98,1,1",
-    "recompute": false,
-    "fault_trace_hash": "8aab43f4bd87460cd68ec0097a67e1863c4988b795a1cacfb9d6ba789934bb4a",
+    "recompute": {
+      "granularity": "full",
+      "method": "uniform",
+      "num_layers": 1
+    },
+    "steady_window": {
+      "skip": 2,
+      "take_last": 5,
+      "minimum": 3
+    },
+    "fault_trace_hash": "57cfcf98bcf090e87cb58e3deed85813c4c87fab52e57998afa57021790f8b8a",
     "architecture": {
       "position": "rope",
       "rotary_base": 1000000,
@@ -103,6 +112,7 @@
       "hidden_dropout": 0.1,
       "attention_dropout": 0.1
     },
-    "measurement_semantics": "committed-batch-v2"
-  }
+    "measurement_semantics": "compact-committed-batch-v3"
+  },
+  "config_id": "682cd3ecc367bc4019a0161836a9cd82e81acc2d5d4f1e1e994c9d8d3132bb94"
 }
