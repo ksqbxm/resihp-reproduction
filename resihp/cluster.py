@@ -174,12 +174,19 @@ def agent(
             for rank, child in list(running.items()):
                 code = child.poll()
                 if code is not None:
+                    if os.environ.get("RESIHP_RUN_DIR"):
+                        with (log_dir / f"exit-{rank}.json").open("w") as f:
+                            json.dump(dict(rank=rank, pid=child.pid, code=code), f)
                     store.set(EXIT_KEY.format(rank=rank), str(int(code)))
                     del running[rank]
                 elif store.check([KILL_KEY.format(rank=rank)]):
                     child.kill()
             time.sleep(membership.POLL_SECONDS)
     finally:
+        for child in children.values():
+            if child.poll() is None:
+                child.kill()
+                child.wait()
         for stream in streams.values():
             stream.close()
     return {rank: int(child.returncode) for rank, child in children.items()}
@@ -206,11 +213,17 @@ def controller(
     """
     loaded = load_config(config_path, failures_path)
     world_size = loaded.train.world_size
-    scheduled = sorted(event.failed_rank for event in loaded.failures)
+    scheduled = sorted(r for event in loaded.failures for r in event.failed_ranks)
 
     supervisor = Supervisor(range(world_size), host=host, port=port)
     for rank in range(world_size):
         supervisor.register(rank, RemoteProcess(supervisor.store, rank))
+    if loaded.train.model_family == "qwen3":
+        from .observe import ControllerClock
+        clock = ControllerClock(loaded.failures, loaded.train.iterations)
+        codes = supervisor.serve(timeout=timeout, clock=clock)
+        clock.events.write("exit_codes", codes=codes)
+        return codes, clock.targets
     return supervisor.serve(timeout=timeout), scheduled
 
 

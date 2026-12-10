@@ -29,6 +29,21 @@ class TrainConfig:
     #: nothing in this project reads the hardware.
     memory_budget_bytes: int | None = None
 
+    model_family: str = "tiny"
+    ffn: int = 0
+    groups: int = 0
+    kv: int = 0
+    vocab: int = 256
+    seq: int = 16
+    rms_eps: float = 1e-5
+    dtype: str = "float32"
+    recompute: bool = False
+    cache: str = ""
+    dropout: float = 0.1
+    per_token_loss: bool = False
+    scaled_init: bool = True
+    config_id: str = ""
+
     @property
     def world_size(self) -> int:
         return self.tp * self.pp * self.dp
@@ -38,6 +53,12 @@ class TrainConfig:
 class FailureEvent:
     after_iteration: int
     failed_rank: int
+    other_ranks: tuple[int, ...] = ()
+    event_id: int = 0
+
+    @property
+    def failed_ranks(self):
+        return (self.failed_rank, *self.other_ranks)
 
 
 @dataclass(frozen=True)
@@ -92,14 +113,31 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
     missing = _TRAIN_FIELDS - raw.keys()
     if missing:
         raise ConfigError(f"训练配置缺少字段: {sorted(missing)}")
-    unknown = raw.keys() - _TRAIN_FIELDS - _OPTIONAL_TRAIN_FIELDS
+    qwen = raw.get("model_family") == "qwen3"
+    extra = {"model_family", "ffn", "groups", "kv", "vocab", "seq", "rms_eps", "dtype",
+             "recompute", "cache", "dropout", "per_token_loss", "scaled_init", "config_id"} if qwen else set()
+    if extra - raw.keys():
+        raise ConfigError(f"missing Qwen3 fields: {sorted(extra - raw.keys())}")
+    unknown = raw.keys() - _TRAIN_FIELDS - _OPTIONAL_TRAIN_FIELDS - extra
     if unknown:
         raise ConfigError(f"训练配置包含未知字段: {sorted(unknown)}")
     values = {field: _positive_int(raw, field, "训练配置") for field in _TRAIN_FIELDS}
     values["memory_budget_bytes"] = _optional_positive_int(
         raw, "memory_budget_bytes", "训练配置"
     )
-    if values["model_dim"] % values["num_heads"]:
+    if qwen:
+        if values["micro_batch_size"] != 1:
+            raise ConfigError("Qwen3 requires micro_batch_size=1")
+        values.update({key: raw[key] for key in extra})
+        for key in ("ffn", "groups", "kv", "vocab", "seq"):
+            _positive_int(raw, key, "Qwen3")
+        if (raw["dtype"] not in ("float32", "bfloat16") or not raw["rms_eps"] > 0
+                or raw["kv"] % 2 or raw["num_heads"] % raw["groups"]
+                or any(raw[k] % raw["tp"] for k in ("groups", "ffn", "vocab"))
+                or raw["tp"] & (raw["tp"] - 1) or not 0 <= raw["dropout"] < 1
+                or any(type(raw[k]) is not bool for k in ("scaled_init", "recompute", "per_token_loss"))):
+            raise ConfigError("invalid Qwen3 dimensions, dtype or training options")
+    if not qwen and values["model_dim"] % values["num_heads"]:
         raise ConfigError("训练配置字段 model_dim 必须能被 num_heads 整除")
     if values["batch_size"] % values["micro_batch_size"]:
         raise ConfigError("训练配置字段 batch_size 必须能被 micro_batch_size 整除")
@@ -112,27 +150,32 @@ def _parse_failures(raw: dict[str, Any], train: TrainConfig) -> tuple[FailureEve
     events = []
     previous_iteration = 0
     seen_ranks = set()
+    qwen = train.model_family == "qwen3"
+    fields = {"after_iteration", "failed_ranks", "event_id"} if qwen else _EVENT_FIELDS
     for index, event in enumerate(raw["events"]):
         if not isinstance(event, dict):
             raise ConfigError(f"故障事件 {index} 必须是 JSON 对象")
-        unknown = event.keys() - _EVENT_FIELDS
+        unknown = event.keys() - fields
         if unknown:
             field = sorted(unknown)[0]
             raise ConfigError(f"故障事件包含禁止字段: {field}")
-        missing = _EVENT_FIELDS - event.keys()
+        missing = fields - event.keys()
         if missing:
             raise ConfigError(f"故障事件缺少字段: {sorted(missing)}")
         after_iteration = _positive_int(event, "after_iteration", "故障事件")
-        failed_rank = event["failed_rank"]
-        if type(failed_rank) is not int or not 0 <= failed_rank < train.world_size:
-            raise ConfigError(f"故障事件 failed_rank 越界: {failed_rank}")
+        ranks = event["failed_ranks"] if qwen else [event["failed_rank"]]
+        if not isinstance(ranks, list) or not ranks or any(
+                type(r) is not int or not 0 <= r < train.world_size for r in ranks):
+            raise ConfigError(f"invalid failed_ranks: {ranks}")
+        if len(set(ranks)) != len(ranks) or set(ranks) & seen_ranks:
+            raise ConfigError("duplicate failed_rank")
         if after_iteration <= previous_iteration:
-            raise ConfigError("故障事件 after_iteration 必须严格递增")
-        if failed_rank in seen_ranks:
-            raise ConfigError(f"故障事件 failed_rank 重复: {failed_rank}")
+            raise ConfigError("after_iteration must increase")
+        if qwen and (type(event["event_id"]) is not int or event["event_id"] != index):
+            raise ConfigError("event_id must match ordered trace")
         previous_iteration = after_iteration
-        seen_ranks.add(failed_rank)
-        events.append(FailureEvent(after_iteration, failed_rank))
+        seen_ranks.update(ranks)
+        events.append(FailureEvent(after_iteration, ranks[0], tuple(ranks[1:]), index))
     return tuple(events)
 
 

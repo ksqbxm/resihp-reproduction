@@ -11,7 +11,7 @@ Rank layout convention: ``rank = ((replica * PP + stage) * TP + tp_local)``, so
 each ``(replica, stage)`` owns a contiguous block of ``TP`` ranks.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from typing import Iterable
@@ -375,6 +375,7 @@ def build_plan(
                     config,
                     active_ranks=survivors,
                     min_degree=1,
+                    first=stage == old_active[0], last=stage == old_active[-1],
                     stage_layers=max(1, old_layers[stage]),
                     micro_batches=micro_batches,
                     sequence_length=sequence_length,
@@ -475,7 +476,8 @@ def build_plan(
         active_ranks=active_ranks,
         stages=tuple(stages),
         placements=assignment.placements,
-        state_routes=tuple(state_routes),
+        state_routes=tuple(replace(r, states=(*r.states, "master")) for r in state_routes)
+        if config.model_family == "qwen3" else tuple(state_routes),
     )
     assert_invariants(plan, previous=previous)
     return plan

@@ -59,7 +59,7 @@ def _validated_inputs(
 ) -> tuple[tuple[int, ...], int, int, int | None, _MemoryInputs | None]:
     min_degree = positive_int("min_degree", min_degree)
     ranks = unique_ranks("active_ranks", active_ranks)
-    if config.model_dim % config.num_heads:
+    if config.model_family == "tiny" and config.model_dim % config.num_heads:
         raise ValueError("model_dim must be divisible by num_heads")
 
     layers = config.num_layers // config.pp if stage_layers is None else stage_layers
@@ -100,6 +100,7 @@ def _feasible_degrees(
     micro_batches: int,
     vocab_size: int | None,
     memory_inputs: _MemoryInputs | None,
+    first: bool, last: bool,
 ) -> tuple[int, ...]:
     """Degrees a stage could actually be built at, ascending.
 
@@ -112,6 +113,8 @@ def _feasible_degrees(
     """
     result = []
     for degree in _powers_of_two_between(len(ranks), min_degree):
+        if config.model_family == "qwen3" and (config.groups % degree or config.ffn % degree):
+            continue
         if config.model_dim % degree or config.num_heads % degree:
             continue
         if vocab_size is not None and vocab_size % degree:
@@ -127,7 +130,7 @@ def _feasible_degrees(
             sequence_length=memory_inputs.sequence_length,
             vocab_size=vocab_size,
             memory_budget=memory_inputs.memory_budget,
-            in_flight_micro_batches=memory_inputs.in_flight_micro_batches,
+            in_flight_micro_batches=memory_inputs.in_flight_micro_batches, first=first, last=last,
         ):
             continue
         result.append(degree)
@@ -145,6 +148,7 @@ def choose_tp(
     vocab_size: int | None = None,
     memory_budget: int | None = None,
     in_flight_micro_batches: int | None = None,
+    first: bool = True, last: bool = True,
 ) -> TPChoice:
     """Choose the maximum eligible TP degree and its ascending stage-local members.
 
@@ -182,7 +186,7 @@ def choose_tp(
         stage_layers=layers,
         micro_batches=batches,
         vocab_size=vocab,
-        memory_inputs=memory_inputs,
+        memory_inputs=memory_inputs, first=first, last=last,
     )
     if not degrees:
         reason = TPInfeasibleReason(

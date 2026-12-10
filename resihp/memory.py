@@ -24,6 +24,9 @@ class MemoryBreakdown:
     adam_exp_avg: int
     adam_exp_avg_sq: int
     activation: int
+    master: int = 0
+    communication: int = 0
+    recovery: int = 0
 
     @property
     def total(self) -> int:
@@ -33,7 +36,7 @@ class MemoryBreakdown:
             + self.gradients
             + self.adam_exp_avg
             + self.adam_exp_avg_sq
-            + self.activation
+            + self.activation + self.master + self.communication + self.recovery
         )
 
 
@@ -46,6 +49,8 @@ def estimate_memory(
     sequence_length: int,
     vocab_size: int,
     in_flight_micro_batches: int,
+    first: bool = True,
+    last: bool = True,
 ) -> MemoryBreakdown:
     """Return the resident FP32 bytes for one stage and TP rank.
 
@@ -72,6 +77,31 @@ def estimate_memory(
         raise ValueError("in_flight_micro_batches cannot exceed micro_batches")
     if config.model_dim % tp_degree or config.num_heads % tp_degree:
         raise ValueError("tp_degree must divide model_dim and num_heads")
+
+    if config.model_family == "qwen3":
+        from math import prod
+        from .qwen_layout import weights
+        # Count embedding and output weights only on their owning stages.
+        layer = boundary = 0
+        for name, shape, axis in weights(config):
+            count = prod(shape) // (1 if axis is None else tp_degree)
+            if name.startswith("layers.0."):
+                layer += stage_layers * count
+            elif (first and name == "token_embedding.weight") or (last and name in ("final_norm.weight", "lm_head.weight")):
+                boundary += count
+        b = 2 if config.dtype == "bfloat16" else 4
+        persistent = 4 * (layer + boundary)
+        tokens = config.micro_batch_size * sequence_length
+        score = tokens * sequence_length * config.num_heads // tp_degree
+        saved = tokens * (4*config.model_dim + (3*config.ffn + 2*config.kv*
+                         (config.num_heads + config.groups))//tp_degree) * b
+        live = stage_layers * in_flight_micro_batches
+        activations = live * saved + (1 if config.recompute else live) * score * (4+b)
+        if last:
+            activations += in_flight_micro_batches * tokens * vocab_size * (4+b)
+        return MemoryBreakdown(layer*b, boundary*b, persistent, persistent, persistent,
+                               activations, persistent, 4*(1<<20)+tokens*config.model_dim*b,
+                               4*(1<<20))
 
     # Per Transformer layer: Q/K/V/O and two MLP matrices, plus two LayerNorms.
     layer_parameters = 12 * config.model_dim**2 + 4 * config.model_dim
@@ -112,6 +142,8 @@ def memory_feasible(
     vocab_size: int,
     memory_budget: int,
     in_flight_micro_batches: int,
+    first: bool = True,
+    last: bool = True,
 ) -> bool:
     positive_int("memory_budget", memory_budget)
     return estimate_memory(
@@ -121,5 +153,5 @@ def memory_feasible(
         micro_batches=micro_batches,
         sequence_length=sequence_length,
         vocab_size=vocab_size,
-        in_flight_micro_batches=in_flight_micro_batches,
+        in_flight_micro_batches=in_flight_micro_batches, first=first, last=last,
     ).total <= memory_budget

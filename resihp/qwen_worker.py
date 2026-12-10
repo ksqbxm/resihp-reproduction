@@ -1,0 +1,225 @@
+"""Drive the existing ResiHP control plane with committed Qwen sample progress."""
+
+import json
+import math
+import os
+import signal
+import time
+from dataclasses import asdict
+
+import torch
+
+from .control import ConsistentStop, ControlPlane
+from .memory import estimate_memory
+from .observe import Events
+from .plan import build_plan, InfeasiblePlan
+from .planner.pp import peak_in_flight
+from .recovery import initial_run
+
+
+def placement(log, plan, run):
+    estimate = None
+    if run and run.runtime.micro_batches:
+        rt, stage, c = run.runtime, run.stage, plan.config
+        count = len(rt.micro_batches)
+        estimate = estimate_memory(
+            c,
+            tp_degree=stage.tp_size,
+            stage_layers=len(stage.layer_ids),
+            micro_batches=count,
+            sequence_length=c.seq,
+            vocab_size=c.vocab,
+            in_flight_micro_batches=peak_in_flight(
+                count, stage_index=rt.stage_index, num_stages=rt.num_stages
+            ),
+            first=stage.is_first,
+            last=stage.is_last,
+        )
+    input_batches = {s.tp_members[0]: [] for s in plan.stages if s.layer_range[0] == 0}
+    for p in plan.placements:
+        if p.executor_ranks[0] in input_batches:
+            input_batches[p.executor_ranks[0]].append(p.micro_batch)
+    log.write(
+        "placement",
+        active=list(plan.active_ranks),
+        input_batches=input_batches,
+        surviving=list(plan.live_ranks),
+        idle=sorted(set(plan.live_ranks) - set(plan.active_ranks)),
+        torch_rank=plan.live_ranks.index(log.rank),
+        estimated_bytes=dict(asdict(estimate), total=estimate.total) if estimate else None,
+        stages=[asdict(stage) for stage in plan.stages],
+        layout_hash=plan.digest,
+    )
+
+
+def train(loaded, path, device):
+    from .train import runtime_identity
+    from .eval import read, compare
+    from .observe import root
+
+    rank = int(os.environ["RANK"])
+    log = Events(rank)
+    c = loaded.train
+    phase, step = "initialize", 0
+    try:
+        if device.type == "cuda":
+            properties = torch.cuda.get_device_properties(device)
+            actual = dict(
+                torch=str(torch.__version__),
+                hip=torch.version.hip,
+                device_name=properties.name,
+                image=os.environ["RESIHP_IMAGE"],
+                memory_bytes=properties.total_memory,
+            )
+            phase = "runtime_validation"
+            compare("runtime", read(root() / "launch.json")["evidence_identity"]["runtime"], actual)
+            phase = "initialize"
+        else:
+            actual = None
+        log.write(
+            "runtime",
+            reference_runtime=actual,
+            runtime=runtime_identity(),
+            local_rank=int(os.environ.get("LOCAL_RANK", 0)),
+            capacity_bytes=torch.cuda.get_device_properties(device).total_memory
+            if device.type == "cuda"
+            else None,
+        )
+        budget = c.memory_budget_bytes
+        ctl = ControlPlane.initialize(
+            vocab_size=c.vocab, sequence_length=c.seq, memory_budget=budget
+        )
+        ctl.phase_observer = lambda name, duration: log.write(
+            "recovery_phase", phase=name, duration_s=duration, iteration=step
+        )
+        if budget is None and device.type == "cuda":
+            capacities = [None] * ctl.world_size
+            torch.distributed.all_gather_object(
+                capacities,
+                torch.cuda.get_device_properties(device).total_memory,
+                group=ctl.world_group,
+            )
+            budget = ctl.memory_budget = min(capacities)
+        plan = build_plan(
+            c, step=0, version=0, sequence_length=c.seq, vocab_size=c.vocab, memory_budget=budget
+        )
+        ctl.build_training_groups(plan)
+        ctl.attach_run(
+            initial_run(
+                plan,
+                rank=rank,
+                vocab_size=c.vocab,
+                sequence_length=c.seq,
+                tp_group=ctl.tp_group,
+                executor_group=ctl.executor_group,
+                gradient_groups=ctl.gradient_groups,
+                boundary_groups=ctl.boundary_groups,
+                device=device,
+            ),
+            checkpoint_path=path,
+            device=device,
+        )
+        placement(log, plan, ctl.training_run)
+        schedule = {e.after_iteration: e for e in loaded.failures}
+        failed = ()
+        log.write("train_ready", iteration=0)
+        for step in range(1, c.iterations + 1):
+            phase = "training"
+            run = ctl.training_run
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            log.write("step_start", iteration=step)
+            loss = ctl.training_step()
+            if loss is not None and not math.isfinite(loss):
+                raise FloatingPointError("non-finite loss")
+            if device.type == "cuda":
+                # Finish the update before timing the save.
+                torch.cuda.synchronize(device)
+            phase = "checkpoint"
+            log.write("checkpoint_start", iteration=step)
+            save_start = time.monotonic_ns()
+            ctl.commit_checkpoint(plan)
+            end = time.monotonic_ns()
+            log.write(
+                "commit",
+                iteration=step,
+                save_s=(end - save_start) / 1e9,
+                role_active=run is not None,
+                loss=loss,
+                consumed_samples=step * c.batch_size,
+                effective_tokens=run.effective_tokens if run else None,
+                samples=run.runtime.sample_witnesses if run else [],
+                peak_bytes=(
+                    torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
+                ),
+            )
+            event = schedule.get(step)
+            expected = set(event.failed_ranks) & set(plan.active_ranks) if event else set()
+            if event:
+                prefix = f"experiment/{event.event_id}"
+                if rank == 0:
+                    ctl.store.set(
+                        prefix + "/request",
+                        json.dumps(
+                            dict(
+                                iteration=step,
+                                failed_ranks=list(event.failed_ranks),
+                                targets=sorted(expected),
+                            )
+                        ),
+                    )
+                    log.write(
+                        "fault_start" if expected else "no_active_target",
+                        event_id=event.event_id,
+                        iteration=step,
+                        targets=sorted(expected),
+                    )
+                ctl.store.get(prefix + "/release")
+                if rank in expected:
+                    log.write("victim", event_id=event.event_id, iteration=step)
+                    os.kill(os.getpid(), signal.SIGKILL)
+            phase = "membership"
+            lost = ctl.observe()
+            if set(lost) != expected:
+                raise RuntimeError(
+                    f"unexpected membership change: expected {expected}, observed {lost}"
+                )
+            if lost:
+                phase = "recovery"
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                log.write("recovery_entry", iteration=step)
+                del run
+                plan, failed = ctl.safe_point(c, plan, failed, lost, next_step=step)
+                log.generation = plan.version
+                run = ctl.training_run
+                log.write(
+                    "recovery_return",
+                    iteration=step,
+                    event_id=event.event_id,
+                    cursor=run.cursor * c.batch_size if run else None,
+                    sources=run.sources if run else {},
+                    io_s=run.io_s if run else None,
+                    state_digest=ctl.state_digest,
+                    peak_bytes=torch.cuda.max_memory_allocated(device)
+                    if device.type == "cuda"
+                    else None,
+                )
+                placement(log, plan, run)
+            if event and rank == 0:
+                ctl.store.set(prefix + "/returned", "1")
+        ctl.shutdown()
+        log.write("finished", iteration=step)
+    except BaseException as exc:
+        if isinstance(exc, torch.OutOfMemoryError):
+            status = "oom"
+        elif phase == "runtime_validation":
+            status = "blocked"
+        elif isinstance(exc, ConsistentStop):
+            status = "aborted" if exc.reason.code.startswith("no_") else "failed"
+        elif isinstance(exc, InfeasiblePlan):
+            status = "estimated_infeasible"
+        else:
+            status = "failed"
+        log.write("error", status=status, iteration=step, phase=phase, error=repr(exc))
+        raise

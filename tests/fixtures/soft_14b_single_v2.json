@@ -1,0 +1,108 @@
+{
+  "schema_version": 2,
+  "run_id": "soft-14b-single_gpu-r0",
+  "method": "soft",
+  "model_name": "14b",
+  "model": {
+    "layers": 40,
+    "hidden": 5120,
+    "ffn": 17408,
+    "heads": 40,
+    "groups": 8,
+    "kv": 128,
+    "tp": 4,
+    "pp": 4
+  },
+  "world_size": 64,
+  "gbs": 64,
+  "repeat_id": 0,
+  "mode": "formal",
+  "case_id": "single_gpu",
+  "seed": 1234,
+  "faults": [
+    {
+      "event_id": 0,
+      "iteration": 30,
+      "kill_ranks": [
+        13
+      ]
+    }
+  ],
+  "fault_seed": 1234,
+  "checkpoint_interval": 20,
+  "train_iters": 41,
+  "recompute": false,
+  "image": "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146",
+  "env": {
+    "PYTHONUNBUFFERED": "1",
+    "LAUNCH_BACKEND": "torchrun",
+    "NU_DISABLE_SPLIT_GROUP": "1",
+    "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+    "HSA_FORCE_FINE_GRAIN_PCIE": "1",
+    "OMP_NUM_THREADS": "1",
+    "TOKENIZERS_PARALLELISM": "false",
+    "NCCL_IB_HCA": "shca_0:1,shca_1:1,shca_2:1,shca_3:1",
+    "NCCL_PXN_DISABLE": "0",
+    "NCCL_PLUGIN_P2P": "ib",
+    "NCCL_SOCKET_IFNAME": "eno1",
+    "GLOO_SOCKET_IFNAME": "eno1",
+    "NCCL_NET_PLUGIN": "shca",
+    "RCCL_PXN_GPU_BALANCE": "1",
+    "SHCA_DEBUG_MASK": "0",
+    "SHCA_CMR_LOG_LEVEL": "1",
+    "UCX_IB_NUM_PATHS": "1",
+    "NU_RECOVERY_WAVE_MB": "64",
+    "NU_RECOVERY_SYNC_WAVES": "0"
+  },
+  "contract": {
+    "model": {
+      "layers": 40,
+      "hidden": 5120,
+      "ffn": 17408,
+      "heads": 40,
+      "groups": 8,
+      "kv": 128
+    },
+    "model_name": "14b",
+    "world_size": 64,
+    "gbs": 64,
+    "mbs": 1,
+    "seq_length": 2048,
+    "dtype": "bf16",
+    "seed": 1234,
+    "tokenizer": "/public/home/qianyj1/yuhui/models/Qwen3-8B",
+    "data_path": "/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document",
+    "split": "98,1,1",
+    "recompute": false,
+    "fault_trace_hash": "8aab43f4bd87460cd68ec0097a67e1863c4988b795a1cacfb9d6ba789934bb4a",
+    "architecture": {
+      "position": "rope",
+      "rotary_base": 1000000,
+      "attention": "GQA",
+      "activation": "swiglu",
+      "normalization": "RMSNorm",
+      "qk_layernorm": true,
+      "bias_linear": false,
+      "tied_embeddings": false,
+      "attention_softmax_in_fp32": true
+    },
+    "optimizer": {
+      "name": "adam",
+      "lr": 1e-05,
+      "min_lr": 1e-06,
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "eps": 1e-08,
+      "weight_decay": 0.01,
+      "clip_grad": 1,
+      "decay": "cosine",
+      "warmup_iters": 0,
+      "init_std": 0.02,
+      "hidden_dropout": 0.1,
+      "attention_dropout": 0.1
+    },
+    "measurement_semantics": "committed-batch-v2"
+  }
+}

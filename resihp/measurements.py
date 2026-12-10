@@ -1,0 +1,382 @@
+"""Reconstruct verified Qwen commits and observed physical faults for SOFT v2."""
+
+import csv
+import json
+import math
+from collections import defaultdict
+from statistics import mean
+
+from .config import _parse_train
+from .eval import SCHEMA_VERSION, digest, read, workload, write
+from .sample_cache import Samples, committed_batch, witness
+
+
+def events_by_kind(run, issues):
+    events = {}
+    required = {
+        "commit": (
+            "iteration",
+            "samples",
+            "save_s",
+            "effective_tokens",
+            "consumed_samples",
+            "role_active",
+            "loss",
+            "peak_bytes",
+        ),
+        "placement": ("active", "surviving", "layout_hash", "input_batches"),
+        "runtime": ("runtime", "reference_runtime", "local_rank"),
+        "injection": ("event_id", "iteration", "failed_ranks", "targets"),
+        "victim": ("event_id", "iteration"),
+        "returned": ("event_id", "wall_s"),
+        "exit_codes": ("codes",),
+        "recovery_return": ("event_id", "iteration", "cursor", "state_digest"),
+        "error": ("status", "phase", "iteration"),
+    }
+    for path in sorted(run.glob("attempts/0/events/*.jsonl")):
+        with path.open(encoding="utf-8") as stream:
+            for line_no, line in enumerate(stream, 1):
+                try:
+                    e = json.loads(line)
+                    key = (e["rank"], e["sequence"])
+                    if (
+                        e["run"] != run.name
+                        or e["attempt"] != 0
+                        or e["generation"] < 0
+                        or type(e["monotonic_ns"]) is not int
+                        or path.stem != f"rank-{e['rank']}"
+                        or any(k not in e for k in required.get(e["event"], ()))
+                    ):
+                        raise ValueError("invalid event identity or fields")
+                    if key in events and events[key] != e:
+                        raise ValueError("conflicting events")
+                    events[key] = e
+                except (KeyError, ValueError, TypeError) as exc:
+                    issues.append(f"{path}:{line_no}: {exc}")
+    kinds = defaultdict(list)
+    for e in events.values():
+        kinds[e["event"]].append(e)
+    return kinds
+
+
+def steps_from_commits(run, spec, events, layouts, anchors, issues):
+    by_step = defaultdict(list)
+    for e in events["commit"]:
+        by_step[e["iteration"]].append(e)
+    if not by_step:
+        return []
+    # Compare every executed row against the common, preflight-verified cache.
+    data = Samples(_parse_train(read(run / "configs/train.json")))
+    ready = [e for e in events["train_ready"] if e["rank"] == 0]
+    if len(ready) != 1:
+        raise ValueError("missing unique rank-0 train_ready")
+    previous = ready[0]["monotonic_ns"]
+    transitions = {e["iteration"] for e in events["injection"]}
+    steps, total = [], 0
+    for i, group in sorted(by_step.items()):
+        try:
+            gen = group[0]["generation"]
+            layout = layouts[gen]
+            active = [e for e in group if e["role_active"]]
+            if (
+                i != len(steps) + 1
+                or i > spec["train_iters"]
+                or any(e["generation"] != gen for e in group)
+                or len(group) != len({e["rank"] for e in group})
+                or {e["rank"] for e in group} != set(layout["surviving"])
+                or {e["rank"] for e in active} != set(layout["active"])
+                or any(e["samples"] for e in group if not e["role_active"])
+            ):
+                raise ValueError("missing or unexpected commits")
+            for e in active:
+                offsets = layout["input_batches"].get(str(e["rank"]), [])
+                if [r[0] for r in e["samples"]] != [
+                    (i - 1) * spec["gbs"] + offset for offset in offsets
+                ]:
+                    raise ValueError("witnesses differ from assigned input microbatches")
+            rows = committed_batch(
+                [row for e in active for row in e["samples"]], i, spec["gbs"], data.config.seq
+            )
+            if any(row != witness(data.arrays, row[0]) for row in rows):
+                raise ValueError("committed sample differs from shared cache")
+            if i == 1 and {str(k): h for k, _, h in rows[:8]} != anchors:
+                raise ValueError("executed first samples differ from launch evidence")
+            count = sum(row[1] for row in rows)
+            losses = [e["loss"] for e in active if e["loss"] is not None]
+            if (
+                not losses
+                or not all(math.isfinite(x) for x in losses)
+                or any(
+                    e["effective_tokens"] != total + count
+                    or e["consumed_samples"] != i * spec["gbs"]
+                    for e in active
+                )
+            ):
+                raise ValueError("invalid loss or committed progress")
+            # Rank 0 is protected. Both timestamps always come from this process.
+            anchor = next(e for e in group if e["rank"] == 0)
+            now, save = anchor["monotonic_ns"], anchor["save_s"]
+            wall = (now - previous) / 1e9
+            if not (math.isfinite(save) and 0 < save < wall):
+                raise ValueError("invalid commit interval or save duration")
+            crossed_fault = i - 1 in transitions
+            total += count
+            steps.append(
+                dict(
+                    iteration=i,
+                    generation=gen,
+                    commit_interval_s=wall,
+                    compute_s=None if crossed_fault else wall - save,
+                    save_s=save,
+                    consumed_samples=i * spec["gbs"],
+                    effective_tokens=total,
+                    new_effective_tokens=count,
+                    sequence_tokens=i * spec["gbs"] * data.config.seq,
+                    peak_bytes=max(
+                        (e["peak_bytes"] for e in active if e["peak_bytes"] is not None),
+                        default=None,
+                    ),
+                )
+            )
+            previous = now
+        except (KeyError, TypeError, ValueError, StopIteration, IndexError) as exc:
+            issues.append(f"step {i}: {exc}")
+            break
+    return steps
+
+
+def observed_faults(spec, events, layouts, steps, codes, errors, issues):
+    recs = []
+    alive = set(range(spec["world_size"]))
+    for injection in sorted(events["injection"], key=lambda e: e["sequence"]):
+        n = len(recs)
+        try:
+            f = spec["faults"][n]
+            i, failed = injection["iteration"], injection["failed_ranks"]
+            if (
+                injection["rank"] != "controller"
+                or injection["event_id"] != f["event_id"]
+                or i != f["iteration"]
+                or failed != f["kill_ranks"]
+                or not 1 <= i <= len(steps)
+            ):
+                raise ValueError("injection differs from committed boundary or physical trace")
+            gen = steps[i - 1]["generation"]
+            before = layouts[gen]
+            targets = set(failed) & set(before["active"])
+            victims = [e for e in events["victim"] if e["event_id"] == n]
+            if (
+                set(injection["targets"]) != targets
+                or {e["rank"] for e in victims} != targets
+                or any(e["iteration"] != i for e in victims)
+                or any(codes.get(str(r)) != -9 for r in targets)
+            ):
+                raise ValueError("missing confirmed physical exit")
+            rec = dict(
+                event_id=n,
+                iteration=i,
+                failed_ranks=failed,
+                no_active_target=not targets,
+                recovery_credit_steps=0,
+            )
+            recs.append(rec)
+            alive.difference_update(failed)
+            if targets and any(
+                e["status"] == "aborted"
+                and e["iteration"] == i
+                and e["phase"] == "recovery"
+                and e["rank"] in set(before["surviving"]) - targets
+                and codes.get(str(e["rank"])) not in (None, 0, -9)
+                for e in errors
+            ):
+                if len(steps) != i:
+                    raise ValueError("commits after abort")
+                rec.update(aborted=True, active_ranks=[])
+                break
+            ends = [
+                e for e in events["returned"] if e["event_id"] == n and e["rank"] == "controller"
+            ]
+            if len(ends) != 1 or not (math.isfinite(ends[0]["wall_s"]) and ends[0]["wall_s"] >= 0):
+                raise ValueError("missing controller recovery end")
+            after = layouts[gen + bool(targets)]
+            if targets:
+                returns = [e for e in events["recovery_return"] if e["event_id"] == n]
+                if (
+                    set(after["surviving"]) != set(before["surviving"]) - targets
+                    or {e["rank"] for e in returns} != set(after["surviving"])
+                    or len({e["state_digest"] for e in returns}) != 1
+                    or any(
+                        e["generation"] != gen + 1
+                        or e["iteration"] != i
+                        or e["cursor"]
+                        != (i * spec["gbs"] if e["rank"] in after["active"] else None)
+                        for e in returns
+                    )
+                ):
+                    raise ValueError("incomplete restored state or progress")
+            if not set(after["active"]) <= alive:
+                raise ValueError("failed device became active")
+            wall = ends[0]["wall_s"] if targets else 0.0
+            rec.update(
+                active_ranks=after["active"],
+                wall_s=wall,
+                net_s=wall,
+                rollback_s=0.0,
+                rollback_steps=0,
+            )
+        except (IndexError, KeyError, TypeError, ValueError) as exc:
+            issues.append(f"fault {n}: {exc}")
+            break
+    return recs
+
+
+def export(run):
+    spec = read(run / "configs/soft-spec.json")
+    workload(spec)
+    info = read(run / "launch.json") if (run / "launch.json").exists() else {}
+    outcome = read(run / "status.json") if (run / "status.json").exists() else {}
+    issues = []
+    events = events_by_kind(run, issues)
+    layouts = {}
+    for e in events["placement"]:
+        if layouts.setdefault(e["generation"], e)["layout_hash"] != e["layout_hash"]:
+            issues.append("layout disagreement")
+    try:
+        steps = steps_from_commits(
+            run,
+            spec,
+            events,
+            layouts,
+            info.get("evidence_identity", {}).get("sample_anchors"),
+            issues,
+        )
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        steps = []
+        issues.append(str(exc))
+    codes = events["exit_codes"][0]["codes"] if len(events["exit_codes"]) == 1 else {}
+    errors = events["error"]
+    recs = observed_faults(spec, events, layouts, steps, codes, errors, issues)
+    aborted = bool(recs and recs[-1].get("aborted"))
+    high = len(steps)
+    bounds = [0] + [r["iteration"] for r in recs]
+    if not aborted:
+        bounds.append(high)
+    stages = []
+    for a, b in zip(bounds, bounds[1:]):
+        ordinary = [s for s in steps if a < s["iteration"] <= b and s["compute_s"] is not None]
+        window = (
+            ordinary[5:10] if len(ordinary) >= 10 else (ordinary if spec["mode"] == "smoke" else [])
+        )
+        stages.append(
+            dict(
+                stage=len(stages),
+                t_s=mean(s["compute_s"] for s in window) if window else None,
+                save_s=mean(s["save_s"] for s in window) if window else None,
+                effective_tokens_per_sample=mean(s["new_effective_tokens"] for s in window)
+                / spec["gbs"]
+                if window
+                else None,
+                peak_allocated_bytes=max(
+                    (s["peak_bytes"] for s in ordinary if s["peak_bytes"] is not None), default=None
+                ),
+                valid_steps=len(ordinary),
+                window_iterations=[s["iteration"] for s in window],
+            )
+        )
+    cleanup = {p.stem: p.read_text().strip() for p in run.glob("attempts/0/nodes/*.cleanup")}
+    statuses = {e["status"] for e in errors} | {outcome.get("status")}
+    # The launcher exits nonzero for a verified unrecoverable plan as well.
+    status = next((s for s in ("oom", "blocked", "estimated_infeasible") if s in statuses), None)
+    if status is None and (
+        "failed" in {e["status"] for e in errors} or (not aborted and "failed" in statuses)
+    ):
+        status = "failed"
+    if status is None:
+        runtime = info.get("evidence_identity", {}).get("runtime")
+        ranks = set(range(spec["world_size"]))
+        if (
+            not runtime
+            or info.get("contract") != spec["contract"]
+            or {e["rank"] for e in events["runtime"]} != ranks
+            or any(
+                not e["runtime"].get("hip")
+                or e["reference_runtime"] != runtime
+                or e["local_rank"] != e["rank"] % 8
+                for e in events["runtime"]
+            )
+        ):
+            issues.append("missing matching runtime and workload")
+        if set(cleanup) != {str(i) for i in range(len(ranks) // 8)} or set(cleanup.values()) - {
+            "absent",
+            "removed",
+        }:
+            issues.append("missing successful node cleanup")
+        if aborted:
+            if outcome.get("status") != "failed" or not outcome.get("exit_code"):
+                issues.append("missing nonzero launcher exit at abort")
+        else:
+            victims = {e["rank"] for e in events["victim"]}
+            if (
+                outcome.get("status") != "finished"
+                or high != spec["train_iters"]
+                or len(recs) != len(spec["faults"])
+                or {e["rank"] for e in events["finished"] if e["iteration"] == high}
+                != ranks - victims
+                or codes != {str(r): -9 if r in victims else 0 for r in ranks}
+            ):
+                issues.append("missing terminal commit, shutdown or scheduled fault")
+        if any(s["t_s"] is None for s in stages):
+            issues.append("insufficient ordinary steps")
+        status = "incomplete" if issues else ("aborted" if aborted else "ok")
+    if aborted and status != "aborted":
+        # v2 reserves a terminal aborted record for a verified usable prefix.
+        recs[-1].pop("aborted")
+        recs[-1].pop("active_ranks")
+    oom = next((e for e in errors if e["status"] == "oom"), None)
+    result = dict(
+        schema_version=SCHEMA_VERSION,
+        method="resihp",
+        run_id=run.name,
+        **{
+            k: spec[k]
+            for k in ("mode", "repeat_id", "world_size", "case_id", "model_name", "contract")
+        },
+        status=status,
+        issues=issues,
+        errors=errors,
+        launch_status=outcome,
+        config_id=info.get("config_id", digest(spec)),
+        evidence_identity=info.get("evidence_identity"),
+        parallel_identity=read(run / "manifest.json")["parallel_identity"],
+        stages=stages,
+        recoveries=recs,
+        checkpoint_interval=1,
+        progress_highwater=high,
+        effective_tokens=steps[-1]["effective_tokens"] if steps else 0,
+        phase_timings=events["recovery_phase"],
+        recovery_sources=events["recovery_return"],
+        layouts=list(layouts.values()),
+        cleanup=cleanup,
+        source_run=str(run),
+        error_evidence=dict(
+            device=oom["rank"],
+            stage=oom["phase"],
+            log=str(run / f"attempts/0/events/rank-{oom['rank']}.jsonl"),
+        )
+        if oom
+        else None,
+        timing_source="local rank-0 commit intervals; controller measures recovery",
+    )
+    dest = run / "measurements"
+    write(dest / "measurements.json", result)
+    with (dest / "steps.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(
+            stream, fieldnames=list(steps[0]) if steps else ["iteration", "compute_s", "save_s"]
+        )
+        writer.writeheader()
+        writer.writerows(steps)
+    with (dest / "events.jsonl").open("w", encoding="utf-8") as stream:
+        for group in events.values():
+            for e in group:
+                stream.write(json.dumps(e) + "\n")
+    return result

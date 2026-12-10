@@ -121,7 +121,7 @@ def _stage_capacity(topology: DPTopology, stage: DPStage, *, index: int, num_sta
         micro_batches=topology.micro_batches,
         sequence_length=topology.sequence_length,
         vocab_size=topology.vocab_size,
-        memory_budget=topology.memory_budget,
+        memory_budget=topology.memory_budget, first=index == 0, last=index == num_stages-1,
         in_flight_micro_batches=peak_in_flight(
             topology.micro_batches, stage_index=index, num_stages=num_stages
         ),

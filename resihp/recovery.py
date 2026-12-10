@@ -269,6 +269,7 @@ def initial_run(
     executor_group,
     boundary_groups=None,
     device=None,
+    gradient_groups=None,
 ):
     """The run a rank starts with, before any fail-stop.
 
@@ -276,6 +277,9 @@ def initial_run(
     (plan 3.1), cut to the plan's stage, so a distributed run and the reference start
     from identical weights.
     """
+    if plan.config.model_family == "qwen3":
+        from .qwen_state import Run
+        return Run.build(plan, rank, tp_group, executor_group, boundary_groups, device, gradient_groups=gradient_groups)
     stage = stage_of(plan, rank)
     if stage is None:
         return None
@@ -353,6 +357,9 @@ def commit_checkpoint(
     is exactly the pre-failure checkpoint" true of a real kill rather than of a rank
     that was merely excluded.
     """
+    if plan.config.model_family == "qwen3":
+        from .qwen_state import save
+        return save(run, path, plan, group, writer)
     full = reshard_tp_state(
         {} if run is None else run.local_state(),
         layout=_model_layout(plan.config),
@@ -384,6 +391,7 @@ def recover(
     executor_group,
     boundary_groups=None,
     device=None,
+    gradient_groups=None,
 ):
     """Safe-point step 7: execute the new plan's state routes.
 
@@ -401,6 +409,10 @@ def recover(
     process, so what it held is genuinely gone and has to be rebuilt from a healthy
     peer replica or from the checkpoint written while it was still alive.
     """
+    if plan.config.model_family == "qwen3":
+        from .qwen_state import restore
+        return restore(run, plan, previous, rank, checkpoint_path, world_group, tp_group,
+                       executor_group, boundary_groups, device, gradient_groups=gradient_groups)
     anchor, completed_steps = load_anchor(checkpoint_path)
     stage = stage_of(plan, rank)
     local = {} if run is None else run.local_state()

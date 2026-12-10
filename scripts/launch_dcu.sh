@@ -34,6 +34,8 @@ usage() {
     cat >&2 <<'USAGE'
 usage: launch_dcu.sh --scale {2|8|16|32|64} --jobid JOBID --nodelist NODELIST --nodes N
                      [--port 29500] [--timeout 1800] [--head-ip ADDR]
+       launch_dcu.sh --world-size {64|128} --config TRAIN --faults FAULTS
+                     --output-dir RUN --jobid JOBID --nodelist NODELIST [--dry-run]
 env overrides: REPO_DIR RUN_ROOT RESIHP_IMAGE RESIHP_IFACE
                RESIHP_GROUP_WARMUP RESIHP_PG_DEVICE_ID RESIHP_SKIP_CONTAINER_CHECK
 USAGE
@@ -42,6 +44,11 @@ USAGE
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --world-size)      SCALE="$2"; [[ "$SCALE" == 64 || "$SCALE" == 128 ]] || usage; NODES=$((SCALE / 8)); E2E=1; shift 2 ;;
+        --config)          export RESIHP_CONFIG="$2"; shift 2 ;;
+        --faults|--failures) export RESIHP_FAULTS="$2"; shift 2 ;;
+        --output-dir)      export RESIHP_RUN_DIR="$2"; shift 2 ;;
+        --dry-run)         DRY=1; shift ;;
         --scale)           SCALE="$2"; shift 2 ;;
         --jobid)           JOBID="$2"; shift 2 ;;
         --nodelist)        NODELIST="$2"; shift 2 ;;
@@ -58,13 +65,25 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-CONFIG="$REPO_DIR/configs/train_dcu_${SCALE}.json"
-FAILURES="$REPO_DIR/configs/failures_dcu_${SCALE}.json"
+CONFIG="${RESIHP_CONFIG:-$REPO_DIR/configs/train_dcu_${SCALE}.json}"
+FAILURES="${RESIHP_FAULTS:-$REPO_DIR/configs/failures_dcu_${SCALE}.json}"
 
 # --- phase 1: the login node, which only submits -----------------------------------
 
 if [ "$PHASE" = "login" ]; then
     [ -n "$SCALE" ] && [ -n "$JOBID" ] && [ -n "$NODELIST" ] && [ -n "$NODES" ] || usage
+    if [[ ${E2E:-0} == 1 ]]; then
+        [[ -n ${RESIHP_CONFIG:-} && -n ${RESIHP_FAULTS:-} && ${RESIHP_RUN_DIR:-} == /* ]] || usage
+        RUN_DIR=$(realpath -m "$RESIHP_RUN_DIR")
+        REPO_REAL=$(realpath "$REPO_DIR")
+        [[ "$RUN_DIR" != "$REPO_REAL" && "$RUN_DIR" != "$REPO_REAL/"* ]] || usage
+        if [[ ${DRY:-0} == 1 ]]; then
+            echo "$NODES nodes x 8 workers; config=$CONFIG faults=$FAILURES output=$RUN_DIR image=$IMAGE"
+            exit 0
+        fi
+        [[ $(scontrol show hostnames "$NODELIST" | wc -l) -eq $NODES ]] || usage
+        python3 -m resihp.eval_preflight "$RUN_DIR" "$CONFIG" "$FAILURES" "$SCALE"
+    fi
     [ -f "$CONFIG" ] || { echo "no such config: $CONFIG" >&2; exit 2; }
     [ -f "$FAILURES" ] || { echo "no such failure schedule: $FAILURES" >&2; exit 2; }
 
@@ -79,18 +98,28 @@ if [ "$PHASE" = "login" ]; then
     fi
 
     SCRIPT="$(readlink -f "$0")"
-    RUN_DIR="$RUN_ROOT/${SCALE}card-${JOBID}-$(date +%Y%m%d-%H%M%S)"
+    RUN_DIR="${RUN_DIR:-$RUN_ROOT/${SCALE}card-${JOBID}-$(date +%Y%m%d-%H%M%S)}"
     mkdir -p "$RUN_DIR/logs"
     echo "run directory: $RUN_DIR"
     echo "scale $SCALE = $NODES nodes x $RANKS_PER_NODE ranks, store port $PORT"
 
-    srun --jobid="$JOBID" --overlap --export=ALL \
+    STEP_ARGS=()
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        STEP_ARGS=(--kill-on-bad-exit=1)
+        scontrol show hostnames "$NODELIST" > "$RUN_DIR/nodelist.txt"
+    fi
+    set +e
+    srun "${STEP_ARGS[@]}" --jobid="$JOBID" --overlap --export=ALL \
          -w "$NODELIST" -N "$NODES" --ntasks-per-node=1 \
          bash "$SCRIPT" --phase node \
               --scale "$SCALE" --nodes "$NODES" --ranks-per-node "$RANKS_PER_NODE" \
               --port "$PORT" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
               --script "$SCRIPT" ${HEAD_IP:+--head-ip "$HEAD_IP"}
     STATUS=$?
+    set -e
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        python3 -m resihp.eval_preflight --finish "$RUN_DIR" "$STATUS"
+    fi
     echo "run directory: $RUN_DIR"
     echo "per-rank output: $RUN_DIR/logs/rank_*.out"
     exit "$STATUS"
@@ -125,14 +154,45 @@ if [ "$PHASE" = "node" ]; then
     # The 811-shca fabric settings. Do NOT add NCCL_MIN_NCHANNELS=32 here: it is wrong
     # for this fabric. GLOO_SOCKET_IFNAME is as load-bearing as the NCCL ones -- the
     # world group is Gloo, and every recovery all_gather_object rides it.
-    exec docker run --rm --shm-size=64G --ipc=host --network=host \
+    EXTRA_ENV=()
+    DOCKER=(exec docker)
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        NODE_LOG="$RUN_DIR/attempts/0/nodes"
+        mkdir -p "$NODE_LOG"
+        CIDFILE="$NODE_LOG/$NODE_ID.cid"
+        [[ ! -e "$CIDFILE" ]] || { echo "existing run container record"; exit 2; }
+        # A fresh label prevents cleanup from acting on a foreign container.
+        OWNER=$(cat /proc/sys/kernel/random/uuid)
+        cleanup_node() {
+            local rc=$? cid label outcome=absent
+            if [[ -s "$CIDFILE" ]]; then
+                read -r cid < "$CIDFILE" || true
+                if [[ "$cid" =~ ^[a-f0-9]{64}$ ]] && label=$(docker inspect --format '{{index .Config.Labels "resihp.owner"}}' "$cid" 2>/dev/null); then
+                    if [[ "$label" == "$OWNER" ]] && docker rm -f "$cid" >/dev/null; then outcome=removed; else outcome=failed; rc=1; fi
+                fi
+            fi
+            echo "$outcome" > "$NODE_LOG/$NODE_ID.cleanup"
+            exit "$rc"
+        }
+        trap cleanup_node EXIT
+        trap 'exit 143' TERM INT
+        docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$IMAGE" > "$NODE_LOG/$NODE_ID.image"
+        DOCKER=(docker)
+    fi
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        EXTRA_ENV=(--cidfile "$CIDFILE" --label "resihp.owner=$OWNER" -e RESIHP_CONFIG -e RESIHP_FAULTS -e RESIHP_RUN_DIR -e RESIHP_IMAGE="$IMAGE"
+                   -e LAUNCH_BACKEND=torchrun -e NU_DISABLE_SPLIT_GROUP=1 -e CUDA_DEVICE_MAX_CONNECTIONS=1
+                   -e TOKENIZERS_PARALLELISM=false -e NU_RECOVERY_WAVE_MB="${NU_RECOVERY_WAVE_MB:-64}"
+                   -e NU_RECOVERY_SYNC_WAVES="${NU_RECOVERY_SYNC_WAVES:-0}")
+    fi
+    run_container() { "${DOCKER[@]}" run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \
         --ulimit memlock=-1:-1 \
         --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri \
         --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
         --group-add video --group-add render --privileged \
         -v /opt/hyhal:/opt/hyhal:ro \
         -v /public/home/qianyj1:/public/home/qianyj1 \
-        -w "$REPO_DIR" \
+        -w "$REPO_DIR" -e REPO_DIR="$REPO_DIR" \
         -e SLURM_NODEID="$NODE_ID" \
         -e PYTHONUNBUFFERED=1 \
         -e NCCL_IB_HCA="shca_0:1,shca_1:1,shca_2:1,shca_3:1" \
@@ -155,7 +215,14 @@ if [ "$PHASE" = "node" ]; then
         bash "$SCRIPT" --phase container \
              --scale "$SCALE" --nodes "$NODES" --ranks-per-node "$RANKS_PER_NODE" \
              --port "$PORT" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
-             --head-ip "$HEAD_IP" --script "$SCRIPT"
+             --head-ip "$HEAD_IP" --script "$SCRIPT"; }
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        run_container &
+        wait "$!"
+    else
+        run_container
+    fi
+    exit $?
 fi
 
 # --- phase 3: inside the container -------------------------------------------------
@@ -165,12 +232,31 @@ if [ "$PHASE" = "container" ]; then
     cd "$REPO_DIR"
     export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
+    LOGS="$RUN_DIR/logs"
+    CTRL="$RUN_DIR/controller.out"
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        if [[ "$NODE_ID" == 0 ]]; then
+            python3 -c 'import socket,sys; s=socket.socket(); s.bind((sys.argv[1],int(sys.argv[2]))); s.close()' "$HEAD_IP" "$PORT"
+        fi
+        LOGS="$RUN_DIR/attempts/0/ranks"
+        CTRL="$RUN_DIR/attempts/0/controller.log"
+        mkdir -p "$LOGS" "$RUN_DIR/checkpoints" "$RUN_DIR/attempts/0/nodes"
+        export RESIHP_CHECKPOINT_PATH="$RUN_DIR/checkpoints/index.json"
+        export TMPDIR="$RUN_DIR/attempts/0/nodes/tmp-$NODE_ID"
+        mkdir -p "$TMPDIR"
+        export PYTHONDONTWRITEBYTECODE=1
+        python3 -c 'import torch; assert torch.cuda.device_count() == 8 and torch.version.hip, "expected eight HIP devices"'
+        [[ -r "$CONFIG" && -r "$FAILURES" && -w "$RUN_DIR" ]]
+        python3 -c 'import sys,json,os; assert os.access(json.load(open(sys.argv[1]))["cache"],os.R_OK)' "$CONFIG"
+        { hostname; python3 -c 'import torch; print(torch.__version__, torch.version.hip); print(torch.cuda.nccl.version())' || true;
+          cat /opt/dtk/version 2>/dev/null || true; ldconfig -p | grep -Ei "rccl|shca" || true; } > "$RUN_DIR/attempts/0/nodes/$NODE_ID.log"
+    fi
     CONTROLLER_PID=""
     if [ "$NODE_ID" = "0" ]; then
         python3 -m resihp.cluster controller \
             --config "$CONFIG" --failures "$FAILURES" \
             --host "$HEAD_IP" --port "$PORT" --timeout "$TIMEOUT" \
-            > "$RUN_DIR/controller.out" 2>&1 &
+            > "$CTRL" 2>&1 &
         CONTROLLER_PID=$!
     fi
 
@@ -179,8 +265,9 @@ if [ "$PHASE" = "container" ]; then
         --config "$CONFIG" --failures "$FAILURES" \
         --host "$HEAD_IP" --port "$PORT" \
         --node-id "$NODE_ID" --ranks-per-node "$RANKS_PER_NODE" \
-        --log-dir "$RUN_DIR/logs"
+        --log-dir "$LOGS"
     AGENT_STATUS=$?
+    if [[ $AGENT_STATUS != 0 && -n "$CONTROLLER_PID" ]]; then kill "$CONTROLLER_PID" 2>/dev/null || true; fi
     set -e
 
     if [ -n "$CONTROLLER_PID" ]; then
@@ -188,7 +275,7 @@ if [ "$PHASE" = "container" ]; then
         wait "$CONTROLLER_PID"
         CONTROLLER_STATUS=$?
         set -e
-        cat "$RUN_DIR/controller.out"
+        cat "$CTRL"
         exit "$CONTROLLER_STATUS"
     fi
     exit "$AGENT_STATUS"

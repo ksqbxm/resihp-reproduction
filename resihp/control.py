@@ -132,6 +132,7 @@ class ControlPlane:
         self.boundary = 0
         self.world_group = None
         self.tp_group = None
+        self.gradient_groups = {}
         self.executor_group = None
         self.boundary_groups: dict[tuple[int, ...], object] = {}
         # Run-wide planning inputs: identical on every rank, so every rank replans
@@ -293,6 +294,16 @@ class ControlPlane:
         self.tp_group = tp_group
         self.boundary_groups = boundaries
         self.executor_group = executors if self.is_training_rank(plan) else None
+        if plan.config.model_family == "qwen3":
+            from .qwen_layout import gradient_partitions
+
+            owners = {
+                group for _, parts in gradient_partitions(plan) for group in parts if len(group) > 1
+            }
+            for members in sorted(owners):
+                group = self._new_group(members)
+                if self.rank in members:
+                    self.gradient_groups[members] = group
         self._warm_up_groups()
 
     def _warm_up_groups(self) -> None:
@@ -315,7 +326,7 @@ class ControlPlane:
         collective per group per plan version.
 
         The order is the order the groups were created in -- stages by ``(replica_id,
-        stage_id)``, then hops sorted, then the executors -- which is one total order
+        stage_id)``, then hops sorted, then the executors and sorted gradient groups -- one total order
         every rank agrees on. Each rank warms only the groups it belongs to, and a
         subsequence of a single total order cannot close a cycle, so this cannot
         deadlock on itself.
@@ -326,7 +337,7 @@ class ControlPlane:
         if self.training_backend != "nccl" or os.environ.get(WARMUP_ENV) == "0":
             return
         device = torch.device("cuda", torch.cuda.current_device())
-        for group in (self.tp_group, *self.boundary_groups.values(), self.executor_group):
+        for group in self._training_groups():
             if group is None:
                 continue
             dist.all_reduce(torch.zeros(1, device=device), group=group)
@@ -349,6 +360,10 @@ class ControlPlane:
             timeout=GROUP_TIMEOUT,
         )
 
+    def _training_groups(self):
+        return (self.tp_group, *self.boundary_groups.values(), self.executor_group,
+                *self.gradient_groups.values())
+
     def destroy_training_groups(self) -> None:
         """Release the current training groups in unison.
 
@@ -357,11 +372,12 @@ class ControlPlane:
         """
         import torch.distributed as dist
 
-        for group in (self.tp_group, *self.boundary_groups.values(), self.executor_group):
+        for group in self._training_groups():
             if group is not None:
                 dist.destroy_process_group(group)
         self.tp_group = None
         self.boundary_groups = {}
+        self.gradient_groups = {}
         self.executor_group = None
 
     # --- the iteration ----------------------------------------------------------------
@@ -423,6 +439,7 @@ class ControlPlane:
             tp_group=self.tp_group,
             executor_group=self.executor_group,
             boundary_groups=self.boundary_groups,
+            gradient_groups=self.gradient_groups,
             device=self.device,
         )
 
@@ -485,6 +502,15 @@ class ControlPlane:
         failed = tuple(sorted(set(failed_ranks) | set(lost)))  # 4. mark failed
         survivors = tuple(rank for rank in self.members if rank not in set(lost))
 
+        import time
+        clock = time.monotonic()
+        def observed(phase):
+            nonlocal clock
+            if hasattr(self, "phase_observer"):
+                now = time.monotonic()
+                self.phase_observer(phase, now-clock)
+                clock = now
+
         new_plan = None
         reason = None
         # 5. TP->PP->DP replan (one new version). ``build_plan`` is deterministic in its
@@ -504,25 +530,31 @@ class ControlPlane:
         except InfeasiblePlan as error:
             reason = StopReason(error.reason.code, error.reason.message)
 
+        observed("decision")
         self.dissolve_world()  # 6a. release every group, the dead rank's world included
         self.form_world(survivors, epoch=self.epoch + 1)  # 6b. re-form over the survivors
         # Agree before anything is published: a plan no rank can execute, or one the
         # ranks disagree on, must never reach group construction. Building groups from
         # disagreeing plans is itself a deadlock, so this check cannot wait for step 8.
+        observed("world_rebuild")
         self.agree(reason, plan="" if new_plan is None else new_plan.digest)
 
         try:
+            observed("plan_agreement")
             self.build_training_groups(new_plan)  # 6c. build the new training groups
+            observed("training_groups")
             reason = None
             try:  # 7. recover/migrate/reshard along the single path
                 self._recover_state(new_plan, plan)
             except Exception as error:
                 reason = _recovery_stop(error)
+            observed("state_transfer_and_verify")
             self.agree(reason)
             self.agree(plan=new_plan.digest, state=self.state_digest)  # 8. verify digests
         except ConsistentStop:
             self.destroy_training_groups()  # leave no group behind from a stopped plan
             raise
+        observed("state_agreement")
         return new_plan, failed  # 9. caller continues from next iteration
 
     def shutdown(self) -> None:

@@ -1682,3 +1682,26 @@ FP32 GEMM 与 CPU 是否一致。它炸了先查 hipBLASLt 的降精度路径，
 `resihp/**/*.py` + `configs/*.json` + 根目录 `*.py`。写新代码时会被自然措辞撞上的禁词：
 `heartbeat`、`\bspeed`、`slower`、`slowdown`、`nvidia.?smi`、`detector`、`standby`、
 `\blegacy`、`\bdeprecated`、`backward.?compat`、`\bpi\b`。`scripts/*.sh` 不在扫描范围内。
+
+## Qwen3 端到端基线（2026-12-10）
+
+工作分支为 `feat/e2e-qwen3-eval`，基于 `feat/dcu-multinode` 的 `ad8a7f8`。使用方法和输入格式见 [Qwen3 运行说明](QWEN3_E2E.md)。
+
+- 以 SOFT 生成的每个 spec 为输入，沿用模型结构、GBS、模型 seed、训练步数、物理故障列表、重复编号、镜像和网络设置。正式启动前检查共同样本缓存、源文件摘要、最终有效配置和运行环境。缺少参考输入会记录为 `blocked`。
+- 训练进程只构造本 rank 的 Qwen3 分片。实现 GQA、显式 KV 宽度、Q/K RMSNorm、RoPE、SwiGLU、BF16 和 FP32 梯度累积及 AdamW 状态。8b/14b/32b 的结构与小模型数值测试分别验证。正式档位没有在本机实例化完整权重。
+- 保留 ResiHP 的重规划和每步保存。参数、master、moments 和进度按逻辑分块写共享盘，校验后原子发布索引。恢复时优先取幸存分片，缺少完整来源才从 checkpoint 读。多卡同一安全点故障只触发一次重规划。记录各代物理设备、活动及闲置 rank、阶段耗时、每步有效 token、保存与恢复成本、实测设备峰值和节点清理结果。
+- 用相邻 SOFT 工作树的生成器、导入器和模拟器联调。64/128 卡矩阵各 36 个正式配置完成 dry-run。两种规模的缺输入记录均能导入。64 卡合成成功记录在 1800 秒窗口给出 325 个提交步，samples/s 和有效 tokens/s 与手算一致。合成记录只用于验证计算。
+- 尚未取得 64/128 卡或双 DCU 实测，也未申请 allocation。正式验收仍需共享缓存、SOFT 运行证据、对应重复的有效配置以及有空闲 DCU 的已分配作业。梯度按分块在所有执行 rank 间归约，每步 checkpoint 还包括写后读回校验。这两项的通信和 I/O 开销均应在目标机器计时。
+- 本次专项测试 `python -m pytest -q tests/test_eval_contract.py tests/test_eval_supervisor.py tests/test_qwen_e2e.py` 共 22 项通过，双 HIP 设备数值测试 1 项跳过。CPU 上的两进程 BF16 对 FP32 数值对照、两至四进程 Gloo 分片恢复与异构流水线均实际执行。
+- 本次全量 `python -m pytest -q --tb=line --disable-warnings` 共 210 项通过、38 项跳过、24 项失败。24 项都在 Windows PyTorch 2.14.0+cpu 创建 TCPStore 时报告未编译 libuv，分别为 combinations 7、control 1、end_to_end 1、fault_sequences 5、parallel_tp 1、recovery 9。未更改生产建组方式来绕过该环境问题。Python 编译、启动脚本 Bash 语法、两种节点规模的脚本 dry-run 和 Git 差异空白检查均通过。
+
+## Qwen3 基线审阅修订（2026-12-10）
+
+- 正式入口、运行配置及导出统一采用 SOFT v2 的 `committed-batch-v2`。模型有效字段在一处生成和比对。Qwen 故障只接收带事件编号的物理 rank 列表，MBS 固定为 1。共享样本缓存仍使用其独立的 v1 格式。
+- 每个输入 stage 的首个 TP rank 按实际执行的 microbatch 记录样本 ID、有效 token 数和内容摘要。保存时检查全局批次覆盖，导出时逐样本核对原始缓存及布局分配。首次无效提交会截断可计量的进度。
+- 每步按受保护进程的相邻提交时间计时，保存开销单列。跨故障的间隔保留在步骤明细中，独立的恢复区间只计费一次。恢复报告只记录实际注入的故障。不可恢复的前缀需要工作进程的异常、进程退出及启动器失败证据。
+- 各幸存进程先独立校验 checkpoint 索引和分块字节数，再共同确认索引摘要。一处索引损坏就能在状态传输前一致退出。监督器区分按计划被杀的进程、意外退出和正常收尾。
+- 梯度只在拥有相同参数分片的进程组内归约。不同 TP 度数按共同的最细分片切分，计算全局裁剪范数时每个逻辑元素只计一次。全体执行 rank 的共同归约只剩一个标量。
+- 用相邻 SOFT 工作树的生成器验证了 64/128 卡各 36 个正式配置的 dry-run，并用其导入器验证了两种规模的 `ok`、`blocked` 和 `aborted` 合成记录。四次连续故障在第一次恢复中止时，有效进度停在第 30 步，只导出一次故障和一个阶段。32b 初始布局每 rank 每步最多调用 179 次优化器归约（含裁剪标量）。此数来自布局检查，尚无 DCU 通信耗时或吞吐实测。
+- 全量 `python -m pytest -q -rs --tb=line --disable-warnings` 共 214 项通过、38 项跳过、24 项失败。24 项都在 Windows PyTorch 2.14.0+cpu 创建 TCPStore 时遇到同一 libuv 错误；单独设置 `USE_LIBUV=0` 后直接创建该 Supervisor 也复现了错误。Python 编译、Ruff 未定义名称和未用导入检查、Git Bash 启动脚本语法及差异空白检查通过。
+- 最终专项回归 `python -m pytest -q -rs --tb=short tests/test_eval_contract.py tests/test_eval_supervisor.py tests/test_qwen_e2e.py` 共 26 项通过、1 项因缺少双 HIP 设备跳过。Gloo 多进程实测覆盖单 rank 的索引分块错误、各 rank 索引分别有效但摘要不同，以及故障后 TP1/TP2 混合布局连续两步与稠密参考模型的参数和 Adam 状态对照。

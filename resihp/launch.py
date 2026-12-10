@@ -57,7 +57,7 @@ def launch(config_path: Path, failures_path: Path, *, timeout: float = DEFAULT_T
     """Run the whole job and return ``(exit codes by rank, ranks the schedule killed)``."""
     loaded = load_config(config_path, failures_path)
     world_size = loaded.train.world_size
-    scheduled = sorted(event.failed_rank for event in loaded.failures)
+    scheduled = sorted(r for event in loaded.failures for r in event.failed_ranks)
 
     # One host, so a rank's device index is its rank -- unless the caller declares the
     # host holds fewer cards than the run has ranks. Left unset, ``local_world_size`` is
@@ -88,6 +88,12 @@ def launch(config_path: Path, failures_path: Path, *, timeout: float = DEFAULT_T
                 env=environ,
             ),
         )
+    if loaded.train.model_family == "qwen3":
+        from .observe import ControllerClock
+        clock = ControllerClock(loaded.failures, loaded.train.iterations)
+        codes = supervisor.serve(timeout=timeout, clock=clock)
+        clock.events.write("exit_codes", codes=codes)
+        return codes, clock.targets
     return supervisor.serve(timeout=timeout), scheduled
 
 

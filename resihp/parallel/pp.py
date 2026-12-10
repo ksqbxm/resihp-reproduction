@@ -58,6 +58,7 @@ import math
 
 import torch
 import torch.distributed as dist
+from torch.nn import functional as F
 
 from ..planner.pp import pipeline_phases
 from ..reference import adamw, next_token_loss
@@ -114,7 +115,7 @@ class PipelineRuntime:
     in order, tagged with the micro-batch each acted on.
     """
 
-    def __init__(self, stage, *, rank, replica_id, assignment, boundary_groups=None, group=None):
+    def __init__(self, stage, *, rank, replica_id, assignment, boundary_groups=None, group=None, optimizer=None):
         self.stage = stage
         self.replica_id = int(replica_id)
         self.assignment = assignment
@@ -143,7 +144,7 @@ class PipelineRuntime:
         # reassemble the tensor wrongly or hang in the gather, so it is rejected here.
         if self.routes and len(self.executors) != stage.tp_size:
             raise ValueError("the stage's TP group disagrees with the assignment's executors")
-        self.optimizer = adamw(stage.parameters())
+        self.optimizer = adamw(stage.parameters()) if optimizer is None else optimizer
 
     # --- reading the assignment (the only authority on who talks to whom) ----------
 
@@ -268,7 +269,7 @@ class PipelineRuntime:
         hop, group = self._hop(up_members, down_members)
         mine = self._my_chunks(up_members, down_members)
         width = math.prod(shape) // max(len(up_members), len(down_members))
-        slab = torch.empty(len(mine) * width, device=device)
+        slab = torch.empty(len(mine) * width, device=device, dtype=next(self.stage.parameters()).dtype)
         ops = [
             dist.P2POp(
                 dist.irecv,
@@ -347,9 +348,15 @@ class PipelineRuntime:
         accumulated gradient is the full-batch mean however the executors are
         distributed -- rerouting cannot change the normalization.
         """
+        batch = tokens if isinstance(tokens, dict) else None
+        if batch is not None:
+            tokens = batch["tokens"]
         if tokens.shape[0] % self.micro_total:
             raise ValueError("batch size must be divisible by the micro-batch count")
         device = next(self.stage.parameters()).device
+        if batch is not None:
+            from ..sample_cache import witness
+            self.sample_witnesses = []
         chunks = tokens.chunk(self.micro_total, dim=0)
         shape = (chunks[0].shape[0], self.stage.sequence_length, self.stage.dim)
         self.optimizer.zero_grad(set_to_none=True)
@@ -367,20 +374,26 @@ class PipelineRuntime:
             index = self.micro_batches[forward_count]
             forward_count += 1
             self.schedule.append(f"F{index}")
+            if batch is not None:
+                self.stage.sample = int(batch["sample_ids"][index])
+                if self.stage.is_first and self.stage.tp_rank == 0:
+                    self.sample_witnesses.append(witness(batch, index))
             output = (
-                self.stage(tokens=chunks[index].to(device))
+                self.stage(tokens=chunks[index].to(device=device, dtype=torch.long))
                 if self.stage.is_first
                 else self.stage(hidden=received)
             )
             if self.stage.is_last:
                 # Scale by the global micro-batch count so the accumulated gradient is
                 # the full-batch mean, matching the reference's single-pass loss.
-                output = (
-                    next_token_loss(
-                        output, chunks[index].to(device), self.stage.vocab_size
-                    )
-                    / self.micro_total
-                )
+                if batch is not None:
+                    labels = batch["labels"][index].to(device=device, dtype=torch.long)
+                    mask = batch["loss_mask"][index].to(device)
+                    losses = F.cross_entropy(output[0].float(), labels, reduction="none")
+                    count = batch["loss_mask"].sum() if self.stage.config.per_token_loss else mask.sum() * self.micro_total
+                    output = (losses * mask).sum() / count.clamp_min(1).to(device)
+                else:
+                    output = next_token_loss(output, chunks[index].to(device), self.stage.vocab_size) / self.micro_total
                 total_loss.add_(output.detach())
             # An activation is counted in memory from here until its backward retires it
             # (plan 3.5), which is what makes the peak the 1F1B in-flight count.
@@ -422,7 +435,10 @@ class PipelineRuntime:
             self._send_backward(backward(self._recv_backward(shape, device)))
 
         self.schedule.append("W")
-        self._combine_and_step(device)
+        if batch is None:
+            self._combine_and_step(device)
+        else:
+            self.optimizer.step()
         return float(total_loss) if self.stage.is_last else None
 
     def _combine_and_step(self, device) -> None:

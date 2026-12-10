@@ -131,7 +131,7 @@ class Supervisor:
 
     # --- the rendezvous ------------------------------------------------------------
 
-    def serve(self, *, timeout: float) -> dict[int, int]:
+    def serve(self, *, timeout: float, clock=None) -> dict[int, int]:
         """Publish one membership per boundary until every worker has exited.
 
         A boundary is published as soon as everyone still running has arrived: the
@@ -144,7 +144,17 @@ class Supervisor:
         deadline = time.monotonic() + timeout
         iteration = 1
         while True:
+            if clock:
+                clock.poll(self.store)
             self._reap()
+            if clock and any(
+                code != (-9 if rank in clock.targets else 0)
+                or (code == 0 and iteration <= clock.iterations)
+                for rank, code in self.exit_codes.items()
+            ):
+                clock.events.write("exit_codes", codes=dict(self.exit_codes))
+                self.kill_all()
+                raise RuntimeError(f"worker failed: {self.exit_codes}")
             if not self.alive:
                 return dict(self.exit_codes)
             arrived = self.store.add(_ARRIVALS.format(iteration=iteration), 0)
@@ -155,6 +165,8 @@ class Supervisor:
                 iteration += 1
                 continue
             if time.monotonic() > deadline:
+                if clock:
+                    clock.events.write("exit_codes", codes=dict(self.exit_codes))
                 self.kill_all()
                 raise TimeoutError(
                     f"boundary {iteration}: {arrived} of {len(self.alive)} live ranks "

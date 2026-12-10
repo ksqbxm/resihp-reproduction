@@ -136,6 +136,9 @@ def run_distributed(loaded):
     from .recovery import initial_run
 
     config = loaded.train
+    if config.model_family == "qwen3":
+        from .qwen_worker import train
+        return train(loaded, CHECKPOINT_PATH, _select_device())
     schedule = {event.after_iteration: event.failed_rank for event in loaded.failures}
 
     device = _select_device()
