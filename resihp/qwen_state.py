@@ -15,10 +15,9 @@ from .parallel.pp import PipelineRuntime
 from .parallel.reshard import ReshardError
 from .qwen import QwenStage, QwenUpdate
 from .qwen_layout import tiles, tile_view, weights
+from .qwen_transfer import FIELDS, packets, rank_work
 from .recovery import dp_assignment, stage_of
 from .sample_cache import Samples, committed_batch
-
-FIELDS = ("param", "master", "exp_avg", "exp_avg_sq")
 
 
 class Run:
@@ -250,21 +249,7 @@ def read_index(path, plan, previous):
     return index, checksum
 
 
-def restore(
-    old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups
-):
-    path = Path(path)
-    c = plan.config
-    # Agree before any rank enters inventory or state transfer collectives.
-    try:
-        index, checksum = read_index(path, plan, previous)
-        issue = None
-    except (OSError, ValueError, TypeError, KeyError, CheckpointError) as exc:
-        checksum, issue = None, f"rank {rank}: {exc}"
-    reports = gather((checksum, issue), world)
-    failures = [err for _, err in reports if err]
-    if failures or len({value for value, _ in reports}) != 1:
-        raise CheckpointError("; ".join(failures) or "checkpoint indices disagree")
+def _replacement(old, plan, rank, tp, executor, boundaries, device, gradient_groups, effective_tokens):
     # Park live donor state on the host before allocating the new generation.
     if old:
         old.stage.cpu()
@@ -291,101 +276,105 @@ def restore(
     if new:
         upd = new.runtime.optimizer
         upd.completed = plan.step
-        new.effective_tokens = index["effective_tokens"]
+        new.effective_tokens = effective_tokens
         for m in upd.master.values():
             upd.adam.state[m] = dict(
                 step=torch.tensor(float(plan.step)),
                 exp_avg=torch.empty_like(m),
                 exp_avg_sq=torch.empty_like(m),
             )
-    physical = plan.live_ranks
-    shapes = {n: shape for n, shape, _ in weights(c)}
-    # Collect ownership only. A complete set of shard indices can span several
-    # injured replicas, exactly as in parallel.reshard._reconstruct.
+    return new
+
+
+def _source_bytes(old, block):
+    part = view(old, block.name, block.field, block.axis, block.start, block.width)
+    return part.contiguous().view(torch.uint8).reshape(-1)
+
+
+def _install(new, block, value):
+    if hashlib.sha256(raw(value)).hexdigest() != block.digest:
+        raise ReshardError(f"checkpoint disagreement {block.name}/{block.start}/{block.field}")
+    target = view(new, block.name, block.field, block.axis, block.start, block.width)
+    # An FP32 field can follow an odd number of BF16 elements in a packet.
+    if value.storage_offset() % target.element_size():
+        value = value.clone()
+    target.copy_(value.view(target.dtype).reshape(target.shape))
+    if hashlib.sha256(raw(target)).hexdigest() != block.digest:
+        raise ReshardError(f"installation failed {block.name}/{block.field}")
+
+
+def restore(
+    old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups
+):
+    path = Path(path)
+    try:
+        index, checksum = read_index(path, plan, previous)
+        issue = None
+    except (OSError, ValueError, TypeError, KeyError, CheckpointError) as exc:
+        checksum, issue = None, f"rank {rank}: {exc}"
     held = (
         (rank, old.stage.tp_size, old.stage.tp_rank, list(old.stage.shards))
-        if old
-        else (rank, 0, 0, [])
+        if old else (rank, 0, 0, [])
     )
-    inventory = {}
-    reports = gather(held, world)
-    available = {owner: set(names) for owner, _, _, names in reports}
-    for owner, degree, slot, names in reports:
-        for name in names:
-            inventory.setdefault(name, {}).setdefault(degree, {}).setdefault(slot, owner)
-    routes = {(r.replica_id, r.layer, r.boundary): r for r in plan.state_routes}
+    reports = gather((checksum, issue, held), world)
+    failures = [err for _, err, _ in reports if err]
+    if failures or len({value for value, _, _ in reports}) != 1:
+        raise CheckpointError("; ".join(failures) or "checkpoint indices disagree")
+
     sources = {"local": 0, "peer": 0, "checkpoint": 0}
-    error = None
     io_s = 0.0
-    for name, axis, start, width in chunks(c):
-        parts = name.split(".")
-        layer = int(parts[1]) if parts[0] == "layers" else None
-        boundary = (
-            "" if layer is not None else ("embedding" if parts[0] == "token_embedding" else "head")
+    try:
+        new = _replacement(
+            old, plan, rank, tp, executor, boundaries, device, gradient_groups, index["effective_tokens"]
         )
-        for replica in sorted({s.replica_id for s in plan.stages}):
-            route = routes.get((replica, layer, boundary))
-            for field in FIELDS:
-                filename, offset, size, digest = index["blocks"][f"{name}/{start}/{field}"]
-                target = view(new, name, field, axis, start, width)
-                if new and new.runtime.replica_id != replica:
-                    target = None
-                value = None
-                if route:
-                    options = inventory.get(name, {})
-                    donor = None
-                    for degree in dict.fromkeys((route.donor_degree, *sorted(options))):
-                        owners = options.get(degree, {})
-                        if owners and (axis is None or len(owners) == degree):
-                            slot = (
-                                min(owners)
-                                if axis is None
-                                else start * degree // shapes[name][axis]
-                            )
-                            donor = owners[slot]
-                            if route.donor_degree == degree and name in available.get(
-                                route.donor_ranks[slot], ()
-                            ):
-                                donor = route.donor_ranks[slot]
-                            break
-                    if donor is not None:
-                        if rank == donor:
-                            value = (
-                                view(old, name, field, axis, start, width)
-                                .contiguous()
-                                .view(torch.uint8)
-                                .flatten()
-                            )
-                        else:
-                            value = torch.empty(size, dtype=torch.uint8)
-                        dist.broadcast(value, physical.index(donor), group=world)
-                if target is None:
-                    continue
+        direct, links = rank_work(plan, rank, [r[2] for r in reports], index["blocks"])
+        schedule = [(pair, list(packets(links[pair]))) for pair in sorted(links)]
+        capacity = max((size for _, batches in schedule for _, size in batches), default=0)
+        buffer = torch.empty(capacity, dtype=torch.uint8, device="cpu")
+        for source, blocks in direct.items():
+            for block in blocks:
+                if source == "checkpoint":
+                    start = time.monotonic()
+                    with (path.parent / block.filename).open("rb") as f:
+                        f.seek(block.offset)
+                        value = torch.frombuffer(bytearray(f.read(block.size)), dtype=torch.uint8)
+                    io_s += time.monotonic() - start
+                else:
+                    value = _source_bytes(old, block)
+                _install(new, block, value)
+                sources[source] += 1
+    except Exception as exc:
+        issue = f"rank {rank}: {exc}"
+    issues = [x for x in gather(issue, world) if x]
+    if issues:
+        raise ReshardError(str(issues))
+
+    # Every endpoint visits a subsequence of the same pair/packet order.
+    # Once communication begins, drain it even if packing or verification fails.
+    group_rank = {owner: i for i, owner in enumerate(plan.live_ranks)}
+    for (donor, target), batches in schedule:
+        for batch, size in batches:
+            payload = buffer[:size]
+            if rank == target:
+                dist.recv(payload, src=group_rank[donor], group=world)
+            if issue is None:
                 try:
-                    if route is None:
-                        value = (
-                            view(old, name, field, axis, start, width)
-                            .contiguous()
-                            .view(torch.uint8)
-                        )
-                        sources["local"] += 1
-                    elif value is None:
-                        io_start = time.monotonic()
-                        with (path.parent / filename).open("rb") as f:
-                            f.seek(offset)
-                            value = torch.frombuffer(bytearray(f.read(size)), dtype=torch.uint8)
-                        io_s += time.monotonic() - io_start
-                        sources["checkpoint"] += 1
-                    else:
-                        sources["peer"] += 1
-                    if hashlib.sha256(raw(value)).hexdigest() != digest:
-                        raise ReshardError(f"checkpoint disagreement {name}/{start}/{field}")
-                    target.copy_(value.view(target.dtype).reshape(target.shape))
-                    if hashlib.sha256(raw(target)).hexdigest() != digest:
-                        raise ReshardError(f"installation failed {name}/{field}")
+                    offset = 0
+                    for block in batch:
+                        part = payload.narrow(0, offset, block.size)
+                        if rank == donor:
+                            part.copy_(_source_bytes(old, block))
+                        else:
+                            _install(new, block, part)
+                            sources["peer"] += 1
+                        offset += block.size
                 except Exception as exc:
-                    error = str(exc)
-    issues = [x for x in gather(error, world) if x]
+                    issue = f"rank {rank}: {exc}"
+            if rank == donor:
+                if issue is not None:
+                    payload.zero_()
+                dist.send(payload, dst=group_rank[target], group=world)
+    issues = [x for x in gather(issue, world) if x]
     if issues:
         raise ReshardError(str(issues))
     if new:

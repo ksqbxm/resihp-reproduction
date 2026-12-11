@@ -4,17 +4,21 @@ import hashlib
 import json
 import math
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from resihp import qwen_state, qwen_transfer
 from resihp.config import TrainConfig
+from resihp.parallel.reshard import ReshardError
 from resihp.plan import build_plan
 from resihp.qwen import QwenStage
-from resihp.qwen_layout import weights
+from resihp.qwen_layout import tiles, weights
 from resihp.qwen_state import Run, restore, save
 from resihp.sample_cache import Samples, file_hash
 
@@ -108,7 +112,8 @@ def _numerical(rank, c, folder):
     torch.set_num_threads(1)
     root = Path(folder)
     dist.init_process_group(
-        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=c.tp
+        "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=c.tp,
+        timeout=timedelta(seconds=60),
     )
     group = dist.group.WORLD
     plan = build_plan(c, step=0, version=0, vocab_size=c.vocab, sequence_length=c.seq)
@@ -320,13 +325,80 @@ def _groups(plan, rank):
     return ctl
 
 
+def _check_committed_fields(run, path, index):
+    files = {}
+    c = run.stage.config
+    for name, shape, axis in weights(c):
+        if name not in run.stage.shards:
+            continue
+        for field in qwen_transfer.FIELDS:
+            actual = run.field(name, field)
+            parts = []
+            for start, width in tiles(shape, axis, c.tp):
+                filename, pos, size, _ = index["blocks"][f"{name}/{start}/{field}"]
+                if filename not in files:
+                    files[filename] = (path.parent / filename).read_bytes()
+                dims = list(shape)
+                if axis is not None:
+                    dims[axis] = width
+                data = bytearray(files[filename][pos:pos + size])
+                parts.append(torch.frombuffer(data, dtype=actual.dtype).reshape(dims))
+            expected = parts[0] if axis is None else torch.cat(parts, dim=axis).chunk(
+                run.stage.tp_size, dim=axis
+            )[run.stage.tp_rank]
+            assert torch.equal(actual, expected), (name, field)
+
+
+def _check_transfer_errors(recover, rank):
+    # Physical rank 3 is idle in the new plan, but still holds a required TP4 slot.
+    source = qwen_state._source_bytes
+
+    def corrupt_source(old, block):
+        value = source(old, block)
+        if rank == 3:
+            value = value.clone()
+            value[0] ^= 1
+        return value
+
+    with patch.object(qwen_state, "_source_bytes", corrupt_source):
+        with pytest.raises(ReshardError, match="checkpoint disagreement"):
+            recover()
+
+    def broken_pack(old, block):
+        if rank == 3:
+            raise RuntimeError("injected packing failure")
+        return source(old, block)
+
+    with patch.object(qwen_state, "_source_bytes", broken_pack):
+        with pytest.raises(ReshardError, match="rank 3: injected packing failure"):
+            recover()
+
+    received = False
+    receive, raw = dist.recv, qwen_state.raw
+
+    def recv(*args, **kwargs):
+        nonlocal received
+        result = receive(*args, **kwargs)
+        received = True
+        return result
+
+    def corrupt_install(tensor):
+        if rank == 4 and received and tensor.dtype != torch.uint8:
+            tensor[(0,) * tensor.ndim] += 1
+        return raw(tensor)
+
+    with patch.object(dist, "recv", recv), patch.object(qwen_state, "raw", corrupt_install):
+        with pytest.raises(ReshardError, match="installation failed"):
+            recover()
+
+
 def _migration(rank, c, folder):
     # Groups rendezvous via a file in this CPU test. Production uses TCPStore.
     torch.set_num_threads(1)
     root = Path(folder)
     path = root / "checkpoints/index.json"
     dist.init_process_group(
-        "gloo", init_method=(root / "initial").as_uri(), rank=rank, world_size=4
+        "gloo", init_method=(root / "initial").as_uri(), rank=rank, world_size=c.world_size
     )
     plan = build_plan(c, step=0, version=0, vocab_size=c.vocab, sequence_length=c.seq)
     ctl = _groups(plan, rank)
@@ -342,42 +414,67 @@ def _migration(rank, c, folder):
     run.step()
     save(run, path, plan, dist.group.WORLD, rank == 0)
     ctl.shutdown()
-    if rank == 1:
+    failed = [1, 6] if c.tp == 4 else [1]
+    if rank in failed:
         return
-    survivors = (0, 2, 3)
-    dist.init_process_group(
-        "gloo", init_method=(root / "post").as_uri(), rank=survivors.index(rank), world_size=3
-    )
     post = build_plan(
         c,
         step=1,
         version=1,
         previous=plan,
-        failed_ranks=[1],
+        failed_ranks=failed,
         vocab_size=c.vocab,
         sequence_length=c.seq,
     )
-    ctl = _groups(post, rank)
-    run, _ = restore(
-        run,
-        post,
-        plan,
-        rank,
-        path,
-        dist.group.WORLD,
-        ctl.tp_group,
-        ctl.executor_group,
-        ctl.boundary_groups,
-        "cpu",
-        gradient_groups=ctl.gradient_groups,
+    dist.init_process_group(
+        "gloo", init_method=(root / "post").as_uri(), rank=post.live_ranks.index(rank),
+        world_size=len(post.live_ranks), timeout=timedelta(seconds=60),
     )
-    if c.dp == 2 and rank == 0:
-        assert run.sources["peer"] > 0
-    run.step()
-    assert all(2 <= row[0] < 4 for row in run.runtime.sample_witnesses)
-    if c.dp == 2:
-        # One replica is now TP1, the other TP2. Compare both updates to a
-        # single dense optimizer, including Q/K norm gradients and global clipping.
+    ctl = _groups(post, rank)
+
+    def recover():
+        return restore(
+            run, post, plan, rank, path, dist.group.WORLD, ctl.tp_group, ctl.executor_group,
+            ctl.boundary_groups, "cpu", gradient_groups=ctl.gradient_groups,
+        )
+
+    index = json.loads(path.read_text())
+    # Force many packets per pair, including in the corruption/draining cases.
+    with patch.object(qwen_transfer, "PACKET_BYTES", 1024), patch.object(
+        dist, "broadcast", side_effect=AssertionError("world payload broadcast")
+    ):
+        if c.tp == 4:
+            assert all(route.donor_kind == "checkpoint" for route in post.state_routes)
+            _check_transfer_errors(recover, rank)
+        with patch.object(dist, "send", wraps=dist.send) as send, patch.object(
+            dist, "recv", wraps=dist.recv
+        ) as recv:
+            run, digest = recover()
+        if c.tp == 4 and rank in (3, 7):
+            recv.assert_not_called()
+            if rank == 3:
+                assert send.call_count > 1
+            else:
+                send.assert_not_called()
+
+    assert digest == index["checksum"]
+    if run:
+        assert run.cursor == run.runtime.optimizer.completed == index["step"]
+        assert run.effective_tokens == index["effective_tokens"]
+        assert all(s["step"].item() == run.cursor for s in run.runtime.optimizer.adam.state.values())
+        _check_committed_fields(run, path, index)
+        if c.tp == 4:
+            assert run.stage.tp_size == 2 and run.sources["peer"] and not run.sources["checkpoint"]
+        if c.pp == 2:
+            assert plan.stages[1].layer_range != post.stages[1].layer_range
+        if c.dp == 2 and rank == 0:
+            assert run.sources["peer"] > 0
+        run.step()
+        assert all(2 <= row[0] < 4 for row in run.runtime.sample_witnesses)
+    else:
+        assert c.tp == 4 and rank in (3, 7)
+    if run and c.dp == 2:
+        # Compare the next distributed update to a single dense optimizer.
         ref = QwenStage(c, range(c.num_layers), True, True, None, "cpu", single=True)
         opt = torch.optim.AdamW(
             [
@@ -412,17 +509,21 @@ def _migration(rank, c, folder):
     ctl.shutdown()
 
 
-@pytest.mark.parametrize("pp,dp", [(1, 2), (2, 1)])
-def test_qwen_multirank_donor_and_pipeline(tmp_path, pp, dp):
+@pytest.mark.parametrize("tp,pp,dp", [(2, 1, 2), (2, 2, 1), (4, 1, 2)])
+def test_qwen_multirank_donor_and_pipeline(tmp_path, tp, pp, dp):
     c = replace(
         cache(tmp_path),
+        tp=tp,
         pp=pp,
         dp=dp,
+        num_heads=8 if tp == 4 else 4,
+        groups=4 if tp == 4 else 2,
+        num_layers=6 if pp == 2 else 2,
         recompute=True,
         dropout=0.0 if dp == 2 else 0.1,
         dtype="float32" if dp == 2 else "bfloat16",
     )
-    torch.multiprocessing.spawn(_migration, args=(c, str(tmp_path)), nprocs=4, join=True)
+    torch.multiprocessing.spawn(_migration, args=(c, str(tmp_path)), nprocs=c.world_size, join=True)
 
 
 @pytest.mark.parametrize("degree", [1, 2, 4, 8])
