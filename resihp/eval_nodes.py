@@ -1,4 +1,4 @@
-"""Discover the required idle nodes in the largest eligible RUNNING allocation."""
+"""Select and verify idle nodes for an atomic run."""
 
 import getpass
 import subprocess
@@ -13,29 +13,50 @@ def idle_command(job, hosts, count):
             "--ntasks-per-node=1", "python3", IDLE_SCRIPT]
 
 
-def select_nodes(required_nodes=32):
-    def output(argv):
-        return subprocess.check_output(argv, text=True, timeout=120)
+def _output(argv):
+    return subprocess.check_output(argv, text=True, timeout=120)
 
-    queue = output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING", "-o", "%i %D %N"])
+
+def select_nodes(required_nodes=32):
+    queue = _output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING", "-o", "%i %D %N"])
     eligible = [(int(size), int(job), hosts) for job, size, hosts in
                 (line.split() for line in queue.splitlines() if line.strip())
                 if job.isdecimal() and int(size) >= required_nodes]
     if not eligible:
         raise ValueError(f"no RUNNING allocation with at least {required_nodes} nodes")
     size, job, hosts = max(eligible)
-    nodes = output(["scontrol", "show", "hostnames", hosts]).split()
+    nodes = _output(["scontrol", "show", "hostnames", hosts]).split()
     if len(nodes) != size or len(set(nodes)) != size:
         raise ValueError("allocation node count differs from %D")
-    probe = idle_command(job, hosts, size)
+    return _check_idle(job, hosts, nodes, required_nodes)
+
+
+def requested_nodes(job, hosts, required_nodes, *, dry_run=False):
+    if "[" in hosts:
+        nodes = _output(["scontrol", "show", "hostnames", hosts]).split()
+    else:
+        nodes = [name.strip() for name in hosts.split(",")]
+    if not all(nodes) or len(nodes) != required_nodes or len(set(nodes)) != required_nodes:
+        raise ValueError(f"--nodelist must specify exactly {required_nodes} distinct nodes")
+    blocked = sorted(BLACKLIST.intersection(nodes))
+    if blocked:
+        raise ValueError(f"blacklisted nodes in --nodelist: {', '.join(blocked)}")
+    nodes.sort()
+    return _check_idle(job, ",".join(nodes), nodes, required_nodes, dry_run=dry_run)
+
+
+def _check_idle(job, hosts, nodes, required_nodes, *, dry_run=False):
+    probe = idle_command(job, hosts, len(nodes))
+    if dry_run:
+        return str(job), nodes, probe
     states = {}
-    for line in output(probe).splitlines():
+    for line in _output(probe).splitlines():
         parts = line.split()
         if len(parts) < 2 or parts[0] in states:
             raise ValueError("invalid or duplicate check_idle.py record")
         states[parts[0]] = parts[1]
     if set(states) != set(nodes):
-        raise ValueError("check_idle.py did not report the entire allocation")
+        raise ValueError("check_idle.py did not report the requested probe nodes")
     idle = sorted(n for n in nodes if states[n] == "TRUE_IDLE" and n not in BLACKLIST)
     if len(idle) < required_nodes:
         raise ValueError(f"only {len(idle)} eligible idle nodes; need {required_nodes}")

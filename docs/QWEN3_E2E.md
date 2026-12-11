@@ -87,6 +87,8 @@ python -m resihp.eval run --run-dir "$OUT/resihp-14b-single_gpu-r0" --dry-run
 
 运行时按当前用户 RUNNING allocation 的节点数降序、JOBID 数值降序选择至少 32 节点的作业，
 通过 `srun --overlap` 执行 `check_idle.py`，取剔除黑名单后按字母排序的前 32 个空闲节点。
+也可同时传入 `--jobid "$JOBID" --nodelist "$NODELIST"`，指定恰好 `world_size // 8` 个不同节点。
+显式模式先检查黑名单，再仅探测所选节点，全部为 `TRUE_IDLE` 才启动。节点列表支持逗号分隔的节点名，也支持用 `scontrol` 展开的 Slurm 压缩表达式。
 每节点的物理 rank 根据保存的节点表确定。每份结果在本 run 的 `measurements/measurements.json`。
 `stages[].t_s` 为扣除同步保存的计算秒数，实际吞吐包含保存时间，有效 token 按 loss mask 计数。
 恢复峰值来自恢复区间各幸存 rank 的分配峰值。控制器用同一时钟观测启动、rank 0 就绪、最终提交和 worker 退出。

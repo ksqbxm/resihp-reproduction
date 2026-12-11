@@ -238,6 +238,55 @@ def test_discover_allocation(monkeypatch):
         eval_nodes.select_nodes()
 
 
+def test_atomic_explicit_allocation(tmp_path, monkeypatch):
+    run = tmp_path/"run"
+    spec = atomic_spec(tmp_path, "14b", "single_gpu")
+    write(run/"configs/soft-spec.json", spec)
+    write(run/"manifest.json", {"reference_hash": digest(spec)})
+    monkeypatch.setattr("resihp.eval.materialize", lambda *args, **kwargs: {})
+    monkeypatch.setattr("resihp.measurements.export", lambda run: None)
+    nodes = [f"node{i:02}" for i in range(32)]
+    hosts = ",".join(nodes)
+    probe = eval_nodes.idle_command("42", hosts, 32)
+    probes, launches = [], []
+    state = "BUSY"
+
+    def output(argv, **kwargs):
+        if argv == ["scontrol", "show", "hostnames", "node[00-31]"]:
+            return "\n".join(reversed(nodes))
+        assert argv == probe
+        probes.append(argv)
+        return "\n".join(f"{node} {state if node == nodes[-1] else 'TRUE_IDLE'}" for node in nodes)
+
+    def launch(argv, **kwargs):
+        launches.append(argv)
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(subprocess, "check_output", output)
+    monkeypatch.setattr(subprocess, "run", launch)
+    cmd = ["run", "--run-dir", str(run)]
+    job = ["--jobid", "42"]
+    selected = ["--nodelist", "node[00-31]"]
+    for args, reason in ((job, "together"), (selected, "together"),
+                         (job + ["--nodelist", nodes[0]], "32 distinct nodes"),
+                         (job + ["--nodelist", ",".join(nodes[1:] + [nodes[-1]])], "32 distinct nodes"),
+                         (job + ["--nodelist", ",".join(nodes[1:] + ["a12r1n09"])], "blacklisted")):
+        with pytest.raises(ValueError, match=reason):
+            main(cmd + args)
+    assert eval_nodes.requested_nodes("42", ",".join(reversed(nodes)), 32, dry_run=True) == ("42", nodes, probe)
+    assert not probes and not launches
+    with pytest.raises(ValueError, match="idle"):
+        main(cmd + job + selected)
+    assert probes == [probe] and not launches
+    state = "TRUE_IDLE"
+    main(cmd + job + selected)
+    info = read(run/"launch.json")
+    assert probes == [probe, probe] and launches == [info["argv"]]
+    assert info["jobid"] == "42" and info["ordered_nodes"] == nodes
+    index = info["argv"].index("--jobid")
+    assert info["argv"][index:index+4] == ["--jobid", "42", "--nodelist", hosts]
+
+
 @pytest.mark.parametrize("foreign", [False, True])
 def test_node_container_argv_and_cleanup(tmp_path, foreign):
     """Execute the real node phase with only a fake docker on PATH."""

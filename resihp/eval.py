@@ -561,6 +561,8 @@ def launch(args):
     atomic = spec["mode"] == ATOMIC
     probe_argv = None
     job, hosts = args.jobid, args.nodelist
+    if atomic and (job is not None or hosts is not None) and not (job and hosts):
+        raise ValueError("--jobid and --nodelist must be supplied together")
     prepared = {}
     if not args.dry_run:
         if (run / "attempts").exists() or ((run / "status.json").exists()
@@ -572,20 +574,22 @@ def launch(args):
             write(run / "status.json", dict(status="blocked", error=str(exc)))
             raise
     if atomic:
-        from .eval_nodes import idle_command, select_nodes
+        from .eval_nodes import idle_command, requested_nodes, select_nodes
         check_allocator(os.environ)
-        if job or hosts:
-            raise ValueError("atomic256 automatically selects the RUNNING allocation and idle nodes")
         required_nodes = spec["world_size"] // 8
-        if args.dry_run:
+        if args.dry_run and job is None:
             job = "<selected-job>"
             nodes = [f"node{i:02}" for i in range(required_nodes)]
             probe_argv = idle_command(job, "<allocation-hosts>", "<allocation-node-count>")
         else:
             try:
-                job, nodes, probe_argv = select_nodes(required_nodes)
+                if job is None:
+                    job, nodes, probe_argv = select_nodes(required_nodes)
+                else:
+                    job, nodes, probe_argv = requested_nodes(job, hosts, required_nodes, dry_run=args.dry_run)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                write(run / "status.json", dict(status="blocked", error=str(exc)))
+                if not args.dry_run:
+                    write(run / "status.json", dict(status="blocked", error=str(exc)))
                 raise
         hosts = ",".join(nodes)
     elif not job or not hosts:
