@@ -17,7 +17,8 @@ def soft_reference(spec, identity):
     faults = spec["faults"]
     # A slow synthetic clock keeps SOFT's expanded 78,480-second CSV small.
     step_s, recovery_s = 120, 240
-    alive = set(range(256))
+    world = spec["world_size"]
+    alive = set(range(world))
     stages, recoveries = [], []
     bounds = [0, *(f["iteration"] for f in faults), spec["train_iters"]]
     for i, window in enumerate(spec["contract"]["steady_window"]):
@@ -29,8 +30,8 @@ def soft_reference(spec, identity):
                                    detection_s=None, decision_s=None, comm_rebuild_s=None, state_transfer_s=None,
                                    restart_init_s=None, load_s=None, recovery_peak_bytes=None))
         stages.append(dict(t_s=step_s if window else None, save_s=None, window_iterations=window,
-                           valid_steps=bounds[i+1]-bounds[i]-int(i > 0), initial_gpus=256, alive_gpus=len(alive),
-                           active_gpus=len(alive), gpu_retention_ratio=1, active_fraction_of_initial=len(alive)/256,
+                           valid_steps=bounds[i+1]-bounds[i]-int(i > 0), initial_gpus=world, alive_gpus=len(alive),
+                           active_gpus=len(alive), gpu_retention_ratio=1, active_fraction_of_initial=len(alive)/world,
                            gbs=spec["gbs"], gbs_consistent=True, effective_tokens_per_sample=2048 if window else None))
     fault_steps = [f["inject_step"] for f in faults]
     steps = [dict(iteration=i, compute_s=None if i in fault_steps else step_s,

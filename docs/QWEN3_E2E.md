@@ -103,6 +103,41 @@ v4 的 `checkpoint_interval=20` 供 SOFT 投影摊销保存耗时。ResiHP 在�
 `python -m pytest -q tests/test_eval_atomic_import.py` 使用该分支生成 spec，逐份执行
 `import-measurements` 并验证连续故障投影。该测试的共享缓存、参考观测及训练事件均为 CPU 合成数据。
 
+## 四级 Weak Scaling 的本地校验
+
+每个规模使用 SOFT 为该规模生成的 v4 manifest。设置 `SOFT_REPO` 指向对应交付版本，
+将 Chameleon 共享导出放在 `$SHARED_CACHE/${N}g/<model>/`。单模型也可分别传入
+`--cache .../samples.json` 和 `--effective .../effective.json`。每个规模使用独立输出目录。
+
+| 卡数 N | 节点数 | 8b DP / GBS | 生成用例数 | 弱扩展轨迹故障数 |
+|---:|---:|---:|---:|---:|
+| 32 | 4 | 2 / 32 | 2 | 1 |
+| 64 | 8 | 4 / 64 | 2 | 2 |
+| 128 | 16 | 8 / 128 | 2 | 4 |
+| 256 | 32 | 16 / 256 | 10 | 8 |
+
+```bash
+N=32
+python -m resihp.eval generate --mode atomic256 --world-size "$N" \
+  --soft-manifest "$SOFT_RUNS/${N}g/manifest.json" --shared-cache-root "$SHARED_CACHE" \
+  --output-dir "$OUT/${N}g"
+python -m resihp.eval run --run-dir "$OUT/${N}g/resihp-8b-single_gpu-r0" --dry-run
+```
+
+32、64、128 卡各生成 8b 的 `no_fault` 和 `single_gpu`，沿用 256 卡的计时窗口。
+首个故障在第 3 步前杀 rank 13。8b 保持 TP=4、PP=4、关闭重计算。节点选择按所需节点数
+筛选作业，再按节点数和数值 JOBID 降序选取，空闲节点按字母排序。
+
+弱扩展测量的 `applicable_intervals_s` 为六档参考 MTBF 乘以 `256/N`。在 `single_gpu` 记录中，
+导出器核对实测布局摘要和恢复后的活动 rank 集合，再沿每条轨迹独立重算活动 rank。
+轨迹取自 spec 或 manifest。对于仅通过 `weak_scaling.fault_ranks(N)` 发布弱扩展轨迹的 SOFT 版本，
+生成器读取该接口并把事件列表写入运行 manifest。轨迹指纹覆盖原始有序事件。
+256 卡 8b 的 `continuous_policy` 保留四事件合同，`continuous_policies[trace_hash]` 分别提供四事件和八事件结果。
+若 256 卡输入只声明旧轨迹且使用平铺的 `--shared-cache-root`，导出沿用冻结合同的四事件策略和隐式间隔。
+需要从 SOFT 接口补入八事件轨迹时，使用按规模组织的缓存目录或显式的缓存文件路径。
+
+本地完整矩阵和动态轨迹的验收命令为 `python -m pytest -q tests/test_eval_weak_scaling.py`。
+
 ## 单节点数值验收
 
 在目标镜像内暴露同一节点的两张空闲 DCU 后运行以下测试。测试用真实 RCCL 组执行 TP2 的 BF16 前向和更新，对照从相同舍入权重起步的 CPU FP32 参考模型。没有两张 HIP 设备时 pytest 会跳过该项。小模型数值结果不能用于正式吞吐表。

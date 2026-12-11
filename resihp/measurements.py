@@ -6,6 +6,7 @@ import math
 from collections import defaultdict
 from statistics import mean
 
+from .atomic_traces import intervals, projection_traces
 from .config import _parse_train
 from .eval import ATOMIC, digest, read, workload, write
 from .sample_cache import Samples, committed_batch, witness
@@ -435,6 +436,7 @@ def export(run):
             issues.append("insufficient ordinary steps")
         status = "incomplete" if issues else ("aborted" if aborted else "ok")
     oom = next((e for e in errors if e["status"] == "oom"), None)
+    meta = read(run / "manifest.json")
     result = dict(
         schema_version=spec["schema_version"],
         method="resihp",
@@ -449,7 +451,7 @@ def export(run):
         launch_status=outcome,
         config_id=info.get("config_id", digest(spec)),
         evidence_identity=info.get("evidence_identity"),
-        parallel_identity=read(run / "manifest.json")["parallel_identity"],
+        parallel_identity=meta["parallel_identity"],
         stages=stages,
         steps=steps,
         recoveries=recs,
@@ -471,7 +473,7 @@ def export(run):
         timing_source="local rank-0 commit intervals; controller measures recovery",
     )
     if atomic:
-        atomic_metrics(run, spec, result, events)
+        atomic_metrics(run, spec, result, events, meta)
     if aborted and result["status"] != "aborted":
         # The contract reserves a terminal aborted record for a verified usable prefix.
         if atomic:
@@ -494,7 +496,7 @@ def export(run):
     return result
 
 
-def atomic_metrics(run, spec, result, events):
+def atomic_metrics(run, spec, result, events, meta):
     stamps = {}
     for name in ("controller_start", "observed_train_ready", "observed_last_commit", "exit_codes"):
         records = [e for e in events[name] if e["rank"] == "controller"]
@@ -529,20 +531,34 @@ def atomic_metrics(run, spec, result, events):
                                                   "parallel_identity", "evidence_identity")) and
             ref["stages"][0]["window_iterations"] == [3, 4, 5] and
             all(ref["contract"].get(k) == v for k, v in spec["contract"].items()
-                if k not in ("fault_trace_hash", "steady_window"))):
+                if k not in ("fault_trace_hash", "steady_window", "continuous_trace", "continuous_traces",
+                             "weak_scaling_trace", "applicable_intervals_s"))):
         t0 = ref["stages"][0]["t_s"]
     useful = result["progress_highwater"] * t0 if t0 is not None else None
     result.update(t_iter_0_s=t0, t_iter_post_s=[s["t_s"] for s in result["stages"][1:]],
                   ettr=useful / wall if useful is not None and wall and result["status"] == "ok" else None,
                   useful_compute_s=useful, elapsed_s=wall)
+    traces = projection_traces(spec, meta)
+    scaling = (spec["world_size"] < 256 or meta.get("weak_scaling") or "weak_scaling" in traces
+               or "applicable_intervals_s" in spec or "applicable_intervals_s" in spec["contract"])
+    if scaling:
+        result["applicable_intervals_s"] = intervals(spec["world_size"])
     if result["status"] == "ok" and spec["case_id"] == "single_gpu":
-        policy = continuous_policy(run, spec, result["layouts"], events["runtime"])
-        if policy is not None:
-            result["continuous_policy"] = policy
+        policies = continuous_policies(run, spec, result, events["runtime"], traces)
+        primary = "weak_scaling" if "weak_scaling" in traces else "continuous4"
+        if spec["world_size"] == 256 and "continuous4" in traces:
+            primary = "continuous4"
+        if primary in policies:
+            result["continuous_policy"] = policies[primary]
+        if len(traces) > 1:
+            result["continuous_policies"] = {policy["trace_hash"]: policy for policy in policies.values()}
+        if scaling and spec["model_name"] == "8b" and "weak_scaling" not in policies:
+            result["weak_scaling_unavailable"] = ("missing weak_scaling trace" if "weak_scaling" not in traces
+                                                  else "rank transitions could not be verified")
 
 
-def continuous_policy(run, spec, layouts, runtime):
-    """Project rank membership only after reproducing the observed single-fault plans."""
+def continuous_policies(run, spec, result, runtime, traces):
+    """Verify the observed transition once, then replay each declared trace independently."""
     from .plan import InfeasiblePlan, build_plan
 
     c = _parse_train(read(run / "configs/train.json"))
@@ -550,28 +566,40 @@ def continuous_policy(run, spec, layouts, runtime):
     if budget is None:
         capacities = [e.get("capacity_bytes") for e in runtime]
         if len(capacities) != c.world_size or not all(type(n) is int and n > 0 for n in capacities):
-            return None
+            return {}
         budget = min(capacities)
     args = dict(memory_budget=budget, sequence_length=c.seq, vocab_size=c.vocab)
-    trace = spec["contract"]["continuous_trace"]
     try:
         initial = build_plan(c, step=0, version=0, **args)
         fault = spec["faults"][0]
         observed = build_plan(c, step=fault["iteration"], version=1, previous=initial,
                               failed_ranks=fault["kill_ranks"], **args)
-        if {e["generation"]: e["layout_hash"] for e in layouts} != {0: initial.digest, 1: observed.digest}:
-            return None
+        if ({e["generation"]: e["layout_hash"] for e in result["layouts"]} != {0: initial.digest, 1: observed.digest}
+                or set(observed.active_ranks) != set(result["recoveries"][0]["active_ranks"])):
+            return {}
+    except InfeasiblePlan:
+        return {}
+
+    policies = {}
+    for name, trace in traces.items():
         plan = initial
-        after = []
+        after, failed = [], set()
         for fault in trace:
             hits = set(plan.active_ranks).intersection(fault["kill_ranks"])
+            failed.update(fault["kill_ranks"])
             if hits:
-                next_plan = build_plan(c, step=fault["iteration"], version=plan.version+1, previous=plan,
-                                       failed_ranks=set(plan.failed_ranks) | hits, **args)
+                # Wall-clock projection events need not have an iteration. The
+                # planner's step annotates its result; membership is independent of it.
+                try:
+                    next_plan = build_plan(c, step=fault.get("iteration", plan.step), version=plan.version+1,
+                                           previous=plan, failed_ranks=failed, **args)
+                except InfeasiblePlan:
+                    break
                 if not set(next_plan.active_ranks) <= set(plan.active_ranks) - hits:
-                    return None
+                    break
                 plan = next_plan
             after.append(list(plan.active_ranks))
-    except InfeasiblePlan:
-        return None
-    return dict(rule="rank_trace", trace_hash=digest(trace), active_after=after)
+        else:
+            if name != "weak_scaling" or after[0] == list(observed.active_ranks):
+                policies[name] = dict(rule="rank_trace", trace_hash=digest(trace), active_after=after)
+    return policies

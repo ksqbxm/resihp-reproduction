@@ -10,6 +10,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from .atomic_traces import REFERENCE_MTBF, WORLDS, intervals, projection_traces, published_weak_trace
 from .config import TrainConfig, _parse_failures, _parse_train
 from .qwen_layout import weights
 
@@ -109,7 +110,8 @@ def workload(spec):
     tp, pp = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}[name] if world == 256 else (tp, 4)
     case = spec["case_id"]
     if atomic:
-        compare("atomic world", 256, world)
+        if world not in WORLDS or (world < 256 and (name != "8b" or case not in ("no_fault", "single_gpu"))):
+            raise ValueError("invalid atomic world or scenario")
         compare("atomic repeat", 0, spec["repeat_id"])
         if case not in ("single_gpu", "no_fault") and name != "14b":
             raise ValueError("invalid atomic scenario")
@@ -163,15 +165,20 @@ def workload(spec):
     if atomic:
         compare("training seed", 1234, spec["seed"])
         compare("fault seed", 1234, spec["fault_seed"])
-        continuous_ranks = {"8b": [15, 19, 32, 50], "14b": [22, 39, 64, 101], "32b": [57, 120, 142, 192]}
-        trace = [dict(event_id=i, iteration=n-1, inject_step=n, kill_ranks=[rank])
-                 for i, (n, rank) in enumerate(zip((3, 7, 11, 15), continuous_ranks[name]))]
+        traces = projection_traces(spec)
         windows = ([[3, 4, 5]] if case == "no_fault" else
                    [[], [5, 6], [9, 10], [13, 14], [17, 18]] if case == "continuous4" else
                    [[], [5, 6, 7]])
+        mtbf = spec["contract"].get("mtbf_s")
+        if mtbf not in (list(REFERENCE_MTBF), intervals(world)):
+            raise ValueError("unexpected atomic MTBF intervals")
         contract.update(measurement_semantics=ATOMIC, lr_decay_iters=18, dataset_iters=18,
-                        projection_checkpoint_interval=20, mtbf_s=[600, 1800, 3600, 7200, 30960, 78480],
-                        steady_window=windows, continuous_trace=trace)
+                        projection_checkpoint_interval=20, mtbf_s=mtbf, steady_window=windows)
+        for key in ("continuous_trace", "weak_scaling_trace", "continuous_traces"):
+            if key in spec["contract"]:
+                contract[key] = spec["contract"][key]
+        if "applicable_intervals_s" in spec["contract"]:
+            contract["applicable_intervals_s"] = intervals(world)
     compare("contract fields", contract.keys(), spec["contract"].keys())
     for k in contract:
         compare(k, contract.get(k), spec["contract"].get(k))
@@ -180,7 +187,7 @@ def workload(spec):
     if spec["recompute"] is not (name != "8b"):
         raise ValueError("unexpected recompute")
     compare("method", "soft", spec["method"])
-    if world not in (64, 128, 256):
+    if not atomic and world not in (64, 128, 256):
         raise ValueError("unexpected world size")
     fixed = {
         "single_gpu": [13],
@@ -207,7 +214,7 @@ def workload(spec):
         horizon = 18 if case == "continuous4" else 7 if faults else 5
         compare("inject steps", [i + 1 for i in expected_times], [f["inject_step"] for f in faults])
         if case == "continuous4":
-            compare("continuous physical faults", contract["continuous_trace"], faults)
+            compare("continuous physical faults", traces.get("continuous4"), faults)
         compare("workload fingerprint", digest(contract), spec["workload_id"])
     compare("training horizon", horizon, spec["train_iters"])
     used = set()
@@ -340,8 +347,13 @@ def generate(args):
         raise FileExistsError(out / "manifest.json")
     if args.shared_cache_root and (args.cache or args.effective):
         raise ValueError("choose --shared-cache-root or the individual cache/effective paths")
+    cache_root = Path(args.shared_cache_root) if args.shared_cache_root else None
+    scoped_cache = cache_root / f"{args.world_size}g" if cache_root else None
+    flat_cache = args.world_size == 256 and scoped_cache is not None and not scoped_cache.exists()
     runs = []
     selected = []
+    paired_traces = {}
+    scaling = False
     for path in manifest["runs"]:
         spec = read(path)
         compare("world_size", args.world_size, spec["world_size"])
@@ -359,13 +371,36 @@ def generate(args):
         if mode == ATOMIC:
             compare("spec fingerprint", digest({k: v for k, v in spec.items() if k != "config_id"}),
                     spec["config_id"])
+            for source in (manifest, spec):
+                if "applicable_intervals_s" in source:
+                    compare("applicable intervals", intervals(args.world_size), source["applicable_intervals_s"])
+            # Manifest-level weak trajectories describe the 8b scaling workload.
+            traces = projection_traces(spec, manifest if spec["model_name"] == "8b" else None)
+            if spec["model_name"] == "8b":
+                for name, trace in traces.items():
+                    compare(f"paired {name} trace", paired_traces.setdefault(name, trace), trace)
+            elif not traces:
+                raise ValueError("missing atomic projection trace")
         selected.append((path, spec))
     if mode == ATOMIC:
         expected = [(model, case) for model in MODELS for case in
                     ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
                     if (model == "14b" or case in ("no_fault", "single_gpu"))
+                    and (args.world_size == 256 or model == "8b")
                     and (not args.model or model == args.model) and (not args.case or case == args.case)]
         compare("atomic matrix", sorted(expected), sorted((s["model_name"], s["case_id"]) for _, s in selected))
+        reference = next((s for _, s in selected if s["model_name"] == "8b"), None)
+        if reference and "weak_scaling" not in paired_traces and not flat_cache:
+            soft_repo = Path(os.environ.get("SOFT_REPO", ROOT.parent / "SOFT"))
+            weak_trace = published_weak_trace(soft_repo, reference)
+            if weak_trace is not None:
+                paired_traces["weak_scaling"] = weak_trace
+        scaling = (args.world_size < 256 or "weak_scaling" in paired_traces or
+                   (scoped_cache and scoped_cache.is_dir()) or "applicable_intervals_s" in manifest)
+        if scaling and reference and "weak_scaling" not in paired_traces:
+            raise ValueError("missing 8b weak_scaling trace in SOFT spec, manifest or SOFT_REPO")
+        if reference and not paired_traces:
+            raise ValueError("missing atomic projection trace")
     for path, spec in selected:
         stem = f"resihp-{spec['model_name']}-{spec['case_id']}-r{int(spec['repeat_id'])}"
         layout = topology(spec, args.tp, args.pp)
@@ -378,8 +413,9 @@ def generate(args):
         d = run / "configs"
         write(d / "soft-spec.json", spec)
         cache, effective = args.cache, args.effective
-        if args.shared_cache_root:
-            shared = Path(args.shared_cache_root) / spec["model_name"]
+        if cache_root:
+            root = scoped_cache if mode == ATOMIC and not flat_cache else cache_root
+            shared = root / spec["model_name"]
             cache, effective = shared / "samples.json", shared / "effective.json"
         write(
             run / "manifest.json",
@@ -393,6 +429,8 @@ def generate(args):
                 parallel_identity=layout,
                 cache=str(Path(cache).resolve()) if cache else None,
                 effective=str(Path(effective).resolve()) if effective else None,
+                **({"continuous_traces": paired_traces} if paired_traces and spec["model_name"] == "8b" else {}),
+                **({"weak_scaling": True} if scaling else {}),
             ),
         )
         try:
@@ -474,11 +512,19 @@ def prepare(run, verify):
             raise ValueError("missing dataset/tokenizer source hashes")
         provenance = cache.with_name("cache.json")
         exported = read(provenance) if provenance.exists() else effective
+        if "reference_contract" in exported:
+            origin = exported["reference_contract"]
+            for key in ("model_name", "world_size", "gbs", "dataset_iters"):
+                compare(f"shared cache {key}", contract[key], origin.get(key))
+        compare("shared cache dataset length", contract["dataset_iters"] * c.batch_size, len(data.arrays["sample_ids"]))
         argv = exported["generator_argv"]
         for flag, wanted in (("--eval-interval", "100000"), ("--eval-iters", "0")):
             compare(f"exported {flag}", [wanted], [v for k, v in zip(argv, argv[1:]) if k == flag])
         if "evidence_identity" in exported:
-            compare("exported sample anchors", exported["evidence_identity"]["sample_anchors"], actual["sample_anchors"])
+            identity = exported["evidence_identity"]
+            for key in ("sample_anchors", "input_sha256", "effective_model"):
+                if key == "sample_anchors" or key in identity:
+                    compare(f"exported {key}", actual[key], identity[key])
     reference_result = ref / "measurements/measurements.json"
     if reference_result.exists():
         measured = read(reference_result)
@@ -530,13 +576,14 @@ def launch(args):
         check_allocator(os.environ)
         if job or hosts:
             raise ValueError("atomic256 automatically selects the RUNNING allocation and idle nodes")
+        required_nodes = spec["world_size"] // 8
         if args.dry_run:
             job = "<selected-job>"
-            nodes = [f"node{i:02}" for i in range(32)]
+            nodes = [f"node{i:02}" for i in range(required_nodes)]
             probe_argv = idle_command(job, "<allocation-hosts>", "<allocation-node-count>")
         else:
             try:
-                job, nodes, probe_argv = select_nodes()
+                job, nodes, probe_argv = select_nodes(required_nodes)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 write(run / "status.json", dict(status="blocked", error=str(exc)))
                 raise
@@ -629,7 +676,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     gen = commands.add_parser("generate")
-    gen.add_argument("--world-size", type=int, choices=(64, 128, 256), default=128)
+    gen.add_argument("--world-size", type=int, choices=WORLDS, default=128)
     gen.add_argument("--soft-manifest", required=True)
     gen.add_argument("--output-dir", required=True)
     gen.add_argument("--model", choices=MODELS)
@@ -637,7 +684,7 @@ def main(argv=None):
     gen.add_argument("--mode", choices=("formal", "smoke", ATOMIC))
     gen.add_argument("--cache")
     gen.add_argument("--effective")
-    gen.add_argument("--shared-cache-root", help="Per-model shared exports: ROOT/{8b,14b,32b}/")
+    gen.add_argument("--shared-cache-root", help="Shared exports at ROOT/{world_size}g/{model}/ or ROOT/{model}/ for 256 GPUs")
     gen.add_argument("--tp", type=int)
     gen.add_argument("--pp", type=int)
     start = commands.add_parser("run")

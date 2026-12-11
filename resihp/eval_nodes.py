@@ -1,4 +1,4 @@
-"""Discover a 32-node allocation for an atomic256 run."""
+"""Discover the required idle nodes in the largest eligible RUNNING allocation."""
 
 import getpass
 import subprocess
@@ -13,16 +13,16 @@ def idle_command(job, hosts, count):
             "--ntasks-per-node=1", "python3", IDLE_SCRIPT]
 
 
-def select_nodes():
+def select_nodes(required_nodes=32):
     def output(argv):
         return subprocess.check_output(argv, text=True, timeout=120)
 
     queue = output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING", "-o", "%i %D %N"])
     eligible = [(int(size), int(job), hosts) for job, size, hosts in
                 (line.split() for line in queue.splitlines() if line.strip())
-                if job.isdecimal() and int(size) >= 32]
+                if job.isdecimal() and int(size) >= required_nodes]
     if not eligible:
-        raise ValueError("no RUNNING allocation with at least 32 nodes")
+        raise ValueError(f"no RUNNING allocation with at least {required_nodes} nodes")
     size, job, hosts = max(eligible)
     nodes = output(["scontrol", "show", "hostnames", hosts]).split()
     if len(nodes) != size or len(set(nodes)) != size:
@@ -37,6 +37,6 @@ def select_nodes():
     if set(states) != set(nodes):
         raise ValueError("check_idle.py did not report the entire allocation")
     idle = sorted(n for n in nodes if states[n] == "TRUE_IDLE" and n not in BLACKLIST)
-    if len(idle) < 32:
-        raise ValueError(f"only {len(idle)} eligible idle nodes; need 32")
-    return str(job), idle[:32], probe
+    if len(idle) < required_nodes:
+        raise ValueError(f"only {len(idle)} eligible idle nodes; need {required_nodes}")
+    return str(job), idle[:required_nodes], probe
