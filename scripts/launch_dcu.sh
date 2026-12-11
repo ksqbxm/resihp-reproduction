@@ -24,7 +24,7 @@ RUN_ROOT="${RUN_ROOT:-/public/home/qianyj1/harry/lxh/resihp/runs}"
 IMAGE="${RESIHP_IMAGE:-42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146}"
 IFACE="${RESIHP_IFACE:-eno1}"
 export SOFT_REPO="${SOFT_REPO:-/public/home/qianyj1/harry/lxh/SOFT}"
-#: How long node 0 waits for its own address to appear on the shared disk.
+# How long workers wait for node 0 to publish its address.
 HEAD_IP_WAIT=120
 
 PHASE="login"
@@ -141,10 +141,8 @@ fi
 
 # --- phase 2: one task per compute node, outside the container ---------------------
 #
-# The address handshake happens here, on the host, because the host is where `ip` and
-# the interface live. The file is one line of fifteen bytes used once at startup; it is
-# NOT a rendezvous store. Rendezvous is a TCPStore throughout (resihp/membership.py):
-# a shared-disk FileStore locks up at this scale and is deliberately not used.
+# Workers read the host's published IPv4 address once at startup, then use it to
+# connect to the controller's TCPStore (resihp/membership.py).
 
 if [ "$PHASE" = "node" ]; then
     NODE_ID="${SLURM_NODEID:-0}"
@@ -160,18 +158,25 @@ if [ "$PHASE" = "node" ]; then
     fi
     if [ -z "$HEAD_IP" ]; then
         if [ "$NODE_ID" = "0" ]; then
-            MY_IP="$(ip -4 -o addr show "$IFACE" | awk 'NR == 1 {split($4, a, "/"); print a[1]}')"
-            [ -n "$MY_IP" ] || { echo "node 0 has no IPv4 on $IFACE" >&2; exit 1; }
-            printf '%s\n' "$MY_IP" > "$RUN_DIR/head_ip.tmp"
+            HEAD_IP="$(ip -4 -o addr show "$IFACE" | awk 'NR == 1 {split($4, a, "/"); print a[1]}')"
+            [ -n "$HEAD_IP" ] || { echo "node 0 has no IPv4 on $IFACE" >&2; exit 1; }
+            printf '%s\n' "$HEAD_IP" > "$RUN_DIR/head_ip.tmp"
             mv "$RUN_DIR/head_ip.tmp" "$RUN_DIR/head_ip"
+            sync "$RUN_DIR/head_ip" "$RUN_DIR"
+        else
+            deadline=$((SECONDS + HEAD_IP_WAIT))
+            while :; do
+                # Refresh the directory entry on this client before opening the published file.
+                ls -la -- "$RUN_DIR" >/dev/null 2>&1 || true
+                if HEAD_IP=$(cat -- "$RUN_DIR/head_ip" 2>/dev/null) && [[ -n "$HEAD_IP" ]]; then
+                    break
+                fi
+                if (( SECONDS >= deadline )); then
+                    echo "node $NODE_ID: no head address after ${HEAD_IP_WAIT}s" >&2; exit 1
+                fi
+                sleep 1
+            done
         fi
-        for _ in $(seq 1 "$HEAD_IP_WAIT"); do
-            [ -s "$RUN_DIR/head_ip" ] && break
-            sleep 1
-        done
-        [ -s "$RUN_DIR/head_ip" ] || {
-            echo "node $NODE_ID: no head address after ${HEAD_IP_WAIT}s" >&2; exit 1; }
-        HEAD_IP="$(cat "$RUN_DIR/head_ip")"
     fi
     echo "node $NODE_ID ($(hostname)): head $HEAD_IP:$PORT"
 
@@ -182,7 +187,9 @@ if [ "$PHASE" = "node" ]; then
     DOCKER=(exec docker)
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         NODE_LOG="$RUN_DIR/attempts/0/nodes"
-        mkdir -p "$NODE_LOG"
+        mkdir -p "$NODE_LOG" "$RUN_DIR/checkpoints"
+        [[ -w "$RUN_DIR/checkpoints" && -x "$RUN_DIR/checkpoints" ]] || {
+            echo "node $NODE_ID: host cannot write to $RUN_DIR/checkpoints" >&2; exit 1; }
         CIDFILE="$NODE_LOG/$NODE_ID.cid"
         [[ ! -e "$CIDFILE" ]] || { echo "existing run container record"; exit 2; }
         # A fresh label prevents cleanup from acting on a foreign container.
@@ -265,7 +272,7 @@ if [ "$PHASE" = "container" ]; then
         fi
         LOGS="$RUN_DIR/attempts/0/ranks"
         CTRL="$RUN_DIR/attempts/0/controller.log"
-        mkdir -p "$LOGS" "$RUN_DIR/checkpoints" "$RUN_DIR/attempts/0/nodes"
+        mkdir -p "$LOGS" "$RUN_DIR/attempts/0/nodes"
         export RESIHP_CHECKPOINT_PATH="$RUN_DIR/checkpoints/index.json"
         export TMPDIR="$RUN_DIR/attempts/0/nodes/tmp-$NODE_ID"
         mkdir -p "$TMPDIR"

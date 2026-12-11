@@ -287,6 +287,63 @@ def test_atomic_explicit_allocation(tmp_path, monkeypatch):
     assert info["argv"][index:index+4] == ["--jobid", "42", "--nodelist", hosts]
 
 
+def test_node_head_ip_publication_and_refresh(tmp_path):
+    bash = str(Path(shutil.which("git")).parents[1]/"bin/bash.exe") if os.name == "nt" else "bash"
+    (tmp_path/"docker").write_bytes(b'#!/bin/sh\nprintf "%s\\n" "$@" > docker-argv\n')
+    (tmp_path/"docker").chmod(0o755)
+    # Model a client that observes the rename on its second directory scan.
+    # Advance Bash's clock in sleep so the timeout path also runs locally.
+    (tmp_path/"hooks").write_bytes(b'''export PATH="$PWD:$PATH"
+[[ $(type -P docker) == "$PWD/docker" ]] || exit 77
+ip() { echo '2: eno1 inet 10.12.13.14/24'; }
+sync() {
+    [[ $# == 2 && $1 == ./head_ip && $2 == . && ! -e head_ip.tmp ]] || return 1
+    command cat "$1" > synced || return 1
+    if [[ $OSTYPE == linux* ]]; then command sync "$@"; fi
+}
+slept=0
+ls() {
+    [[ ${!#} == . ]] || exit 97
+    echo refresh >> polls
+    if (( slept )) && [[ -f published ]]; then mv published head_ip; fi
+}
+sleep() {
+    [[ $1 == 1 && $slept == 0 ]] || exit 98
+    echo sleep >> polls
+    slept=1
+    SECONDS=$((SECONDS + 120))
+}
+''')
+
+    def node(index):
+        return subprocess.run([bash, (ROOT/"scripts/launch_dcu.sh").as_posix(), "--phase", "node",
+                               "--run-dir", ".", "--scale", "16", "--nodes", "2", "--ranks-per-node", "8"],
+                              cwd=tmp_path, env=dict(os.environ, BASH_ENV="./hooks", RESIHP_RUN_DIR="",
+                                                     RESIHP_ATOMIC="0", SLURM_NODEID=str(index)),
+                              capture_output=True, text=True, timeout=15)
+
+    addr, argv, polls = (tmp_path/name for name in ("head_ip", "docker-argv", "polls"))
+    head = node(0)
+    assert head.returncode == 0, head.stderr
+    assert (tmp_path/"synced").read_text() == addr.read_text() == "10.12.13.14\n"
+    ready = node(1)
+    assert ready.returncode == 0, ready.stderr
+    assert polls.read_text().splitlines() == ["refresh"]
+    polls.unlink()
+    addr.rename(tmp_path/"published")
+    argv.unlink()
+    worker = node(1)
+    assert worker.returncode == 0, worker.stderr
+    args = argv.read_text().splitlines()
+    assert args[args.index("--head-ip")+1] == "10.12.13.14"
+    assert polls.read_text().splitlines() == ["refresh", "sleep", "refresh"]
+    addr.unlink()
+    argv.unlink()
+    missing = node(1)
+    assert missing.returncode == 1 and "no head address after 120s" in missing.stderr
+    assert not argv.exists()
+
+
 @pytest.mark.parametrize("foreign", [False, True])
 def test_node_container_argv_and_cleanup(tmp_path, foreign):
     """Execute the real node phase with only a fake docker on PATH."""
@@ -298,7 +355,8 @@ def test_node_container_argv_and_cleanup(tmp_path, foreign):
     (tmp_path/"docker").write_bytes(b'''#!/bin/bash
 case "$1" in
     image) echo image-id ;;
-    run) printf '%s\\n' "$@" > args; while [[ "$1" != --cidfile ]]; do shift; done
+    run) [[ -d checkpoints && -w checkpoints ]] || exit 3
+         printf '%s\\n' "$@" > args; while [[ "$1" != --cidfile ]]; do shift; done
          printf '%064d\\n' 1 > "$2" ;;
     inspect) echo "$OWNER_FOR_TEST" ;;
     rm) printf '%s\\n' "$@" > removed ;;
