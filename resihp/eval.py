@@ -161,12 +161,17 @@ def workload(spec):
         measurement_semantics="compact-committed-batch-v3",
     )
     if atomic:
+        compare("training seed", 1234, spec["seed"])
+        compare("fault seed", 1234, spec["fault_seed"])
+        continuous_ranks = {"8b": [15, 19, 32, 50], "14b": [22, 39, 64, 101], "32b": [57, 120, 142, 192]}
+        trace = [dict(event_id=i, iteration=n-1, inject_step=n, kill_ranks=[rank])
+                 for i, (n, rank) in enumerate(zip((3, 7, 11, 15), continuous_ranks[name]))]
         windows = ([[3, 4, 5]] if case == "no_fault" else
                    [[], [5, 6], [9, 10], [13, 14], [17, 18]] if case == "continuous4" else
                    [[], [5, 6, 7]])
         contract.update(measurement_semantics=ATOMIC, lr_decay_iters=18, dataset_iters=18,
                         projection_checkpoint_interval=20, mtbf_s=[600, 1800, 3600, 7200, 30960, 78480],
-                        steady_window=windows)
+                        steady_window=windows, continuous_trace=trace)
     compare("contract fields", contract.keys(), spec["contract"].keys())
     for k in contract:
         compare(k, contract.get(k), spec["contract"].get(k))
@@ -201,6 +206,9 @@ def workload(spec):
     if atomic:
         horizon = 18 if case == "continuous4" else 7 if faults else 5
         compare("inject steps", [i + 1 for i in expected_times], [f["inject_step"] for f in faults])
+        if case == "continuous4":
+            compare("continuous physical faults", contract["continuous_trace"], faults)
+        compare("workload fingerprint", digest(contract), spec["workload_id"])
     compare("training horizon", horizon, spec["train_iters"])
     used = set()
     for i, e in enumerate(faults):

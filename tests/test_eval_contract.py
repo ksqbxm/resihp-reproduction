@@ -239,15 +239,14 @@ def test_materialize_matches_sample_bytes_and_rejects_changed_reference(tmp_path
         validate(*arguments)
 
 
-def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
-    """Construct rank-local events and a real shared cache, without cluster resources."""
+def fake_inputs(run, spec):
     from resihp.sample_cache import witness
 
     spec, ev, eff = reference(spec)
     cfg_dir = run / "configs"
     cache_dir = run / "data_cache"
     cache_dir.mkdir(exist_ok=True)
-    world, gbs, seq = spec["world_size"], spec["gbs"], 2048
+    gbs, seq = spec["gbs"], 2048
     n = gbs * spec["train_iters"]
     arrays = dict(
         sample_ids=np.arange(n),
@@ -276,9 +275,29 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
         sample_anchors={str(i): witness(arrays, i)[2] for i in range(8)},
     )
     write(run / "launch.json", dict(evidence_identity=identity, contract=spec["contract"]))
+    return arrays, identity
+
+
+def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepared=False):
+    """Write synthetic worker events, optionally consuming a materialized shared cache."""
+    from resihp.config import _parse_train
+    from resihp.sample_cache import Samples, witness
+
+    world, gbs = spec["world_size"], spec["gbs"]
+    if prepared:
+        from resihp.plan import build_plan
+
+        c = _parse_train(read(run / "configs/train.json"))
+        arrays = Samples(c).arrays
+        identity = read(run / "launch.json")["evidence_identity"]
+        planning = dict(memory_budget=128 * 1024**3, sequence_length=c.seq, vocab_size=c.vocab)
+        plan = build_plan(c, step=0, version=0, **planning)
+    else:
+        arrays, identity = fake_inputs(run, spec)
+    rt = identity["runtime"]
     write(
         run / "status.json",
-        dict(status="failed" if aborted else "finished", exit_code=int(aborted)),
+        dict(status="failed" if aborted else "finished", exit_code=int(aborted), synthetic=True),
     )
     events = run / "attempts/0/events"
     events.mkdir(parents=True)
@@ -309,6 +328,14 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
     gen = 0
 
     def place(gen):
+        if prepared:
+            inputs = {s.tp_members[0]: [] for s in plan.stages if s.layer_range[0] == 0}
+            for p in plan.placements:
+                if p.executor_ranks[0] in inputs:
+                    inputs[p.executor_ranks[0]].append(p.micro_batch)
+            emit(0, gen, "placement", 0, active=list(plan.active_ranks), surviving=alive.copy(),
+                 layout_hash=plan.digest, input_batches=inputs, stages=[asdict(s) for s in plan.stages])
+            return inputs
         emit(
             0,
             gen,
@@ -320,38 +347,48 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
             input_batches={"0": list(range(gbs))},
             stages=[dict(layer_range=[0, spec["model"]["layers"]], tp_members=[0])],
         )
+        return {0: list(range(gbs))}
 
     for r in alive:
-        emit(r, 0, "runtime", 0, runtime=rt, reference_runtime=rt, local_rank=r % 8)
-    place(0)
+        emit(r, 0, "runtime", 0, runtime=rt, reference_runtime=rt, local_rank=r % 8,
+             capacity_bytes=planning["memory_budget"] if prepared else None)
+    inputs = place(0)
     now = 1
     emit(0, 0, "train_ready", now, iteration=0)
     emit("controller", 0, "controller_start", 0)
     emit("controller", 0, "observed_train_ready", now)
+    total_tokens = 0
     for i in range(1, spec["train_iters"] + 1):
         now += 5.5 + host_overhead
         if i - 1 in schedule:
             now += 9
+            if spec["mode"] == "atomic256":
+                emit(0, gen, "step_start", now - 5.5 - host_overhead, iteration=i)
         samples = [witness(arrays, row) for row in range((i - 1) * gbs, i * gbs)]
+        total_tokens += sum(row[1] for row in samples)
         if i == 2 and bad == "replay":
             samples = [witness(arrays, r) for r in range(gbs)]
         if i == 2 and bad == "content":
             samples[0][2] = "f" * 64
         if i == 2 and bad == "mask":
             samples[0][1] -= 1
+        last_stages = [s for s in plan.stages if s.layer_range[1] == c.num_layers] if prepared else []
+        output_ranks = {rank for stage in last_stages for rank in stage.tp_members}
         for r in alive:
+            active = not prepared or r in plan.active_ranks
+            loss = (1.0 / len(last_stages) if r in output_ranks else None) if prepared else 1.0
             emit(
                 r,
                 gen,
                 "commit",
                 now,
                 iteration=i,
-                samples=samples if r == 0 else [],
-                loss=1.0,
+                samples=[samples[j] for j in inputs.get(r, [])],
+                loss=loss,
                 consumed_samples=i * gbs,
-                effective_tokens=i * gbs * (seq - 1),
+                effective_tokens=total_tokens if active else None,
                 save_s=3.0,
-                role_active=True,
+                role_active=active,
                 peak_bytes=120,
             )
         if i in schedule:
@@ -377,7 +414,9 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
             if spec["mode"] == "atomic256":
                 for phase in ("detection", "decision", "training_groups", "world_rebuild", "state_transfer_and_verify"):
                     emit(0, gen, "recovery_phase", now + 1, phase=phase, iteration=i, duration_s=0.5)
-            place(gen + 1)
+            if prepared:
+                plan = build_plan(c, step=i, version=gen+1, failed_ranks=killed, previous=plan, **planning)
+            inputs = place(gen + 1)
             for r in alive:
                 emit(
                     r,
@@ -387,7 +426,7 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
                     event_id=gen,
                     peak_bytes=500 + r,
                     iteration=i,
-                    cursor=i * gbs,
+                    cursor=i * gbs if not prepared or r in plan.active_ranks else None,
                     state_digest="same",
                 )
             emit("controller", gen, "returned", now + 9, event_id=gen, wall_s=9.0)

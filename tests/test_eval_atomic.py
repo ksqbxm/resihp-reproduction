@@ -43,9 +43,14 @@ def atomic_spec(root, model, case):
                          dataset_iters=18, steady_window=windows.get(case, [[], [5, 6, 7]]),
                          projection_checkpoint_interval=20, mtbf_s=[600, 1800, 3600, 7200, 30960, 78480],
                          fault_trace_hash=digest(faults), measurement_semantics="atomic256")
+    ranks = {"8b": [15, 19, 32, 50], "14b": [22, 39, 64, 101], "32b": [57, 120, 142, 192]}[model]
+    s["contract"]["continuous_trace"] = [dict(event_id=i, iteration=4*i+2, inject_step=4*i+3, kill_ranks=[r])
+                                          for i, r in enumerate(ranks)]
     if model == "8b":
         s["contract"]["recompute"] = None
     del s["config_id"]
+    s["fault_seed"] = 1234
+    s["workload_id"] = digest(s["contract"])
     s["config_id"] = digest(s)
     return s
 
@@ -62,7 +67,7 @@ def shared_inputs(root, spec):
         p = root / (key + ".npy")
         np.save(p, a)
         files[key] = dict(file=p.name, sha256=file_hash(p))
-    ev.update(runtime={"image": spec["image"]}, input_sha256={k: "fixture" for k in
+    ev.update(runtime={"image": spec["image"], "hip": "synthetic"}, input_sha256={k: "fixture" for k in
               (Path(DATA + ".bin").name, Path(DATA + ".idx").name, "tokenizer.json")},
               sample_anchors={str(i): witness(arrays, i)[2] for i in range(8)})
     write(root/"samples.json", dict(schema_version=1, seq_length=2048, seed=1234, split="98,1,1",
@@ -145,6 +150,8 @@ def test_atomic_observed_metrics(tmp_path, case):
     identity = fake_commits(run, spec)
     m = export(run)
     assert m["status"] == "ok", m["issues"]
+    assert m["checkpoint_interval"] == 20 and m["observed_checkpoint_interval"] == 1
+    assert all(step["batch_verified"] and step["gbs_consistent"] for step in m["steps"])
     assert m["lifecycle"]["init_s"] == m["lifecycle"]["teardown_s"] == 1
     assert [s["window_iterations"] for s in m["stages"]] == spec["contract"]["steady_window"]
     assert m["steps"][-1]["loss"] == 1 and m["steps"][-1]["effective_tokens_per_s"] == pytest.approx(128*2047/5.5)
@@ -157,6 +164,11 @@ def test_atomic_observed_metrics(tmp_path, case):
         assert stage["effective_tokens_per_s_alive_gpu"] == pytest.approx(128*2047/5.5/alive)
         assert m["recoveries"][-1]["peak_allocated_bytes"] == 755
         assert m["recoveries"][-1]["comm_rebuild_s"] == 1
+        assert m["recoveries"][-1]["recovery_peak_bytes"] == 755 and m["recoveries"][-1]["load_s"] is None
+        for recovery in m["recoveries"]:
+            resumed = m["steps"][recovery["iteration"]]
+            assert resumed["compute_s"] == 2.5 and resumed["commit_interval_s"] == 14.5
+            assert recovery["wall_s"] == recovery["net_s"] == 9 and recovery["recovery_credit_steps"] == 0
         ref_spec = atomic_spec(tmp_path, "14b", "no_fault")
         ref = tmp_path/"resihp-14b-no_fault-r0"
         ref.mkdir()
@@ -172,6 +184,9 @@ def test_atomic_observed_metrics(tmp_path, case):
         events.write_text("\n".join(json.dumps(e) for e in rows if e.get("phase") != "decision"))
         result = export(run)
         assert result["status"] == "incomplete" and result["recoveries"][0]["decision_s"] is None
+        events.write_text("\n".join(json.dumps(e) for e in rows if e["event"] != "step_start"))
+        result = export(run)
+        assert result["status"] == "incomplete" and result["progress_highwater"] == 2
 
 
 def test_atomic_layout_and_boundary(tmp_path):
@@ -181,6 +196,17 @@ def test_atomic_layout_and_boundary(tmp_path):
     spec["faults"][0]["inject_step"] = 4
     spec["contract"]["fault_trace_hash"] = digest(spec["faults"])
     with pytest.raises(ValueError, match="inject steps"):
+        workload(spec)
+
+
+def test_atomic_fingerprints(tmp_path):
+    spec = atomic_spec(tmp_path, "32b", "single_gpu")
+    spec["workload_id"] = "0" * 64
+    with pytest.raises(ValueError, match="workload fingerprint"):
+        workload(spec)
+    spec["contract"]["continuous_trace"][1]["kill_ranks"] = [13]
+    spec["workload_id"] = digest(spec["contract"])
+    with pytest.raises(ValueError, match="continuous_trace"):
         workload(spec)
 
 

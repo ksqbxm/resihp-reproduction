@@ -93,6 +93,16 @@ python -m resihp.eval run --run-dir "$OUT/resihp-14b-single_gpu-r0" --dry-run
 首个故障运行在同目录树中的同模型无故障结果导出后，再次执行
 `python -m resihp.eval export --run-dir "$OUT/resihp-14b-single_gpu-r0"` 即可配对计算实测窗口的 ETTR。
 
+v4 的 `checkpoint_interval=20` 供 SOFT 投影摊销保存耗时。ResiHP 在短窗口中每步实际保存，
+记录为 `observed_checkpoint_interval=1`。恢复墙钟截至控制器收到返回信号，`recovery_credit_steps=0`。
+恢复后首步从同一 rank 的 `step_start` 量到提交并扣除保存耗时。对于各模型的 `single_gpu`，
+导出器使用运行时的显存预算重建初始和故障后的计划，校验计划摘要后沿该模型的
+`contract.continuous_trace` 逐次重算活动 rank，供 SOFT 的 `rank_trace` 投影使用。
+
+安装 SOFT 的 `jsonschema>=4.18,<5` 依赖，设置 `SOFT_REPO` 指向正式分支检出目录后，
+`python -m pytest -q tests/test_eval_atomic_import.py` 使用该分支生成 spec，逐份执行
+`import-measurements` 并验证连续故障投影。该测试的共享缓存、参考观测及训练事件均为 CPU 合成数据。
+
 ## 单节点数值验收
 
 在目标镜像内暴露同一节点的两张空闲 DCU 后运行以下测试。测试用真实 RCCL 组执行 TP2 的 BF16 前向和更新，对照从相同舍入权重起步的 CPU FP32 参考模型。没有两张 HIP 设备时 pytest 会跳过该项。小模型数值结果不能用于正式吞吐表。

@@ -1,4 +1,4 @@
-"""Reconstruct verified Qwen commits and observed physical faults for SOFT v3."""
+"""Reconstruct verified Qwen commits and observed physical faults for SOFT."""
 
 import csv
 import json
@@ -133,13 +133,22 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
             if not (math.isfinite(save) and 0 < save < wall):
                 raise ValueError("invalid commit interval or save duration")
             crossed_fault = i - 1 in transitions
+            compute = None if crossed_fault else wall - save
+            if crossed_fault and spec["mode"] == ATOMIC:
+                starts = [e["monotonic_ns"] for e in events["step_start"]
+                          if e["rank"] == 0 and e["generation"] == gen and e["iteration"] == i]
+                if len(starts) != 1 or not previous <= starts[0] < now:
+                    raise ValueError("missing or invalid rank-0 resumed step_start")
+                compute = (now - starts[0]) / 1e9 - save
+                if compute <= 0:
+                    raise ValueError("invalid resumed compute duration")
             total += count
             record = dict(
                 iteration=i,
                 generation=gen,
                 commit_interval_s=wall,
                 losses_by_rank={e["rank"]: e["loss"] for e in active if e["loss"] is not None},
-                compute_s=None if crossed_fault else wall - save,
+                compute_s=compute,
                 save_s=save,
                 consumed_samples=i * spec["gbs"],
                 effective_tokens=total,
@@ -156,7 +165,7 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
                 contributions = record["losses_by_rank"]
                 if not leaders or any(rank not in contributions for rank in leaders):
                     raise ValueError("missing last-stage loss")
-                record["loss"] = sum(contributions[r] for r in leaders)
+                record.update(loss=sum(contributions[r] for r in leaders), batch_verified=True, gbs_consistent=True)
             steps.append(record)
             previous = now
         except (KeyError, TypeError, ValueError, StopIteration, IndexError) as exc:
@@ -277,11 +286,14 @@ def export(run):
     codes = events["exit_codes"][0]["codes"] if len(events["exit_codes"]) == 1 else {}
     errors = events["error"]
     recs = observed_faults(spec, events, layouts, steps, codes, errors, issues)
+    # An interrupted transition has no verified post-fault rank set. Preserve
+    # the pre-fault stage and raw events without publishing a recovery outcome.
+    unverified = recs.pop() if atomic and recs and "active_ranks" not in recs[-1] else None
     aborted = bool(recs and recs[-1].get("aborted"))
     high = len(steps)
     bounds = [0] + [r["iteration"] for r in recs]
     if not aborted and high:
-        bounds.append(high)
+        bounds.append(unverified["iteration"] if unverified else high)
     stages = []
     for a, b in zip(bounds, bounds[1:]):
         ordinary = [s for s in steps if a < s["iteration"] <= b and s["compute_s"] is not None]
@@ -369,6 +381,10 @@ def export(run):
             r["inject_step"] = r["iteration"] + 1
             peaks = [e.get("peak_bytes") for e in events["recovery_return"] if e["event_id"] == r["event_id"]]
             r["peak_allocated_bytes"] = max(peaks) if peaks and all(type(p) is int and p >= 0 for p in peaks) else None
+            r["recovery_peak_bytes"] = r["peak_allocated_bytes"]
+            r["load_s"] = None  # State transfer and verification are timed together.
+            r.setdefault("wall_s", None)
+            r.setdefault("rollback_s", None)
             if not r["no_active_target"] and not r.get("aborted") and (
                     r["peak_allocated_bytes"] is None or
                     any(r[k] is None for k in ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s"))):
@@ -458,8 +474,11 @@ def export(run):
         atomic_metrics(run, spec, result, events)
     if aborted and result["status"] != "aborted":
         # The contract reserves a terminal aborted record for a verified usable prefix.
-        recs[-1].pop("aborted")
-        recs[-1].pop("active_ranks")
+        if atomic:
+            recs.pop()
+        else:
+            recs[-1].pop("aborted")
+            recs[-1].pop("active_ranks")
     dest = run / "measurements"
     write(dest / "measurements.json", result)
     with (dest / "steps.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -496,7 +515,9 @@ def atomic_metrics(run, spec, result, events):
         result["issues"].append("missing controller lifecycle evidence")
         result["status"] = "incomplete"
     result.update(lifecycle=lifecycle, fault_steps=[f["inject_step"] for f in spec["faults"]],
-                  workload_id=digest(spec["contract"]), kind="validation" if spec["case_id"] == "continuous4" else "atomic")
+                  checkpoint_interval=spec["contract"]["projection_checkpoint_interval"],
+                  observed_checkpoint_interval=1, workload_id=spec["workload_id"],
+                  kind="validation" if spec["case_id"] == "continuous4" else "atomic")
     # Re-export a fault run after its independent no-fault run has finished.
     ref = result
     if spec["case_id"] != "no_fault":
@@ -514,3 +535,43 @@ def atomic_metrics(run, spec, result, events):
     result.update(t_iter_0_s=t0, t_iter_post_s=[s["t_s"] for s in result["stages"][1:]],
                   ettr=useful / wall if useful is not None and wall and result["status"] == "ok" else None,
                   useful_compute_s=useful, elapsed_s=wall)
+    if result["status"] == "ok" and spec["case_id"] == "single_gpu":
+        policy = continuous_policy(run, spec, result["layouts"], events["runtime"])
+        if policy is not None:
+            result["continuous_policy"] = policy
+
+
+def continuous_policy(run, spec, layouts, runtime):
+    """Project rank membership only after reproducing the observed single-fault plans."""
+    from .plan import InfeasiblePlan, build_plan
+
+    c = _parse_train(read(run / "configs/train.json"))
+    budget = c.memory_budget_bytes
+    if budget is None:
+        capacities = [e.get("capacity_bytes") for e in runtime]
+        if len(capacities) != c.world_size or not all(type(n) is int and n > 0 for n in capacities):
+            return None
+        budget = min(capacities)
+    args = dict(memory_budget=budget, sequence_length=c.seq, vocab_size=c.vocab)
+    trace = spec["contract"]["continuous_trace"]
+    try:
+        initial = build_plan(c, step=0, version=0, **args)
+        fault = spec["faults"][0]
+        observed = build_plan(c, step=fault["iteration"], version=1, previous=initial,
+                              failed_ranks=fault["kill_ranks"], **args)
+        if {e["generation"]: e["layout_hash"] for e in layouts} != {0: initial.digest, 1: observed.digest}:
+            return None
+        plan = initial
+        after = []
+        for fault in trace:
+            hits = set(plan.active_ranks).intersection(fault["kill_ranks"])
+            if hits:
+                next_plan = build_plan(c, step=fault["iteration"], version=plan.version+1, previous=plan,
+                                       failed_ranks=set(plan.failed_ranks) | hits, **args)
+                if not set(next_plan.active_ranks) <= set(plan.active_ranks) - hits:
+                    return None
+                plan = next_plan
+            after.append(list(plan.active_ranks))
+    except InfeasiblePlan:
+        return None
+    return dict(rule="rank_trace", trace_hash=digest(trace), active_after=after)
