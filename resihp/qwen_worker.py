@@ -3,7 +3,6 @@
 import json
 import math
 import os
-import signal
 import time
 from dataclasses import asdict
 
@@ -53,8 +52,8 @@ def placement(log, plan, run):
 
 
 def train(loaded, path, device):
-    from .train import runtime_identity
-    from .eval import read, compare
+    from .train import runtime_identity, terminate_worker
+    from .eval import ATOMIC, check_allocator, read, compare
     from .observe import root
 
     rank = int(os.environ["RANK"])
@@ -62,6 +61,16 @@ def train(loaded, path, device):
     c = loaded.train
     phase, step = "initialize", 0
     try:
+        spec_path = root() / "configs/soft-spec.json"
+        spec = read(spec_path) if spec_path.exists() else {}
+        atomic = spec.get("mode") == ATOMIC
+        if atomic:
+            phase = "runtime_validation"
+            check_allocator(os.environ)
+            for key, value in spec["env"].items():
+                compare(f"worker {key}", value, os.environ.get(key))
+            for key, leaf in (("TRITON_CACHE_DIR", "triton"), ("TORCHINDUCTOR_CACHE_DIR", "inductor")):
+                compare(key, f"/tmp/resihp-rank-{rank}/{leaf}", os.environ.get(key))
         if device.type == "cuda":
             properties = torch.cuda.get_device_properties(device)
             actual = dict(
@@ -103,6 +112,11 @@ def train(loaded, path, device):
         plan = build_plan(
             c, step=0, version=0, sequence_length=c.seq, vocab_size=c.vocab, memory_budget=budget
         )
+        if atomic:
+            for stage in plan.stages:
+                start = (stage.replica_id * c.pp + stage.stage_id) * c.tp
+                compare("initial TP placement", list(range(start, start + c.tp)), list(stage.tp_members))
+            compare("initial active ranks", list(range(c.world_size)), list(plan.active_ranks))
         ctl.build_training_groups(plan)
         ctl.attach_run(
             initial_run(
@@ -123,6 +137,8 @@ def train(loaded, path, device):
         schedule = {e.after_iteration: e for e in loaded.failures}
         failed = ()
         log.write("train_ready", iteration=0)
+        if rank == 0:
+            ctl.store.set("experiment/train_ready", "1")
         for step in range(1, c.iterations + 1):
             phase = "training"
             run = ctl.training_run
@@ -154,6 +170,8 @@ def train(loaded, path, device):
                 ),
             )
             event = schedule.get(step)
+            if step == c.iterations and rank == 0:
+                ctl.store.set("experiment/last_commit", "1")
             expected = set(event.failed_ranks) & set(plan.active_ranks) if event else set()
             if event:
                 prefix = f"experiment/{event.event_id}"
@@ -177,9 +195,13 @@ def train(loaded, path, device):
                 ctl.store.get(prefix + "/release")
                 if rank in expected:
                     log.write("victim", event_id=event.event_id, iteration=step)
-                    os.kill(os.getpid(), signal.SIGKILL)
+                    terminate_worker()
             phase = "membership"
+            observe_start = time.monotonic()
             lost = ctl.observe()
+            if expected and rank == 0:
+                log.write("recovery_phase", phase="detection", iteration=step,
+                          duration_s=time.monotonic() - observe_start)
             if set(lost) != expected:
                 raise RuntimeError(
                     f"unexpected membership change: expected {expected}, observed {lost}"

@@ -1,0 +1,42 @@
+"""Discover a 32-node allocation for an atomic256 run."""
+
+import getpass
+import subprocess
+
+
+IDLE_SCRIPT = "/public/home/qianyj1/harry/lxh/e2e_runs/check_idle.py"
+BLACKLIST = set("a12r1n09 a14r4n12 a14r4n14 a14r4n15 a14r4n17 f14r1n11 a12r3n01 a12r3n02 a12r4n05".split())
+
+
+def idle_command(job, hosts, count):
+    return ["srun", "--overlap", f"--jobid={job}", "-w", hosts, "-N", str(count),
+            "--ntasks-per-node=1", "python3", IDLE_SCRIPT]
+
+
+def select_nodes():
+    def output(argv):
+        return subprocess.check_output(argv, text=True, timeout=120)
+
+    queue = output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING", "-o", "%i %D %N"])
+    eligible = [(int(size), int(job), hosts) for job, size, hosts in
+                (line.split() for line in queue.splitlines() if line.strip())
+                if job.isdecimal() and int(size) >= 32]
+    if not eligible:
+        raise ValueError("no RUNNING allocation with at least 32 nodes")
+    size, job, hosts = max(eligible)
+    nodes = output(["scontrol", "show", "hostnames", hosts]).split()
+    if len(nodes) != size or len(set(nodes)) != size:
+        raise ValueError("allocation node count differs from %D")
+    probe = idle_command(job, hosts, size)
+    states = {}
+    for line in output(probe).splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] in states:
+            raise ValueError("invalid or duplicate check_idle.py record")
+        states[parts[0]] = parts[1]
+    if set(states) != set(nodes):
+        raise ValueError("check_idle.py did not report the entire allocation")
+    idle = sorted(n for n in nodes if states[n] == "TRUE_IDLE" and n not in BLACKLIST)
+    if len(idle) < 32:
+        raise ValueError(f"only {len(idle)} eligible idle nodes; need 32")
+    return str(job), idle[:32], probe

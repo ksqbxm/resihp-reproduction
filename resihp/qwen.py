@@ -234,7 +234,8 @@ class QwenUpdate:
         scale = (1 / (norm2.sqrt() + 1e-6)).clamp(max=1)
         for p in self.master.values():
             p.grad.mul_(scale)
-        lr = 1e-6 + 0.5 * 9e-6 * (1 + math.cos(math.radians(180 * self.completed / c.iterations)))
+        decay_iters = c.lr_decay_iters or c.iterations
+        lr = 1e-6 + 0.5 * 9e-6 * (1 + math.cos(math.radians(180 * self.completed / decay_iters)))
         for group in self.adam.param_groups:
             group["lr"] = lr
         self.adam.step()

@@ -44,8 +44,11 @@ class ControllerClock:
         self.i, self.start = 0, None
         self.events = Events("controller")
         self.targets = []
+        self.markers = ["train_ready", "last_commit"]
 
     def poll(self, store):
+        while self.markers and store.check([f"experiment/{self.markers[0]}"]):
+            self.events.write("observed_" + self.markers.pop(0))
         if self.i >= len(self.schedule):
             return
         prefix = f"experiment/{self.i}"

@@ -43,6 +43,7 @@ class TrainConfig:
     per_token_loss: bool = False
     scaled_init: bool = True
     config_id: str = ""
+    lr_decay_iters: int | None = None
 
     @property
     def world_size(self) -> int:
@@ -119,6 +120,8 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
     if extra - raw.keys():
         raise ConfigError(f"missing Qwen3 fields: {sorted(extra - raw.keys())}")
     unknown = raw.keys() - _TRAIN_FIELDS - _OPTIONAL_TRAIN_FIELDS - extra
+    if qwen:
+        unknown.discard("lr_decay_iters")
     if unknown:
         raise ConfigError(f"训练配置包含未知字段: {sorted(unknown)}")
     values = {field: _positive_int(raw, field, "训练配置") for field in _TRAIN_FIELDS}
@@ -126,6 +129,7 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
         raw, "memory_budget_bytes", "训练配置"
     )
     if qwen:
+        values["lr_decay_iters"] = _optional_positive_int(raw, "lr_decay_iters", "Qwen3")
         if values["micro_batch_size"] != 1:
             raise ConfigError("Qwen3 requires micro_batch_size=1")
         values.update({key: raw[key] for key in extra})

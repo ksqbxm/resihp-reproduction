@@ -74,7 +74,7 @@ def reference(spec=None):
         init_method_std=0.02,
         reset_position_ids=False,
         reset_attention_mask=False,
-        lr_decay_iters=spec["train_iters"],
+        lr_decay_iters=spec["contract"].get("lr_decay_iters", spec["train_iters"]),
         calculate_per_token_loss=False,
         scaled_init=True,
     )
@@ -304,9 +304,9 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
         )
 
     alive = list(range(world))
-    inj = spec["faults"][0]
-    boundary = inj["iteration"]
-    killed = inj["kill_ranks"]
+    schedule = {f["iteration"]: f for f in spec["faults"]}
+    killed = set()
+    gen = 0
 
     def place(gen):
         emit(
@@ -318,6 +318,7 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
             surviving=alive.copy(),
             layout_hash=str(gen),
             input_batches={"0": list(range(gbs))},
+            stages=[dict(layer_range=[0, spec["model"]["layers"]], tp_members=[0])],
         )
 
     for r in alive:
@@ -325,10 +326,11 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
     place(0)
     now = 1
     emit(0, 0, "train_ready", now, iteration=0)
+    emit("controller", 0, "controller_start", 0)
+    emit("controller", 0, "observed_train_ready", now)
     for i in range(1, spec["train_iters"] + 1):
-        post = i > boundary
         now += 5.5 + host_overhead
-        if i == boundary + 1:
+        if i - 1 in schedule:
             now += 9
         samples = [witness(arrays, row) for row in range((i - 1) * gbs, i * gbs)]
         if i == 2 and bad == "replay":
@@ -340,7 +342,7 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
         for r in alive:
             emit(
                 r,
-                int(post),
+                gen,
                 "commit",
                 now,
                 iteration=i,
@@ -352,37 +354,46 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0):
                 role_active=True,
                 peak_bytes=120,
             )
-        if i == boundary:
+        if i in schedule:
+            event = schedule[i]
+            victims = event["kill_ranks"]
+            killed.update(victims)
             emit(
                 "controller",
-                0,
+                gen,
                 "injection",
                 now,
-                event_id=0,
+                event_id=gen,
                 iteration=i,
-                failed_ranks=killed,
-                targets=killed,
+                failed_ranks=victims,
+                targets=victims,
             )
-            for r in killed:
-                emit(r, 0, "victim", now, event_id=0, iteration=i)
-            alive = [r for r in alive if r not in killed]
+            for r in victims:
+                emit(r, gen, "victim", now, event_id=gen, iteration=i)
+            alive = [r for r in alive if r not in victims]
             if aborted:
                 emit(0, 0, "error", now + 1, status="aborted", phase="recovery", iteration=i)
                 break
-            place(1)
+            if spec["mode"] == "atomic256":
+                for phase in ("detection", "decision", "training_groups", "world_rebuild", "state_transfer_and_verify"):
+                    emit(0, gen, "recovery_phase", now + 1, phase=phase, iteration=i, duration_s=0.5)
+            place(gen + 1)
             for r in alive:
                 emit(
                     r,
-                    1,
+                    gen + 1,
                     "recovery_return",
                     now + 9,
-                    event_id=0,
+                    event_id=gen,
+                    peak_bytes=500 + r,
                     iteration=i,
                     cursor=i * gbs,
                     state_digest="same",
                 )
-            emit("controller", 0, "returned", now + 9, event_id=0, wall_s=9.0)
+            emit("controller", gen, "returned", now + 9, event_id=gen, wall_s=9.0)
+            gen += 1
     if not aborted:
+        emit("controller", gen, "observed_last_commit", now)
         for r in alive:
             emit(r, 1, "finished", now + 1, iteration=i)
     emit(
@@ -443,7 +454,7 @@ def test_live_soft_matrix_and_import(tmp_path, world):
     def cli(*args):
         subprocess.run([sys.executable, str(SOFT_CLI), *map(str, args)], check=True)
 
-    cli("generate", "--world-size", world, "--output-dir", soft, "--method", "soft")
+    cli("generate", "--mode", "formal", "--world-size", world, "--output-dir", soft, "--method", "soft")
     manifest = soft / "manifest.json"
     main(
         [

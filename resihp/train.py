@@ -107,10 +107,15 @@ def fail_stop(schedule, rank: int, iteration: int) -> None:
     survivors have to recover from, and the reason the checkpoint has to be committed
     before this point rather than after it.
     """
+    if schedule.get(iteration) == rank:
+        terminate_worker()
+
+
+def terminate_worker():
     import signal
 
-    if schedule.get(iteration) == rank:
-        os.kill(os.getpid(), signal.SIGKILL)
+    # On Windows os.kill with a non-console signal calls TerminateProcess.
+    os.kill(os.getpid(), -9 if os.name == "nt" else signal.SIGKILL)
 
 
 def run_distributed(loaded):

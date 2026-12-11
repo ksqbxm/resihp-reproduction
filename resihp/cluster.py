@@ -146,6 +146,10 @@ def agent(
     streams = {}
     for rank in ranks:
         streams[rank] = (log_dir / f"rank_{rank}.out").open("w", encoding="utf-8")
+        cache_env = {}
+        if os.environ.get("RESIHP_RUN_DIR"):
+            cache_env = {"TRITON_CACHE_DIR": f"/tmp/resihp-rank-{rank}/triton",
+                         "TORCHINDUCTOR_CACHE_DIR": f"/tmp/resihp-rank-{rank}/inductor"}
         children[rank] = subprocess.Popen(
             [
                 sys.executable,
@@ -158,6 +162,7 @@ def agent(
             ],
             env={
                 **os.environ,
+                **cache_env,
                 membership.HOST_ENV: str(host),
                 membership.PORT_ENV: str(port),
                 "RANK": str(rank),
@@ -215,12 +220,15 @@ def controller(
     world_size = loaded.train.world_size
     scheduled = sorted(r for event in loaded.failures for r in event.failed_ranks)
 
-    supervisor = Supervisor(range(world_size), host=host, port=port)
-    for rank in range(world_size):
-        supervisor.register(rank, RemoteProcess(supervisor.store, rank))
+    clock = None
     if loaded.train.model_family == "qwen3":
         from .observe import ControllerClock
         clock = ControllerClock(loaded.failures, loaded.train.iterations)
+        clock.events.write("controller_start")
+    supervisor = Supervisor(range(world_size), host=host, port=port)
+    for rank in range(world_size):
+        supervisor.register(rank, RemoteProcess(supervisor.store, rank))
+    if clock:
         codes = supervisor.serve(timeout=timeout, clock=clock)
         clock.events.write("exit_codes", codes=codes)
         return codes, clock.targets

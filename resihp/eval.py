@@ -15,6 +15,11 @@ from .qwen_layout import weights
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 3
+ATOMIC = "atomic256"
+ATOMIC_VERSION = 4
+SOFT_CLUSTER = "/public/home/qianyj1/harry/lxh/SOFT"
+ATOMIC_ENV = dict(RCCL_DELAY_UNLINK_SHM="1", NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT",
+                  NU_PREALLOC_VRAM_GB="36", NU_RECOVERY_WAVE_MB="32", NU_RECOVERY_SYNC_WAVES="1")
 MODELS = {
     "8b": (36, 4096, 12288, 32, 4),
     "14b": (40, 5120, 17408, 40, 4),
@@ -49,11 +54,24 @@ def check_environment(spec):
     env = spec["env"]
     for key, value in ENV.items():
         compare(key, value, env.get(key))
-    compare(
-        "environment keys", set(ENV) | {"NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"}, set(env)
-    )
+    if spec["mode"] == ATOMIC:
+        compare("atomic environment", {**ENV, **ATOMIC_ENV}, env)
+    else:
+        required = set(ENV) | {"NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"}
+        if not required <= env.keys() or env.keys() - required - ATOMIC_ENV.keys():
+            raise ValueError("unexpected environment keys")
+        if env.get("RCCL_DELAY_UNLINK_SHM", "1") != "1":
+            raise ValueError("RCCL_DELAY_UNLINK_SHM must be 1")
     if int(env["NU_RECOVERY_WAVE_MB"]) < 1 or env["NU_RECOVERY_SYNC_WAVES"] not in ("0", "1"):
         raise ValueError("invalid wave settings")
+
+
+def check_allocator(env):
+    for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF"):
+        if "expandable_segments:true" in env.get(key, "").replace(" ", "").lower():
+            raise ValueError(f"unsupported allocator setting in {key}")
+    if env.get("NCCL_SHM_DISABLE") == "1":
+        raise ValueError("NCCL_SHM_DISABLE=1 conflicts with atomic256")
 
 
 def read(path):
@@ -84,10 +102,19 @@ def compare(label, expected, actual):
 
 
 def workload(spec):
-    compare("SOFT schema version", SCHEMA_VERSION, spec["schema_version"])
+    atomic = spec["mode"] == ATOMIC
+    compare("SOFT schema version", ATOMIC_VERSION if atomic else SCHEMA_VERSION, spec["schema_version"])
     name, world = spec["model_name"], spec["world_size"]
     l, h, f, a, tp = MODELS[name]
     tp, pp = {"8b": (8, 4), "14b": (4, 8), "32b": (8, 8)}[name] if world == 256 else (tp, 4)
+    case = spec["case_id"]
+    if atomic:
+        compare("atomic world", 256, world)
+        compare("atomic repeat", 0, spec["repeat_id"])
+        if case not in ("single_gpu", "no_fault") and name != "14b":
+            raise ValueError("invalid atomic scenario")
+        if name == "8b":
+            tp, pp = 4, 4
     m = dict(layers=l, hidden=h, ffn=f, heads=a, groups=8, kv=128)
     compare("initial model layout", dict(m, tp=tp, pp=pp), spec["model"])
     gbs = 16 * world // (tp * pp)
@@ -133,6 +160,13 @@ def workload(spec):
         ),
         measurement_semantics="compact-committed-batch-v3",
     )
+    if atomic:
+        windows = ([[3, 4, 5]] if case == "no_fault" else
+                   [[], [5, 6], [9, 10], [13, 14], [17, 18]] if case == "continuous4" else
+                   [[], [5, 6, 7]])
+        contract.update(measurement_semantics=ATOMIC, lr_decay_iters=18, dataset_iters=18,
+                        projection_checkpoint_interval=20, mtbf_s=[600, 1800, 3600, 7200, 30960, 78480],
+                        steady_window=windows)
     compare("contract fields", contract.keys(), spec["contract"].keys())
     for k in contract:
         compare(k, contract.get(k), spec["contract"].get(k))
@@ -155,13 +189,18 @@ def workload(spec):
     ):
         raise ValueError("invalid scenario")
     times = [6, 14, 22, 30] if spec["mode"] == "formal" else [3, 7, 11, 15]
+    if atomic:
+        times = [2, 6, 10, 14]  # completed commits before injection
     expected_times = times if case == "continuous4" else [] if case == "no_fault" else times[:1]
     compare("fault boundaries", expected_times, [e["iteration"] for e in faults])
-    if spec["mode"] not in ("formal", "smoke"):
+    if spec["mode"] not in ("formal", "smoke", ATOMIC):
         raise ValueError("unknown run mode")
     formal = spec["mode"] == "formal"
-    compare("reference checkpoint interval", 4 if formal else 2, spec["checkpoint_interval"])
+    compare("reference checkpoint interval", 20 if atomic else 4 if formal else 2, spec["checkpoint_interval"])
     horizon = expected_times[-1] + (6 if formal else 11) if faults else (8 if formal else 20)
+    if atomic:
+        horizon = 18 if case == "continuous4" else 7 if faults else 5
+        compare("inject steps", [i + 1 for i in expected_times], [f["inject_step"] for f in faults])
     compare("training horizon", horizon, spec["train_iters"])
     used = set()
     for i, e in enumerate(faults):
@@ -234,7 +273,7 @@ def translate(spec, cache, evidence, effective, layout):
         init_method_std=0.02,
         reset_position_ids=False,
         reset_attention_mask=False,
-        lr_decay_iters=spec["train_iters"],
+        lr_decay_iters=contract.get("lr_decay_iters", spec["train_iters"]),
     )
     for key, value in fixed.items():
         compare(key, value, effective[key])
@@ -258,6 +297,7 @@ def translate(spec, cache, evidence, effective, layout):
         rms_eps=float(em["layernorm_epsilon"]),
         dtype="bfloat16",
         recompute=spec["recompute"],
+        lr_decay_iters=effective["lr_decay_iters"],
         cache=str(cache),
         per_token_loss=effective["calculate_per_token_loss"],
         scaled_init=effective["scaled_init"],
@@ -284,18 +324,23 @@ def generate(args):
     out = external(args.output_dir)
     manifest_path = Path(args.soft_manifest).resolve()
     manifest = read(manifest_path)
-    compare("SOFT schema version", SCHEMA_VERSION, manifest["schema_version"])
+    mode = args.mode or (ATOMIC if manifest.get("mode") == ATOMIC else "formal")
+    version = ATOMIC_VERSION if mode == ATOMIC else SCHEMA_VERSION
+    compare("SOFT schema version", version, manifest["schema_version"])
     compare("world_size", args.world_size, manifest["world_size"])
     if (out / "manifest.json").exists():
         raise FileExistsError(out / "manifest.json")
+    if args.shared_cache_root and (args.cache or args.effective):
+        raise ValueError("choose --shared-cache-root or the individual cache/effective paths")
     runs = []
+    selected = []
     for path in manifest["runs"]:
         spec = read(path)
         compare("world_size", args.world_size, spec["world_size"])
         if spec["method"] != "soft" or any(
             value and spec[key] != value
             for key, value in (
-                ("mode", args.mode),
+                ("mode", mode),
                 ("model_name", args.model),
                 ("case_id", args.case),
             )
@@ -303,6 +348,17 @@ def generate(args):
             continue
         workload(spec)
         check_environment(spec)
+        if mode == ATOMIC:
+            compare("spec fingerprint", digest({k: v for k, v in spec.items() if k != "config_id"}),
+                    spec["config_id"])
+        selected.append((path, spec))
+    if mode == ATOMIC:
+        expected = [(model, case) for model in MODELS for case in
+                    ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
+                    if (model == "14b" or case in ("no_fault", "single_gpu"))
+                    and (not args.model or model == args.model) and (not args.case or case == args.case)]
+        compare("atomic matrix", sorted(expected), sorted((s["model_name"], s["case_id"]) for _, s in selected))
+    for path, spec in selected:
         stem = f"resihp-{spec['model_name']}-{spec['case_id']}-r{int(spec['repeat_id'])}"
         layout = topology(spec, args.tp, args.pp)
         if (layout["tp"], layout["pp"]) != (spec["model"]["tp"], spec["model"]["pp"]):
@@ -313,18 +369,22 @@ def generate(args):
         run.mkdir(parents=True)
         d = run / "configs"
         write(d / "soft-spec.json", spec)
+        cache, effective = args.cache, args.effective
+        if args.shared_cache_root:
+            shared = Path(args.shared_cache_root) / spec["model_name"]
+            cache, effective = shared / "samples.json", shared / "effective.json"
         write(
             run / "manifest.json",
             dict(
-                schema_version=SCHEMA_VERSION,
+                schema_version=version,
                 run_id=stem,
                 method="resihp",
                 reference=str(Path(path).resolve()),
                 reference_hash=digest(spec),
                 reference_dir=spec["output_dir"],
                 parallel_identity=layout,
-                cache=str(Path(args.cache).resolve()) if args.cache else None,
-                effective=str(Path(args.effective).resolve()) if args.effective else None,
+                cache=str(Path(cache).resolve()) if cache else None,
+                effective=str(Path(effective).resolve()) if effective else None,
             ),
         )
         try:
@@ -336,7 +396,7 @@ def generate(args):
         raise ValueError("no matching SOFT runs")
     write(
         out / "manifest.json",
-        dict(schema_version=SCHEMA_VERSION, world_size=args.world_size, runs=runs),
+        dict(schema_version=version, world_size=args.world_size, runs=runs),
     )
     print(out / "manifest.json")
 
@@ -345,6 +405,8 @@ def topology(spec, tp=None, pp=None):
     c = spec["model"]
     tp = c["tp"] if tp is None else tp
     pp = c["pp"] if pp is None else pp
+    if spec["mode"] == ATOMIC:
+        compare("atomic TP/PP", (c["tp"], c["pp"]), (tp, pp))
     world = spec["world_size"]
     if (
         min(tp, pp) < 1
@@ -395,10 +457,24 @@ def prepare(run, verify):
     compare("cache loss masking", effective["eod_mask_loss"], data.manifest["eod_mask_loss"])
     actual = dict(ev)
     actual["sample_anchors"] = {str(i): witness(data.arrays, i)[2] for i in range(8)}
+    if "sample_anchors" in ev:
+        compare("shared sample anchors", ev["sample_anchors"], actual["sample_anchors"])
+    if spec["mode"] == ATOMIC:
+        names = set(ev["input_sha256"])
+        dataset_files = {Path(DATA + ext).name for ext in (".bin", ".idx")}
+        if not dataset_files <= names or not names - dataset_files:
+            raise ValueError("missing dataset/tokenizer source hashes")
+        provenance = cache.with_name("cache.json")
+        exported = read(provenance) if provenance.exists() else effective
+        argv = exported["generator_argv"]
+        for flag, wanted in (("--eval-interval", "100000"), ("--eval-iters", "0")):
+            compare(f"exported {flag}", [wanted], [v for k, v in zip(argv, argv[1:]) if k == flag])
+        if "evidence_identity" in exported:
+            compare("exported sample anchors", exported["evidence_identity"]["sample_anchors"], actual["sample_anchors"])
     reference_result = ref / "measurements/measurements.json"
     if reference_result.exists():
         measured = read(reference_result)
-        compare("reference measurement schema", SCHEMA_VERSION, measured["schema_version"])
+        compare("reference measurement schema", spec["schema_version"], measured["schema_version"])
         if measured["status"] in ("ok", "aborted"):
             compare("measured reference identity", measured["evidence_identity"], actual)
     return c, contract, failures, actual
@@ -425,6 +501,40 @@ def materialize(run, verify):
 def launch(args):
     run = external(args.run_dir)
     spec = read(run / "configs/soft-spec.json")
+    workload(spec)
+    check_environment(spec)
+    compare("reference fingerprint", read(run / "manifest.json")["reference_hash"], digest(spec))
+    atomic = spec["mode"] == ATOMIC
+    probe_argv = None
+    job, hosts = args.jobid, args.nodelist
+    prepared = {}
+    if not args.dry_run:
+        if (run / "attempts").exists() or ((run / "status.json").exists()
+                and read(run / "status.json")["status"] != "blocked"):
+            raise FileExistsError("run already attempted")
+        try:
+            prepared = materialize(run, verify=False)
+        except (KeyError, OSError, ValueError, TypeError) as exc:
+            write(run / "status.json", dict(status="blocked", error=str(exc)))
+            raise
+    if atomic:
+        from .eval_nodes import idle_command, select_nodes
+        check_allocator(os.environ)
+        if job or hosts:
+            raise ValueError("atomic256 automatically selects the RUNNING allocation and idle nodes")
+        if args.dry_run:
+            job = "<selected-job>"
+            nodes = [f"node{i:02}" for i in range(32)]
+            probe_argv = idle_command(job, "<allocation-hosts>", "<allocation-node-count>")
+        else:
+            try:
+                job, nodes, probe_argv = select_nodes()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                write(run / "status.json", dict(status="blocked", error=str(exc)))
+                raise
+        hosts = ",".join(nodes)
+    elif not job or not hosts:
+        raise ValueError("jobid and nodelist required")
     script = ROOT / "scripts/launch_dcu.sh"
     cmd = [
         "bash",
@@ -438,18 +548,17 @@ def launch(args):
         "--output-dir",
         str(run),
         "--jobid",
-        args.jobid,
+        job,
         "--nodelist",
-        args.nodelist,
+        hosts,
         "--port",
         str(args.port),
         "--timeout",
         str(args.timeout),
     ]
-    workload(spec)
-    check_environment(spec)
-    compare("reference fingerprint", read(run / "manifest.json")["reference_hash"], digest(spec))
     env = {**os.environ, **spec["env"]}
+    if atomic:
+        env["SOFT_REPO"] = SOFT_CLUSTER
     env.update(REPO_DIR=str(ROOT), RESIHP_IMAGE=spec["image"], RESIHP_IFACE="eno1")
     info = dict(
         argv=cmd,
@@ -460,27 +569,32 @@ def launch(args):
         mounts=["/opt/hyhal:ro", "/public/home/qianyj1"],
         checkpoint_interval=1,
     )
-    if args.dry_run:
+    if atomic:
+        info.update(preflight_argv=probe_argv, jobid=job, ordered_nodes=nodes,
+                    soft_repo=env["SOFT_REPO"], train_iters=spec["train_iters"])
+    if args.dry_run and not atomic:
         probe = Path(env.get("SOFT_REPO", ROOT.parent / "SOFT")) / "experiments/e2e_eval/preflight.py"
         preview = subprocess.check_output(
             [sys.executable, str(probe), args.jobid, args.nodelist, str(info["nodes"]), str(run), "--dry-run"],
             text=True,
         )
         info["preflight_argv"] = json.loads(preview)
+    if args.dry_run:
         info["faults"] = spec["faults"]
         info["contract"] = spec["contract"]
         info["input_status"] = (
             read(run / "status.json") if (run / "status.json").exists() else "prepared"
         )
+        if atomic:
+            from .sample_cache import Samples
+            c, _, failures, _ = prepare(run, verify=False)
+            Samples(c, verify=True)
+            compare("prepared training config", asdict(c), read(run / "configs/train.json"))
+            compare("prepared physical trace", failures, read(run / "configs/faults.json"))
+            info["input_status"] = "verified shared cache and worker configs"
         print(json.dumps(info))
         return
-    if (run / "status.json").exists() and read(run / "status.json")["status"] != "blocked":
-        raise FileExistsError("run already attempted")
-    try:
-        info.update(materialize(run, verify=False))
-    except (KeyError, OSError, ValueError, TypeError) as exc:
-        write(run / "status.json", dict(status="blocked", error=str(exc)))
-        raise
+    info.update(prepared)
     write(run / "launch.json", info)
     write(run / "status.json", dict(status="incomplete"))
     try:
@@ -512,15 +626,16 @@ def main(argv=None):
     gen.add_argument("--output-dir", required=True)
     gen.add_argument("--model", choices=MODELS)
     gen.add_argument("--case")
-    gen.add_argument("--mode", choices=("formal", "smoke"), default="formal")
+    gen.add_argument("--mode", choices=("formal", "smoke", ATOMIC))
     gen.add_argument("--cache")
     gen.add_argument("--effective")
+    gen.add_argument("--shared-cache-root", help="Per-model shared exports: ROOT/{8b,14b,32b}/")
     gen.add_argument("--tp", type=int)
     gen.add_argument("--pp", type=int)
     start = commands.add_parser("run")
     start.add_argument("--run-dir", required=True)
-    start.add_argument("--jobid", required=True)
-    start.add_argument("--nodelist", required=True)
+    start.add_argument("--jobid")
+    start.add_argument("--nodelist")
     start.add_argument("--port", type=int, default=29500)
     start.add_argument("--timeout", type=int, default=86400)
     start.add_argument("--dry-run", action="store_true")

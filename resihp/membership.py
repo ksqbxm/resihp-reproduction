@@ -26,6 +26,7 @@ import json
 import socket
 import time
 from datetime import timedelta
+import os
 
 
 #: Store keys. ``arrivals`` is a counter rather than one key per rank: the membership
@@ -57,7 +58,7 @@ def connect(host: str, port: int, timeout: timedelta = DEFAULT_TIMEOUT):
     """A worker's client handle on the supervisor's store."""
     from torch.distributed import TCPStore
 
-    return TCPStore(host, int(port), is_master=False, timeout=timeout)
+    return TCPStore(host, int(port), is_master=False, timeout=timeout, use_libuv=os.name != "nt")
 
 
 def boundary(store, iteration: int, *, timeout: timedelta = DEFAULT_TIMEOUT):
@@ -99,6 +100,7 @@ class Supervisor:
             self.port,
             is_master=True,
             wait_for_workers=False,
+            use_libuv=os.name != "nt",
             timeout=DEFAULT_TIMEOUT,
         )
         self._children: dict[int, object] = {}
@@ -127,7 +129,8 @@ class Supervisor:
             child = self._children[rank]
             code = child.poll() if hasattr(child, "poll") else child.exitcode
             if code is not None:
-                self.exit_codes[rank] = int(code)
+                # Windows TerminateProcess returns the unsigned DWORD for -9.
+                self.exit_codes[rank] = -9 if os.name == "nt" and code == 0xFFFFFFF7 else int(code)
 
     # --- the rendezvous ------------------------------------------------------------
 

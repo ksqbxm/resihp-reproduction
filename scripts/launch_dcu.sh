@@ -23,6 +23,7 @@ REPO_DIR="${REPO_DIR:-/public/home/qianyj1/harry/lxh/resihp/resihp-reproduction}
 RUN_ROOT="${RUN_ROOT:-/public/home/qianyj1/harry/lxh/resihp/runs}"
 IMAGE="${RESIHP_IMAGE:-42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146}"
 IFACE="${RESIHP_IFACE:-eno1}"
+export SOFT_REPO="${SOFT_REPO:-/public/home/qianyj1/harry/lxh/SOFT}"
 #: How long node 0 waits for its own address to appear on the shared disk.
 HEAD_IP_WAIT=120
 
@@ -77,14 +78,17 @@ if [ "$PHASE" = "login" ]; then
         RUN_DIR=$(realpath -m "$RESIHP_RUN_DIR")
         REPO_REAL=$(realpath "$REPO_DIR")
         [[ "$RUN_DIR" != "$REPO_REAL" && "$RUN_DIR" != "$REPO_REAL/"* ]] || usage
-        probe=("${PYTHON:-python3}" "${SOFT_REPO:-$REPO_DIR/../SOFT}/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
+        MODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$RUN_DIR/configs/soft-spec.json")
+        probe=("${PYTHON:-python3}" "$SOFT_REPO/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
         if [[ ${DRY:-0} == 1 ]]; then
-            "${probe[@]}" --dry-run
+            if [[ "$MODE" != atomic256 ]]; then "${probe[@]}" --dry-run; fi
             echo "$NODES nodes x 8 workers; config=$CONFIG faults=$FAILURES output=$RUN_DIR image=$IMAGE"
             exit 0
         fi
         python3 -m resihp.eval_preflight "$RUN_DIR" "$CONFIG" "$FAILURES" "$SCALE"
-        if ! "${probe[@]}"; then
+        if [[ "${MODE:-}" == atomic256 ]]; then
+            python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if (m["jobid"],",".join(m["ordered_nodes"])) == tuple(sys.argv[2:]) else "allocation differs from discovery")' "$RUN_DIR/launch.json" "$JOBID" "$NODELIST"
+        elif ! "${probe[@]}"; then
             cp "$RUN_DIR/preflight/result.json" "$RUN_DIR/status.json"
             exit 1
         fi
@@ -111,7 +115,12 @@ if [ "$PHASE" = "login" ]; then
     STEP_ARGS=()
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         STEP_ARGS=(--kill-on-bad-exit=1)
-        scontrol show hostnames "$NODELIST" > "$RUN_DIR/nodelist.txt"
+        if [[ "${MODE:-}" == atomic256 ]]; then
+            export RESIHP_ATOMIC=1
+            tr ',' '\n' <<<"$NODELIST" > "$RUN_DIR/nodelist.txt"
+        else
+            scontrol show hostnames "$NODELIST" > "$RUN_DIR/nodelist.txt"
+        fi
     fi
     set +e
     srun "${STEP_ARGS[@]}" --jobid="$JOBID" --overlap --export=ALL \
@@ -139,9 +148,19 @@ fi
 
 if [ "$PHASE" = "node" ]; then
     NODE_ID="${SLURM_NODEID:-0}"
+    if [[ ${RESIHP_ATOMIC:-0} == 1 ]]; then
+        # Slurm's internal node indices need not follow the requested physical trace.
+        mapfile -t ordered < "$RUN_DIR/nodelist.txt"
+        this_node=${SLURMD_NODENAME:-$(hostname -s)}
+        NODE_ID=""
+        for idx in "${!ordered[@]}"; do
+            if [[ ${ordered[idx]} == "$this_node" ]]; then NODE_ID=$idx; break; fi
+        done
+        [[ -n "$NODE_ID" ]] || { echo "unexpected node $this_node" >&2; exit 2; }
+    fi
     if [ -z "$HEAD_IP" ]; then
         if [ "$NODE_ID" = "0" ]; then
-            MY_IP="$(ip -4 -o addr show "$IFACE" | awk '{print $4}' | cut -d/ -f1 | head -1)"
+            MY_IP="$(ip -4 -o addr show "$IFACE" | awk 'NR == 1 {split($4, a, "/"); print a[1]}')"
             [ -n "$MY_IP" ] || { echo "node 0 has no IPv4 on $IFACE" >&2; exit 1; }
             printf '%s\n' "$MY_IP" > "$RUN_DIR/head_ip.tmp"
             mv "$RUN_DIR/head_ip.tmp" "$RUN_DIR/head_ip"
@@ -189,6 +208,7 @@ if [ "$PHASE" = "node" ]; then
                    -e LAUNCH_BACKEND=torchrun -e NU_DISABLE_SPLIT_GROUP=1 -e CUDA_DEVICE_MAX_CONNECTIONS=1
                    -e TOKENIZERS_PARALLELISM=false -e NU_RECOVERY_WAVE_MB="${NU_RECOVERY_WAVE_MB:-64}"
                    -e NU_RECOVERY_SYNC_WAVES="${NU_RECOVERY_SYNC_WAVES:-0}")
+        EXTRA_ENV+=(-e SOFT_REPO -e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
     fi
     run_container() { "${DOCKER[@]}" run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \
         --ulimit memlock=-1:-1 \

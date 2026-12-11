@@ -36,6 +36,20 @@ class Child:
         self.code = -9
 
 
+def test_lifecycle_markers_are_observed_once_without_faults(tmp_path, monkeypatch):
+    monkeypatch.setenv("RESIHP_RUN_DIR", str(tmp_path))
+    clock = ControllerClock([], 5)
+    store = Store()
+    for key in ("train_ready", "last_commit"):
+        store.set("experiment/" + key, "1")
+        clock.poll(store)
+        clock.poll(store)
+    clock.events.fp.close()
+    records = [json.loads(line) for line in next(tmp_path.rglob("*.jsonl")).read_text().splitlines()]
+    assert [r["event"] for r in records] == ["observed_train_ready", "observed_last_commit"]
+    assert records[0]["monotonic_ns"] <= records[1]["monotonic_ns"]
+
+
 def test_controller_observes_group_then_inactive_target(tmp_path, monkeypatch):
     monkeypatch.setenv("RESIHP_RUN_DIR", str(tmp_path))
     clock = ControllerClock([FailureEvent(3, 12, (13,)), FailureEvent(7, 15, event_id=1)], 20)

@@ -7,7 +7,7 @@ from collections import defaultdict
 from statistics import mean
 
 from .config import _parse_train
-from .eval import SCHEMA_VERSION, digest, read, workload, write
+from .eval import ATOMIC, digest, read, workload, write
 from .sample_cache import Samples, committed_batch, witness
 
 
@@ -54,7 +54,7 @@ def events_by_kind(run, faults, issues):
                         raise ValueError("conflicting events")
                     if e["event"] == "recovery_phase" and key not in events:
                         phase, iteration, duration = e["phase"], e["iteration"], e["duration_s"]
-                        if (phase not in ("decision", "world_rebuild", "plan_agreement", "training_groups",
+                        if (phase not in ("detection", "decision", "world_rebuild", "plan_agreement", "training_groups",
                                           "state_transfer_and_verify", "state_agreement")
                                 or type(iteration) is not int or iteration not in boundaries
                                 or type(duration) not in (float, int) or not math.isfinite(duration) or duration < 0):
@@ -134,24 +134,30 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
                 raise ValueError("invalid commit interval or save duration")
             crossed_fault = i - 1 in transitions
             total += count
-            steps.append(
-                dict(
-                    iteration=i,
-                    generation=gen,
-                    commit_interval_s=wall,
-                    losses_by_rank={e["rank"]:e["loss"] for e in active if e["loss"] is not None},
-                    compute_s=None if crossed_fault else wall - save,
-                    save_s=save,
-                    consumed_samples=i * spec["gbs"],
-                    effective_tokens=total,
-                    new_effective_tokens=count,
-                    sequence_tokens=i * spec["gbs"] * data.config.seq,
-                    peak_bytes=max(
-                        (e["peak_bytes"] for e in active if e["peak_bytes"] is not None),
-                        default=None,
-                    ),
-                )
+            record = dict(
+                iteration=i,
+                generation=gen,
+                commit_interval_s=wall,
+                losses_by_rank={e["rank"]: e["loss"] for e in active if e["loss"] is not None},
+                compute_s=None if crossed_fault else wall - save,
+                save_s=save,
+                consumed_samples=i * spec["gbs"],
+                effective_tokens=total,
+                new_effective_tokens=count,
+                sequence_tokens=i * spec["gbs"] * data.config.seq,
+                peak_bytes=max((e["peak_bytes"] for e in active if e["peak_bytes"] is not None),
+                               default=None),
             )
+            if spec["mode"] == ATOMIC:
+                # Last-stage loss is already normalized by the global batch.
+                # Each TP member reports the same contribution.
+                leaders = [s["tp_members"][0] for s in layout["stages"]
+                           if s["layer_range"][1] == spec["model"]["layers"]]
+                contributions = record["losses_by_rank"]
+                if not leaders or any(rank not in contributions for rank in leaders):
+                    raise ValueError("missing last-stage loss")
+                record["loss"] = sum(contributions[r] for r in leaders)
+            steps.append(record)
             previous = now
         except (KeyError, TypeError, ValueError, StopIteration, IndexError) as exc:
             issues.append(f"step {i}: {exc}")
@@ -247,6 +253,7 @@ def observed_faults(spec, events, layouts, steps, codes, errors, issues):
 def export(run):
     spec = read(run / "configs/soft-spec.json")
     workload(spec)
+    atomic = spec["mode"] == ATOMIC
     info = read(run / "launch.json") if (run / "launch.json").exists() else {}
     outcome = read(run / "status.json") if (run / "status.json").exists() else {}
     issues = list(outcome.get("issues", []))
@@ -284,6 +291,12 @@ def export(run):
         if spec["mode"] == "formal" and len(window) < 3:
             window = []
         stage_idx = len(stages)
+        if atomic:
+            wanted = spec["contract"]["steady_window"][stage_idx]
+            window = [s for s in ordinary if s["iteration"] in wanted]
+            if [s["iteration"] for s in window] != wanted:
+                issues.append(f"incomplete atomic window at stage {stage_idx}: expected {wanted}")
+                window = []
         alive = spec["world_size"] - len({rank for r in recs[:stage_idx] for rank in r["failed_ranks"]})
         members = list(range(spec["world_size"])) if stage_idx == 0 else recs[stage_idx - 1].get("active_ranks")
         active = len(members) if members is not None else None
@@ -291,10 +304,14 @@ def export(run):
         for s in stage_steps:
             wall = s["commit_interval_s"]
             s.update(
+                samples_per_s=spec["gbs"] / wall,
                 tokens_per_s=spec["gbs"] * spec["contract"]["seq_length"] / wall,
                 effective_tokens_per_s=s["new_effective_tokens"] / wall,
                 effective_tokens_per_s_alive_gpu=s["new_effective_tokens"] / wall / alive,
             )
+            if atomic:
+                s["sequence_tokens_per_s"] = s["tokens_per_s"]
+                s["tokens_per_s"] = s["effective_tokens_per_s"]
         stages.append(
             dict(
                 stage=stage_idx,
@@ -318,6 +335,11 @@ def export(run):
                 window_iterations=[s["iteration"] for s in window],
             )
         )
+        if atomic and window:
+            elapsed = sum(s["commit_interval_s"] for s in window)
+            rate = sum(s["new_effective_tokens"] for s in window) / elapsed
+            stages[-1].update(samples_per_s=len(window) * spec["gbs"] / elapsed,
+                              effective_tokens_per_s=rate, effective_tokens_per_s_alive_gpu=rate / alive)
     for r in recs:
         phases = {
             e["phase"]: e["duration_s"]
@@ -330,7 +352,7 @@ def export(run):
             else None
         )
         r.update(
-            detection_s=None,
+            detection_s=phases.get("detection"),
             decision_s=phases.get("decision"),
             comm_rebuild_s=comm,
             state_transfer_s=phases.get("state_transfer_and_verify"),
@@ -343,6 +365,14 @@ def export(run):
                 state_transfer_s="rank 0 transfer and verify",
             ),
         )
+        if atomic:
+            r["inject_step"] = r["iteration"] + 1
+            peaks = [e.get("peak_bytes") for e in events["recovery_return"] if e["event_id"] == r["event_id"]]
+            r["peak_allocated_bytes"] = max(peaks) if peaks and all(type(p) is int and p >= 0 for p in peaks) else None
+            if not r["no_active_target"] and not r.get("aborted") and (
+                    r["peak_allocated_bytes"] is None or
+                    any(r[k] is None for k in ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s"))):
+                issues.append(f"incomplete recovery evidence at event {r['event_id']}")
     cleanup = {p.stem: p.read_text().strip() for p in run.glob("attempts/0/nodes/*.cleanup")}
     statuses = {e["status"] for e in errors} | {outcome.get("status")}
     # The launcher exits nonzero for a verified unrecoverable plan as well.
@@ -385,16 +415,12 @@ def export(run):
                 or codes != {str(r): -9 if r in victims else 0 for r in ranks}
             ):
                 issues.append("missing terminal commit, shutdown or scheduled fault")
-        if any(s["t_s"] is None for s in stages):
+        if not atomic and any(s["t_s"] is None for s in stages):
             issues.append("insufficient ordinary steps")
         status = "incomplete" if issues else ("aborted" if aborted else "ok")
-    if aborted and status != "aborted":
-        # The contract reserves a terminal aborted record for a verified usable prefix.
-        recs[-1].pop("aborted")
-        recs[-1].pop("active_ranks")
     oom = next((e for e in errors if e["status"] == "oom"), None)
     result = dict(
-        schema_version=SCHEMA_VERSION,
+        schema_version=spec["schema_version"],
         method="resihp",
         run_id=run.name,
         **{
@@ -428,6 +454,12 @@ def export(run):
         else None,
         timing_source="local rank-0 commit intervals; controller measures recovery",
     )
+    if atomic:
+        atomic_metrics(run, spec, result, events)
+    if aborted and result["status"] != "aborted":
+        # The contract reserves a terminal aborted record for a verified usable prefix.
+        recs[-1].pop("aborted")
+        recs[-1].pop("active_ranks")
     dest = run / "measurements"
     write(dest / "measurements.json", result)
     with (dest / "steps.csv").open("w", newline="", encoding="utf-8") as stream:
@@ -441,3 +473,44 @@ def export(run):
             for e in group:
                 stream.write(json.dumps(e) + "\n")
     return result
+
+
+def atomic_metrics(run, spec, result, events):
+    stamps = {}
+    for name in ("controller_start", "observed_train_ready", "observed_last_commit", "exit_codes"):
+        records = [e for e in events[name] if e["rank"] == "controller"]
+        if len(records) == 1:
+            stamps[name] = records[0]["monotonic_ns"]
+
+    def interval(a, b):
+        if a in stamps and b in stamps and stamps[b] >= stamps[a]:
+            return (stamps[b] - stamps[a]) / 1e9
+
+    lifecycle = dict(init_s=interval("controller_start", "observed_train_ready"),
+                     teardown_s=interval("observed_last_commit", "exit_codes"),
+                     source="controller monotonic clock, polled rank-0 ready and final commit")
+    wall = interval("controller_start", "exit_codes")
+    if result["status"] in ("ok", "aborted") and (lifecycle["init_s"] is None or
+            result["status"] == "ok" and (lifecycle["teardown_s"] is None or not wall
+                                          or interval("observed_train_ready", "observed_last_commit") is None)):
+        result["issues"].append("missing controller lifecycle evidence")
+        result["status"] = "incomplete"
+    result.update(lifecycle=lifecycle, fault_steps=[f["inject_step"] for f in spec["faults"]],
+                  workload_id=digest(spec["contract"]), kind="validation" if spec["case_id"] == "continuous4" else "atomic")
+    # Re-export a fault run after its independent no-fault run has finished.
+    ref = result
+    if spec["case_id"] != "no_fault":
+        path = run.parent / f"resihp-{spec['model_name']}-no_fault-r0" / "measurements/measurements.json"
+        ref = read(path) if path.is_file() else {}
+    t0 = None
+    if (ref.get("status") == "ok" and ref.get("case_id") == "no_fault" and
+            all(ref.get(k) == result[k] for k in ("method", "mode", "model_name", "repeat_id", "world_size",
+                                                  "parallel_identity", "evidence_identity")) and
+            ref["stages"][0]["window_iterations"] == [3, 4, 5] and
+            all(ref["contract"].get(k) == v for k, v in spec["contract"].items()
+                if k not in ("fault_trace_hash", "steady_window"))):
+        t0 = ref["stages"][0]["t_s"]
+    useful = result["progress_highwater"] * t0 if t0 is not None else None
+    result.update(t_iter_0_s=t0, t_iter_post_s=[s["t_s"] for s in result["stages"][1:]],
+                  ettr=useful / wall if useful is not None and wall and result["status"] == "ok" else None,
+                  useful_compute_s=useful, elapsed_s=wall)

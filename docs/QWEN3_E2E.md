@@ -62,6 +62,37 @@ REPO_DIR="$PWD" bash scripts/launch_dcu.sh --world-size 128 \
 
 正式窗口先排除跨故障步，每阶段跳过两个普通预热步，取剩余普通步的最后 3–5 个计算均值，不足 3 个不能用于正式结果。以第 6 步注入、第 12 步结束的实验为例，故障前选第 3–6 步，恢复后选第 10–12 步。`no_fault` 运行 8 步，`continuous4` 在第 6、14、22、30 步注入并运行至第 36 步。smoke 只用于功能验收。启动前被阻止的运行没有训练阶段或恢复记录。
 
+## 256 卡方案 C 的本地校验
+
+`atomic256` 使用 schema v4。8b、14b、32b 的 TP/PP/DP/GBS 分别为
+`4/4/16/256`、`4/8/8/128`、`8/8/4/64`。14b 和 32b 每层重计算，8b 关闭重计算。
+物理 rank 来自逐 run 的 SOFT spec。`inject_step=3` 对应 `iteration=2`（已经提交两步），
+恢复后的第 4 步预热，第 5–7 步计时。无故障用第 3–5 步。
+14b 连续验证在第 3、7、11、15 步注入，各段使用 spec 指定的两个稳态步。
+三类运行分别终止于第 7、5、18 步，统一使用 18 步余弦学习率周期。
+
+已有共享导出时，以下命令生成和检查首个运行。路径变量均指向仓库外的本地或共享目录。
+
+```bash
+python -m resihp.eval generate --mode atomic256 --world-size 256 \
+  --soft-manifest "$SOFT_RUNS/manifest.json" --shared-cache-root "$SHARED_CACHE" --output-dir "$OUT"
+python -m resihp.eval run --run-dir "$OUT/resihp-14b-single_gpu-r0" --dry-run
+```
+
+`SHARED_CACHE/{8b,14b,32b}/` 各含 `samples.json`、`effective.json` 和五个数组；
+也可用 `--model`、`--cache`、`--effective` 显式绑定单模型导出。导出命令证据
+`generator_argv` 取自同目录的 `cache.json` 或 `effective.json`，用于核对 eval 参数。
+每个 spec 的参考运行提供 `evidence.json`。dry-run 核对文件摘要、样本锚点和已生成的 worker 配置；
+输出中的节点名与 JOBID 是离线占位符。完整离线示例用 `python -m pytest -q tests/test_eval_atomic.py`。
+
+运行时按当前用户 RUNNING allocation 的节点数降序、JOBID 数值降序选择至少 32 节点的作业，
+通过 `srun --overlap` 执行 `check_idle.py`，取剔除黑名单后按字母排序的前 32 个空闲节点。
+每节点的物理 rank 根据保存的节点表确定。每份结果在本 run 的 `measurements/measurements.json`。
+`stages[].t_s` 为扣除同步保存的计算秒数，实际吞吐包含保存时间，有效 token 按 loss mask 计数。
+恢复峰值来自恢复区间各幸存 rank 的分配峰值。控制器用同一时钟观测启动、rank 0 就绪、最终提交和 worker 退出。
+首个故障运行在同目录树中的同模型无故障结果导出后，再次执行
+`python -m resihp.eval export --run-dir "$OUT/resihp-14b-single_gpu-r0"` 即可配对计算实测窗口的 ETTR。
+
 ## 单节点数值验收
 
 在目标镜像内暴露同一节点的两张空闲 DCU 后运行以下测试。测试用真实 RCCL 组执行 TP2 的 BF16 前向和更新，对照从相同舍入权重起步的 CPU FP32 参考模型。没有两张 HIP 设备时 pytest 会跳过该项。小模型数值结果不能用于正式吞吐表。
