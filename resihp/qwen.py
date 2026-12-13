@@ -178,11 +178,13 @@ class QwenUpdate:
             self.master[name] = m
             groups[int(p.ndim == 1)].append(m)
 
-            def accumulate(param, key=name):
-                if key in self.grad:
-                    self.grad[key].add_(param.grad)
+            # Capture only the accumulator. A hook retaining the optimizer
+            # would keep the entire old device generation alive after migration.
+            def accumulate(param, key=name, gradients=self.grad):
+                if key in gradients:
+                    gradients[key].add_(param.grad)
                 else:
-                    self.grad[key] = param.grad.detach().float().clone()
+                    gradients[key] = param.grad.detach().float().clone()
                 param.grad = None
 
             p.register_post_accumulate_grad_hook(accumulate)

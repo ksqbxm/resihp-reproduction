@@ -1,9 +1,9 @@
 """The single fail-stop recovery path (T14).
 
-Plan section 3.6 fixes exactly one recovery chain and forbids a second:
+    fail-stop -> replan -> rebuild groups -> restore state -> continue.
 
-    fail-stop -> read checkpoint / collect from healthy replicas -> restore the full
-    logical state -> replan -> rebuild groups -> continue.
+Qwen transfers live GPU shards over the survivor migration group. Control
+collectives use the Gloo world. The reference model reconstructs full tensors.
 
 This module is **orchestration only**, and it orchestrates what the plan already
 decided. The planner emits :class:`~resihp.plan.StateRoute` entries -- which state
@@ -346,16 +346,9 @@ def commit_checkpoint(
 ) -> None:
     """Safe-point step 2: gather every shard into one atomic full logical checkpoint.
 
-    Every process in ``group`` joins the gather -- a rank holding no state contributes
-    nothing -- so the union of the stages and replicas is the whole model. Only
-    ``writer`` puts the single canonical file on disk (plan 3.6).
-
-    The control plane runs this at the end of *every* iteration, not only when a
-    fail-stop is about to happen. A killed process cannot contribute to anything
-    afterwards, so the only checkpoint that can still hold the dead rank's shards is
-    one written while it was alive -- and that is what makes "the state before resume
-    is exactly the pre-failure checkpoint" true of a real kill rather than of a rank
-    that was merely excluded.
+    All surviving ranks participate. The reference model writes a single file
+    each iteration. On a scheduled Qwen save, one replica writes its shards and
+    the writer publishes the shared index after the shards have completed.
     """
     if plan.config.model_family == "qwen3":
         from .qwen_state import save
@@ -392,11 +385,13 @@ def recover(
     boundary_groups=None,
     device=None,
     gradient_groups=None,
+    migration_group=None,
 ):
     """Safe-point step 7: execute the new plan's state routes.
 
     Qwen uses live shards first and rolls back the entire model only if a shard
-    cannot be recovered. Its digest covers progress and plan agreement.
+    cannot be recovered. Its digest covers progress and plan agreement. GPU
+    payloads travel on ``migration_group``, which includes idle donor ranks.
 
     The reference path reads the checkpoint anchor, then runs one acquisition pass per source
     layout the plan's routes declare, fetching exactly the state groups those routes
@@ -415,7 +410,8 @@ def recover(
     if plan.config.model_family == "qwen3":
         from .qwen_state import restore
         return restore(run, plan, previous, rank, checkpoint_path, world_group, tp_group,
-                       executor_group, boundary_groups, device, gradient_groups=gradient_groups)
+                       executor_group, boundary_groups, device, gradient_groups=gradient_groups,
+                       migration_group=migration_group)
     anchor, completed_steps = load_anchor(checkpoint_path)
     stage = stage_of(plan, rank)
     local = {} if run is None else run.local_state()

@@ -21,7 +21,7 @@ Three consequences shape this module.
   membership, and changes every time the world is re-formed. This module owns the
   translation; every ``ranks=`` list handed to ``new_group`` passes through it.
 
-Two kinds of group exist between fail-stops:
+Groups managed by the control plane:
 
 * the **world group** -- the Gloo group over the current membership, re-formed once
   per fail-stop. Control collectives (the stop agreement, the checkpoint gather, the
@@ -30,6 +30,8 @@ Two kinds of group exist between fail-stops:
   :class:`~resihp.plan.ExecutionPlan` (NCCL on GPU, Gloo on CPU): one TP subgroup per
   active stage, one union subgroup per pipeline hop the assignment creates, and one
   group over every rank the plan places, which the DP gradient combine rides on.
+* the **migration group** -- Qwen GPU recovery includes every survivor, even an
+  idle rank that still owns a shard from the previous plan.
 
 **Consistent stop (plan 3.6).** Six conditions end the run instead of publishing a
 plan nobody can execute. Whichever rank observes one, every surviving rank raises the
@@ -70,8 +72,8 @@ _DIGEST_STOP = {"plan": "plan_disagreement", "state": "state_mismatch"}
 #: raised error instead of a job that hangs forever.
 GROUP_TIMEOUT = timedelta(seconds=300)
 
-#: Set to ``0`` to skip the post-build communicator warm-up, so that what it is worth
-#: can be measured rather than argued about (:meth:`ControlPlane._warm_up_groups`).
+#: Set to ``0`` to skip optional training warm-up. Migration always initializes
+#: its communicator with all survivors before any subset issues P2P operations.
 WARMUP_ENV = "RESIHP_GROUP_WARMUP"
 #: Set to ``1`` to hand ``init_process_group`` a ``device_id``. Off by default, and the
 #: default is the contract -- see :func:`_device_id`.
@@ -134,6 +136,7 @@ class ControlPlane:
         self.tp_group = None
         self.gradient_groups = {}
         self.executor_group = None
+        self.migration_group = None
         self.boundary_groups: dict[tuple[int, ...], object] = {}
         # Run-wide planning inputs: identical on every rank, so every rank replans
         # to the same plan. Per-rank state is attached separately by ``attach_run``.
@@ -304,6 +307,8 @@ class ControlPlane:
                 group = self._new_group(members)
                 if self.rank in members:
                     self.gradient_groups[members] = group
+            if self.training_backend == "nccl" and plan.version > 0:
+                self.migration_group = self._new_group(plan.live_ranks)
         self._warm_up_groups()
 
     def _warm_up_groups(self) -> None:
@@ -313,31 +318,33 @@ class ControlPlane:
         creating one is itself collective -- every member has to arrive. For the TP and
         executor groups that happens by itself: their first collective is an
         ``all_reduce`` or an ``all_gather_object`` every member issues at the same point
-        of the iteration. The boundary groups are the exception this method exists for.
-        Their first collective is the pipeline's ``batch_isend_irecv``
+        of the iteration. Boundary groups start with the pipeline's ``batch_isend_irecv``
         (:meth:`resihp.parallel.pp.PipelineRuntime._exchange`), which the upstream stage
         issues as sends and the downstream stage as receives -- from different lines of
-        the schedule, at different micro-batches. Nothing in between touches the group:
-        step 7's recovery runs entirely on the Gloo world group. So the communicator
-        would be built inside a batched P2P call with the two halves of the hop arriving
-        far apart, which is the shape that hangs.
+        the schedule, at different micro-batches. Migration P2P may involve only a
+        subset of the survivors, so its first collective must run here on every rank.
 
         One one-element ``all_reduce`` per group settles it, and costs one small
         collective per group per plan version.
 
         The order is the order the groups were created in -- stages by ``(replica_id,
-        stage_id)``, then hops sorted, then the executors and sorted gradient groups -- one total order
-        every rank agrees on. Each rank warms only the groups it belongs to, and a
+        stage_id)``, then hops sorted, executors, sorted gradient groups, and migration.
+        Each rank warms only the groups it belongs to, and a
         subsequence of a single total order cannot close a cycle, so this cannot
         deadlock on itself.
         """
         import torch
         import torch.distributed as dist
 
-        if self.training_backend != "nccl" or os.environ.get(WARMUP_ENV) == "0":
+        if self.training_backend != "nccl":
             return
+        groups = self._training_groups()
+        if os.environ.get(WARMUP_ENV) == "0":
+            if self.migration_group is None:
+                return
+            groups = (self.migration_group,)
         device = torch.device("cuda", torch.cuda.current_device())
-        for group in self._training_groups():
+        for group in groups:
             if group is None:
                 continue
             dist.all_reduce(torch.zeros(1, device=device), group=group)
@@ -362,7 +369,7 @@ class ControlPlane:
 
     def _training_groups(self):
         return (self.tp_group, *self.boundary_groups.values(), self.executor_group,
-                *self.gradient_groups.values())
+                *self.gradient_groups.values(), self.migration_group)
 
     def destroy_training_groups(self) -> None:
         """Release the current training groups in unison.
@@ -379,6 +386,7 @@ class ControlPlane:
         self.boundary_groups = {}
         self.gradient_groups = {}
         self.executor_group = None
+        self.migration_group = None
 
     # --- the iteration ----------------------------------------------------------------
 
@@ -435,6 +443,7 @@ class ControlPlane:
             sequence_length=self.sequence_length,
             checkpoint_path=self.checkpoint_path,
             world_group=self.world_group,
+            migration_group=self.migration_group,
             tp_group=self.tp_group,
             executor_group=self.executor_group,
             boundary_groups=self.boundary_groups,

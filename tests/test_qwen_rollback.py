@@ -1,6 +1,7 @@
 """Exercise Qwen progress commits and full-model disk recovery on one CPU rank."""
 
 import json
+import weakref
 from dataclasses import replace
 
 import pytest
@@ -51,6 +52,9 @@ def test_progress_without_checkpoint_and_live_restore(tmp_path, group):
     assert live.cursor == 2 and live.effective_tokens == 12
     assert not live.sources["checkpoint"]
     assert live.step() == run.step()
+    old_optimizer = weakref.ref(run.runtime.optimizer)
+    del run
+    assert old_optimizer() is None
 
 
 def test_disk_rollback_replays_from_older_checkpoint(tmp_path, group):

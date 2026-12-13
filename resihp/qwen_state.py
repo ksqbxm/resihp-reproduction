@@ -245,20 +245,7 @@ def read_index(path, plan, previous):
     return index, checksum
 
 
-def _replacement(old, plan, rank, tp, executor, boundaries, device, gradient_groups, effective_tokens):
-    # Park live donor state on the host before allocating the new generation.
-    if old:
-        old.stage.cpu()
-        # Moving devices may replace registered Parameter instances.
-        old.stage.shards = {
-            name: (old.stage.get_parameter(name.replace(".", "__")), axis)
-            for name, (_, axis) in old.stage.shards.items()
-        }
-        update = old.runtime.optimizer
-        for p in update.master.values():
-            p.data = p.data.cpu()
-            for f in ("exp_avg", "exp_avg_sq"):
-                update.adam.state[p][f] = update.adam.state[p][f].cpu()
+def _replacement(plan, rank, tp, executor, boundaries, device, gradient_groups, effective_tokens):
     new = Run.build(
         plan,
         rank,
@@ -295,6 +282,14 @@ def _install(new, block, value):
     target.copy_(value.view(target.dtype).reshape(target.shape))
 
 
+def _exchange(payload, peer, sending, group):
+    # One bounded packet already contains multiple logical fields. Both ends
+    # wait on the current stream before reusing the packet's device storage.
+    op = dist.P2POp(dist.isend if sending else dist.irecv, payload, peer, group=group)
+    for request in dist.batch_isend_irecv([op]):
+        request.wait()
+
+
 def _restore_disk(
     old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups
 ):
@@ -314,7 +309,7 @@ def _restore_disk(
     saved = replace(plan, step=index["step"])
     count = 0
     try:
-        new = _replacement(old, saved, rank, tp, executor, boundaries, device, gradient_groups,
+        new = _replacement(saved, rank, tp, executor, boundaries, device, gradient_groups,
                            index["effective_tokens"])
         files = {}
         with ExitStack() as stack:
@@ -363,7 +358,8 @@ def _restore_disk(
 
 
 def restore(
-    old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups
+    old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups,
+    migration_group=None,
 ):
     held = (
         (rank, old.stage.tp_size, old.stage.tp_rank, list(old.stage.shards))
@@ -387,14 +383,18 @@ def restore(
     checksum = f"{plan.digest}:{cursor}:{tokens}"
 
     sources = {"local": 0, "peer": 0, "checkpoint": 0}
+    gpu = torch.device(device).type == "cuda"
+    if gpu and migration_group is None:
+        raise ReshardError("device migration requires a survivor NCCL/RCCL group")
+    transport = migration_group if gpu else world
     issue = None
     try:
         new = _replacement(
-            old, plan, rank, tp, executor, boundaries, device, gradient_groups, tokens
+            plan, rank, tp, executor, boundaries, device, gradient_groups, tokens
         )
         schedule = [(pair, list(packets(links[pair]))) for pair in sorted(links)]
         capacity = max((size for _, batches in schedule for _, size in batches), default=0)
-        buffer = torch.empty(capacity, dtype=torch.uint8, device="cpu")
+        buffer = torch.empty(capacity, dtype=torch.uint8, device=device)
         for source, blocks in direct.items():
             for block in blocks:
                 _install(new, block, _source_bytes(old, block))
@@ -406,13 +406,13 @@ def restore(
         raise ReshardError(str(issues))
 
     # Every endpoint visits a subsequence of the same pair/packet order.
-    # Once communication begins, drain it even if packing or verification fails.
+    # Once communication begins, drain it even if packing or installation fails.
     group_rank = {owner: i for i, owner in enumerate(plan.live_ranks)}
     for (donor, target), batches in schedule:
         for batch, size in batches:
             payload = buffer[:size]
             if rank == target:
-                dist.recv(payload, src=group_rank[donor], group=world)
+                _exchange(payload, group_rank[donor], False, transport)
             if issue is None:
                 try:
                     offset = 0
@@ -429,7 +429,9 @@ def restore(
             if rank == donor:
                 if issue is not None:
                     payload.zero_()
-                dist.send(payload, dst=group_rank[target], group=world)
+                _exchange(payload, group_rank[target], True, transport)
+    if gpu:
+        torch.cuda.synchronize(device)
     issues = [x for x in gather(issue, world) if x]
     if issues:
         raise ReshardError(str(issues))

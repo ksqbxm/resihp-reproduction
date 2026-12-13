@@ -427,16 +427,14 @@ def _migration(rank, c, folder):
         if c.tp == 4:
             assert all(route.donor_kind == "checkpoint" for route in post.state_routes)
             _check_transfer_errors(recover, rank)
-        with patch.object(dist, "send", wraps=dist.send) as send, patch.object(
-            dist, "recv", wraps=dist.recv
-        ) as recv:
+        with patch.object(qwen_state, "_exchange", wraps=qwen_state._exchange) as exchange:
             run, digest = recover()
         if c.tp == 4 and rank in (3, 7):
-            recv.assert_not_called()
+            assert all(call.args[2] for call in exchange.call_args_list)
             if rank == 3:
-                assert send.call_count > 1
+                assert exchange.call_count > 1
             else:
-                send.assert_not_called()
+                exchange.assert_not_called()
         if c.dp == 2:
             read_index.assert_not_called()
         else:
