@@ -5,6 +5,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -55,6 +58,11 @@ def test_offline_cli(tmp_path, monkeypatch):
     for run in RUNS:
         info = read(out / run / "launch.json")
         assert info["commit"] == head and info["dirty"] is False
+    single = tmp_path / "single"
+    subprocess.run([*command, "--output-root", str(single), "--only", "single64"],
+                   cwd=tmp_path, check=True, timeout=60)
+    assert [p.relative_to(single).as_posix() for p in single.glob("*g/resihp-*")] == [RUNS[2]]
+    assert not list(single.rglob("attempts"))
     monkeypatch.setattr(matrix, "ROOT", repo)
     with pytest.raises(SystemExit, match="HEAD"):
         matrix.check_checkout("0" * 40)
@@ -109,3 +117,131 @@ def test_matrix_order_and_gates(tmp_path, monkeypatch, case):
         with pytest.raises(SystemExit, match="invalid"):
             matrix.main(arguments(tmp_path))
         assert events == preflight + ([] if case == "preflight" else RUNS[:1])
+
+
+@pytest.mark.parametrize("options", [
+    ["--only", "nofault64", "--dry-run"], ["--only", "single64"],
+    ["--only", "nofault32", "--jobid", "1"], ["--jobid", "1", "--nodes", "n[1-8]"],
+])
+def test_reject_invalid_selection_before_generation(tmp_path, options, capsys):
+    with pytest.raises(SystemExit) as exc:
+        matrix.main(arguments(tmp_path) + options)
+    assert exc.value.code == 2 and not (tmp_path / "out").exists()
+    if "nofault64" in options:
+        assert "reserved" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("job,nodes", [
+    ("43", "n1 n2 n3 n4"), ("42", "n1 n2 n3 n5"), ("42", "n1 n1 n2 n3"), ("42", "n1 n2"),
+])
+def test_selection_must_belong_to_one_running_job(monkeypatch, job, nodes):
+    def query(argv, **kwargs):
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        if argv[0] == "squeue":
+            assert argv[argv.index("-t") + 1] == "RUNNING"
+            return "42 4 n[1-4]"
+        assert argv[:3] == ("scontrol", "show", "hostnames")
+        return "n1 n2 n3 n4" if argv[3] == "n[1-4]" else nodes
+
+    monkeypatch.setattr(subprocess, "check_output", query)
+    with pytest.raises(SystemExit, match="RUNNING|distinct"):
+        matrix.allocation(job, "chosen", 4)
+
+
+@pytest.mark.parametrize("name,error", [
+    ("single64", None), ("nofault32", None), ("single32", None), ("single64", "cache"),
+    ("single64", "space"), ("single32", "launch"), ("single32", "status"),
+])
+def test_one_case_submission_and_archive(tmp_path, monkeypatch, capsys, name, error):
+    world, case = matrix.CASES[name]
+    for key in ("samples", "cache", "effective"):
+        write(tmp_path / f"cache/{world}g/8b/{key}.json", {"arrays": {}})
+    count = world // 8
+    paths = [f"n{i}" for i in range(count)]
+    run = tmp_path / f"out/{world}g/resihp-8b-{case}-r0"
+    evidence = dict(input_sha256={}, sample_anchors={}, effective_model={})
+    monkeypatch.setitem(matrix.CACHE_SIGNATURES, world, matrix.digest(evidence))
+    if error == "cache":
+        evidence["sample_anchors"]["0"] = "unexpected"
+    config = SimpleNamespace(lr_decay_iters=18, checkpoint_interval=20)
+    monkeypatch.setattr(matrix, "check_checkout", lambda expected: None)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=200 * 10**9 - (error == "space")))
+
+    def prepare(path, verify):
+        assert path == run and verify
+        return config, None, None, evidence
+
+    def query(argv, **kwargs):
+        assert error not in ("space", "cache")
+        if argv[0] == "squeue":
+            return f"42 {count + 1} allocated"
+        return " ".join([*paths, "n8"] if argv[-1] == "allocated" else reversed(paths))
+
+    commands = []
+
+    def simulate(action, *args, log):
+        commands.append(action)
+        if action == "generate":
+            assert args[args.index("--case") + 1] == case
+            assert args[args.index("--world-size") + 1] == str(world)
+            return
+        assert args[:2] == ("--run-dir", str(run))
+        if "--dry-run" in args:
+            return
+        assert args[2:] == ("--jobid", "42", "--nodelist", ",".join(paths))
+        for entry in ("attempts/0/endpoint.json", "checkpoints/index.json", "nodes/tmp-0/secret",
+                      "cluster.authkey", "authkey"):
+            write(run / entry, {})
+        if error == "launch":
+            raise subprocess.CalledProcessError(1, "eval")
+        write(run / "measurements/measurements.json", dict(
+            status="failed" if error == "status" else "ok", resihp_commit=SHA, dirty=False))
+
+    monkeypatch.setattr(matrix, "prepare", prepare)
+    monkeypatch.setattr(matrix, "evaluate", simulate)
+    monkeypatch.setattr(subprocess, "check_output", query)
+    args = arguments(tmp_path) + ["--only", name, "--jobid", "42", "--nodes", "selection"]
+    if error:
+        with pytest.raises(subprocess.CalledProcessError if error == "launch" else SystemExit):
+            matrix.main(args)
+    else:
+        matrix.main(args)
+    expected = [] if error == "space" else ["generate", "run"]
+    if error not in ("space", "cache"):
+        expected.append("run")
+    assert commands == expected
+    archive = tmp_path / "out" / (name + ("-FAILED.tar.gz" if error else ".tar.gz"))
+    output = capsys.readouterr().out
+    assert "Archive ready" in output and ("FAILED" if error else "OK") in output
+    assert Path(str(archive) + ".sha256").read_text().strip() == matrix.file_hash(archive) + "  " + archive.name
+    with tarfile.open(archive) as tar:
+        files = tar.getnames()
+        assert "launcher.log" in files
+        if error not in ("space", "cache"):
+            assert any(p.endswith("endpoint.json") for p in files)
+        assert not any(bad in p for p in files for bad in ("checkpoints", "tmp-", "authkey"))
+
+
+def test_missing_cache_lists_metadata_and_arrays(tmp_path):
+    write(tmp_path / "samples.json", {"arrays": {"tokens": {"file": "tokens.npy"}}})
+    with pytest.raises(SystemExit) as exc:
+        matrix.require_cache(tmp_path)
+    for name in ("cache.json", "effective.json", "tokens.npy"):
+        assert str(tmp_path / name) in str(exc.value)
+
+
+def test_stop_signals_only_own_eval_session(monkeypatch):
+    child = MagicMock(pid=5678)
+    child.__enter__.return_value = child
+    child.wait.side_effect = [KeyboardInterrupt(), 143]
+    child.poll.return_value = None
+    spawn, send = MagicMock(return_value=child), MagicMock()
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(matrix, "os", SimpleNamespace(name="posix", killpg=send))
+    monkeypatch.setattr(matrix.signal, "SIGUSR1", 10, raising=False)
+    with pytest.raises(SystemExit) as exc:
+        matrix.evaluate("run", log=object())
+    assert exc.value.code == 130 and child.wait.call_count == 2
+    assert spawn.call_args.kwargs["start_new_session"] is True
+    assert spawn.call_args.kwargs["stdin"] == subprocess.DEVNULL
+    send.assert_called_once_with(5678, 10)

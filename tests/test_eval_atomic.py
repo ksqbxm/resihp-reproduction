@@ -306,6 +306,7 @@ def test_atomic_explicit_allocation(tmp_path, monkeypatch):
     assert info["jobid"] == "42" and info["ordered_nodes"] == nodes
     index = info["argv"].index("--jobid")
     assert info["argv"][index:index+4] == ["--jobid", "42", "--nodelist", hosts]
+    assert info["argv"][info["argv"].index("--port")+1] == "0"
 
 
 def test_login_srun_stdin(tmp_path):
@@ -315,6 +316,7 @@ def test_login_srun_stdin(tmp_path):
 srun() {
     if read -r line; then exit 3; fi
     echo "$TORCH_COMPILE_DISABLE" > compile-flag
+    printf '%s\\n' "$@" > step-args
 }
 source "$0" "$@"
 ''', (ROOT/"scripts/launch_dcu.sh").as_posix(), "--scale", "8", "--jobid", "offline",
@@ -324,6 +326,61 @@ source "$0" "$@"
     result = subprocess.run(cmd, cwd=tmp_path, env=env, input="next command\n", text=True, capture_output=True)
     assert result.returncode == 0, result.stderr
     assert (tmp_path/"compile-flag").read_text().strip() == "1"
+    args = (tmp_path/"step-args").read_text(encoding="utf-8").splitlines()
+    assert args[args.index("--port")+1] == "0"
+    directory = tmp_path / args[args.index("--rendezvous-dir")+1]
+    assert directory.name.startswith("rdzv.") and directory.is_dir()
+
+
+@pytest.mark.parametrize("failed", ["none", "agent", "controller"])
+def test_head_container_reaps_both_roles(tmp_path, failed):
+    bash = str(Path(shutil.which("git")).parents[1]/"bin/bash.exe") if os.name == "nt" else "bash"
+    (tmp_path / "rdzv").mkdir()
+    cmd = [bash, "-c", r'''
+python3() {
+    [[ "$1 $2" == "-m resihp.cluster" && "$*" == *"--rendezvous-dir rdzv"* ]] || exit 7
+    echo started > "$3"
+    if [[ $3 == "$FAIL" ]]; then sleep 0.15; exit 9; fi
+    if [[ $FAIL != none ]]; then
+        trap 'echo reaped > stopped; exit 143' TERM
+        for ((i=0; i<40; i++)); do sleep 0.05; done
+        exit 8
+    fi
+}
+source "$0" "$@"
+''', (ROOT/"scripts/launch_dcu.sh").as_posix(), "--phase", "container", "--scale", "8",
+           "--nodes", "1", "--ranks-per-node", "8", "--run-dir", ".", "--head-ip", "127.0.0.1",
+           "--rendezvous-dir", "rdzv"]
+    result = subprocess.run(cmd, cwd=tmp_path, env=dict(os.environ, REPO_DIR=".", RESIHP_RUN_DIR="",
+                            SLURM_NODEID="0", FAIL=failed), capture_output=True, text=True, timeout=10)
+    assert result.returncode == (0 if failed == "none" else 9), result.stderr
+    assert (tmp_path / "controller").exists() and (tmp_path / "agent").exists()
+    assert (tmp_path / "stopped").exists() == (failed != "none")
+
+
+@pytest.mark.parametrize("missing", ["none", "release", "node"])
+def test_step_requires_all_cleanup_receipts(tmp_path, missing):
+    bash = str(Path(shutil.which("git")).parents[1]/"bin/bash.exe") if os.name == "nt" else "bash"
+    (tmp_path / "fixture.json").write_text("{}")
+    cmd = [bash, "-c", r'''
+python3() { [[ "$*" == *"--finish"* ]] && echo "${!#}" > finished; }
+scontrol() { echo node00; }
+sleep() { :; }
+srun() {
+    [[ "$*" == *"--kill-on-bad-exit=1"* ]] || return 7
+    mkdir -p attempts/0/nodes
+    echo published > "$RDZV/endpoint.json"
+    if [[ $MISSING != release ]]; then echo published > "$RDZV/released.json"; fi
+    if [[ $MISSING != node ]]; then echo absent > attempts/0/nodes/0.cleanup; fi
+}
+source "$0" "$@"
+''', (ROOT/"scripts/launch_dcu.sh").as_posix(), "--scale", "8", "--nodes", "1", "--run-dir", ".",
+           "--jobid", "offline", "--nodelist", "node00"]
+    result = subprocess.run(cmd, cwd=tmp_path, env=dict(os.environ, RESIHP_RUN_DIR=".", MISSING=missing,
+                            RESIHP_CONFIG="fixture.json", RESIHP_FAULTS="fixture.json"),
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == int(missing != "none"), result.stderr
+    assert (tmp_path / "finished").read_text().strip() == str(result.returncode)
 
 
 def test_node_head_ip_publication_and_refresh(tmp_path):
@@ -399,6 +456,7 @@ case "$1" in
          printf '%s\\n' "$@" > args; while [[ "$1" != --cidfile ]]; do shift; done
          printf '%064d\\n' 1 > "$2" ;;
     inspect) echo "$OWNER_FOR_TEST" ;;
+    ps) [[ "$*" == *"label=resihp.owner=owner"* ]] ;;
     rm) printf '%s\\n' "$@" > removed ;;
     *) exit 2 ;;
 esac

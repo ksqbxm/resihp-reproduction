@@ -37,23 +37,25 @@ never a device index: on an eight-card node rank 8 has no card 8.
 Usage, one task per node (see ``scripts/launch_dcu.sh``)::
 
     python3 -m resihp.cluster controller --config ... --failures ... \
-        --host $HEAD_IP --port 29500
+        --host $HEAD_IP --rendezvous-dir $NEW_ATTEMPT_DIR
     python3 -m resihp.cluster agent --config ... --failures ... \
-        --host $HEAD_IP --port 29500 --node-id $SLURM_NODEID --ranks-per-node 8 \
+        --host $HEAD_IP --rendezvous-dir $NEW_ATTEMPT_DIR --node-id $SLURM_NODEID --ranks-per-node 8 \
         --log-dir $RUN_DIR/logs
 """
 
 import argparse
+import errno
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import membership
+from . import membership, rendezvous
 from .config import load_config
-from .launch import DEFAULT_TIMEOUT, summarize
+from .launch import DEFAULT_TIMEOUT, cleanup_children, summarize, terminate
 from .membership import Supervisor
 
 
@@ -143,37 +145,36 @@ def agent(
     log_dir.mkdir(parents=True, exist_ok=True)
 
     children: dict[int, subprocess.Popen] = {}
-    streams = {}
-    for rank in ranks:
-        streams[rank] = (log_dir / f"rank_{rank}.out").open("w", encoding="utf-8")
-        cache_env = {}
-        if os.environ.get("RESIHP_RUN_DIR"):
-            cache_env = {"TRITON_CACHE_DIR": f"/tmp/resihp-rank-{rank}/triton",
-                         "TORCHINDUCTOR_CACHE_DIR": f"/tmp/resihp-rank-{rank}/inductor"}
-        children[rank] = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "resihp.train",
-                "--config",
-                str(config_path),
-                "--failures",
-                str(failures_path),
-            ],
-            env={
-                **os.environ,
-                **cache_env,
-                membership.HOST_ENV: str(host),
-                membership.PORT_ENV: str(port),
-                "RANK": str(rank),
-                "LOCAL_RANK": str(rank - ranks[0]),
-                "WORLD_SIZE": str(world_size),
-            },
-            stdout=streams[rank],
-            stderr=subprocess.STDOUT,
-        )
-
     try:
+        for rank in ranks:
+            cache_env = {}
+            if os.environ.get("RESIHP_RUN_DIR"):
+                cache_env = {"TRITON_CACHE_DIR": f"/tmp/resihp-rank-{rank}/triton",
+                             "TORCHINDUCTOR_CACHE_DIR": f"/tmp/resihp-rank-{rank}/inductor"}
+            with (log_dir / f"rank_{rank}.out").open("w", encoding="utf-8") as stream:
+                children[rank] = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "resihp.train",
+                        "--config",
+                        str(config_path),
+                        "--failures",
+                        str(failures_path),
+                    ],
+                    env={
+                        **os.environ,
+                        **cache_env,
+                        membership.HOST_ENV: str(host),
+                        membership.PORT_ENV: str(port),
+                        "RANK": str(rank),
+                        "LOCAL_RANK": str(rank - ranks[0]),
+                        "WORLD_SIZE": str(world_size),
+                    },
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                )
+
         running = dict(children)
         while running:
             for rank, child in list(running.items()):
@@ -188,12 +189,7 @@ def agent(
                     child.kill()
             time.sleep(membership.POLL_SECONDS)
     finally:
-        for child in children.values():
-            if child.poll() is None:
-                child.kill()
-                child.wait()
-        for stream in streams.values():
-            stream.close()
+        cleanup_children(children.values())
     return {rank: int(child.returncode) for rank, child in children.items()}
 
 
@@ -207,6 +203,7 @@ def controller(
     config_path: Path,
     failures_path: Path,
     timeout: float = DEFAULT_TIMEOUT,
+    rendezvous_dir: Path | None = None,
 ) -> tuple[dict[int, int], list[int]]:
     """Host the store, hold the process table, serve the boundaries, report the verdict.
 
@@ -225,14 +222,29 @@ def controller(
         from .observe import ControllerClock
         clock = ControllerClock(loaded.failures, loaded.train.iterations)
         clock.events.write("controller_start")
-    supervisor = Supervisor(range(world_size), host=host, port=port)
-    for rank in range(world_size):
-        supervisor.register(rank, RemoteProcess(supervisor.store, rank))
-    if clock:
+    try:
+        supervisor = Supervisor(range(world_size), host=host, port=port)
+    except (RuntimeError, OSError) as exc:
+        # Only coordinated launches can tell clients that a requested port changed.
+        busy = (getattr(exc, "errno", None) == errno.EADDRINUSE
+                or "EADDRINUSE" in str(exc) or "address already in use" in str(exc).lower())
+        if not (port and rendezvous_dir and busy):
+            raise
+        print(f"TCPStore port {port} occupied, requesting a dynamic port", flush=True)
+        supervisor = Supervisor(range(world_size), host=host, port=0)
+    try:
+        for rank in range(world_size):
+            supervisor.register(rank, RemoteProcess(supervisor.store, rank))
+        if rendezvous_dir is not None:
+            rendezvous.publish(rendezvous_dir, host, supervisor.port)
+            print(f"TCPStore listening on {host}:{supervisor.port}", flush=True)
         codes = supervisor.serve(timeout=timeout, clock=clock)
-        clock.events.write("exit_codes", codes=codes)
-        return codes, clock.targets
-    return supervisor.serve(timeout=timeout), scheduled
+        if clock:
+            clock.events.write("exit_codes", codes=codes)
+            return codes, clock.targets
+        return codes, scheduled
+    finally:
+        supervisor.close()
 
 
 # --- command line -------------------------------------------------------------------
@@ -244,12 +256,15 @@ def parse_args(argv=None):
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--failures", required=True, type=Path)
     parser.add_argument("--host", required=True, help="address the store binds to / is reached at")
-    parser.add_argument("--port", required=True, type=int)
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--rendezvous-dir", type=Path)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     parser.add_argument("--node-id", type=int, help="agent: this node's index in the node list")
     parser.add_argument("--ranks-per-node", type=int, help="agent: ranks this node hosts")
     parser.add_argument("--log-dir", type=Path, help="agent: where per-rank output is written")
     args = parser.parse_args(argv)
+    if not args.port and not args.rendezvous_dir:
+        parser.error("dynamic TCPStore port requires --rendezvous-dir")
     if args.role == "agent":
         missing = [
             name
@@ -264,6 +279,8 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     if args.role == "agent":
+        if args.rendezvous_dir:
+            args.port = rendezvous.wait_port(args.rendezvous_dir, args.host)
         agent(
             host=args.host,
             port=args.port,
@@ -281,6 +298,7 @@ def main(argv=None) -> int:
         config_path=args.config,
         failures_path=args.failures,
         timeout=args.timeout,
+        rendezvous_dir=args.rendezvous_dir,
     )
     record, ok = summarize(exit_codes, scheduled)
     print(json.dumps({"launch": record}, ensure_ascii=False), flush=True)
@@ -288,4 +306,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     raise SystemExit(main())

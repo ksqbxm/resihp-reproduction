@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 from dataclasses import asdict
@@ -683,11 +684,17 @@ def launch(args):
     info.update(prepared)
     write(run / "launch.json", info)
     write(run / "status.json", dict(status="incomplete"))
+    # During a scoped stop, let srun forward USR1 and wait for node receipts.
+    if hasattr(signal, "SIGUSR1"):
+        previous = signal.signal(signal.SIGUSR1, lambda *_: None)
     try:
         result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL)
     except OSError as exc:
         write(run / "status.json", dict(status="blocked", error=str(exc)))
         raise
+    finally:
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, previous)
     if read(run / "status.json").get("status") != "blocked":
         write(
             run / "status.json",
@@ -722,7 +729,7 @@ def main(argv=None):
     start.add_argument("--run-dir", required=True)
     start.add_argument("--jobid")
     start.add_argument("--nodelist")
-    start.add_argument("--port", type=int, default=29500)
+    start.add_argument("--port", type=int, default=0, help="TCPStore port hint (0 selects a free port)")
     start.add_argument("--timeout", type=int, default=86400)
     start.add_argument("--dry-run", action="store_true")
     exp = commands.add_parser("export")

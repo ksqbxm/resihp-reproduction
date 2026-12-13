@@ -23,10 +23,11 @@ that translation.
 """
 
 import json
-import socket
-import time
-from datetime import timedelta
 import os
+import sys
+import time
+import traceback
+from datetime import timedelta
 
 
 #: Store keys. ``arrivals`` is a counter rather than one key per rank: the membership
@@ -45,13 +46,6 @@ PORT_ENV = "RESIHP_STORE_PORT"
 DEFAULT_TIMEOUT = timedelta(seconds=300)
 #: How often the supervisor re-reads the arrival counter and the process table.
 POLL_SECONDS = 0.02
-
-
-def free_port() -> int:
-    """A port the supervisor's store can bind right now."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def connect(host: str, port: int, timeout: timedelta = DEFAULT_TIMEOUT):
@@ -93,16 +87,18 @@ class Supervisor:
         from torch.distributed import TCPStore
 
         self.host = host
-        self.port = free_port() if port is None else int(port)
         self.ranks = tuple(sorted(ranks))
+        # Bind once and keep the listener. On Linux libuv's uv_tcp_bind sets
+        # SO_REUSEADDR before bind; port 0 lets the kernel allocate it atomically.
         self.store = TCPStore(
             self.host,
-            self.port,
+            0 if port is None else int(port),
             is_master=True,
             wait_for_workers=False,
             use_libuv=os.name != "nt",
             timeout=DEFAULT_TIMEOUT,
         )
+        self.port = int(self.store.port)
         self._children: dict[int, object] = {}
         self.exit_codes: dict[int, int] = {}
 
@@ -114,6 +110,20 @@ class Supervisor:
 
     def register(self, rank: int, child) -> None:
         self._children[int(rank)] = child
+
+    def close(self) -> None:
+        """Release the store, including its references held by remote children."""
+        from .rendezvous import verify_released
+
+        if self.store is not None:
+            self._children.clear()
+            # A failed clock.poll(store) can keep the listener alive through a
+            # traceback argument even after all children have gone.
+            tb = sys.exc_info()[2]
+            if tb is not None:
+                traceback.clear_frames(tb)
+            self.store = None
+            verify_released(self.host, self.port)
 
     @property
     def alive(self) -> tuple[int, ...]:
@@ -188,6 +198,8 @@ class Supervisor:
         match a local process would be signalled by mistake.
         """
         for rank in self.alive:
+            if rank not in self._children:
+                continue
             try:
                 self._children[rank].kill()
             except (ProcessLookupError, PermissionError, OSError):

@@ -12,6 +12,27 @@
 
 两个故障用例均在已提交第 2 步、第 3 步开始前终止 rank 13。第 3 步为首个有效恢复提交，第 4 步预热。64 卡不运行无故障用例。
 
+### 仅补跑 single64
+
+在独立干净的工作树内执行。使用现有 RUNNING 作业中的 8 个明确指定的节点，脚本先检查空间至少
+200 GB、64 卡缓存文件、样本和源文件签名，确认节点归属，再通过 `check_idle.py` 实测全部空闲。
+预检失败即停止，不切换到其他作业。探测和训练均只启动 step，标准输入接 `/dev/null`。
+
+```bash
+python3 -uB scripts/run_recovery_matrix.py --only single64 \
+  --jobid '<JOBID>' --nodes '<EIGHT_NODE_HOSTLIST>' --expected-commit '<RESIHP_SHA40>' \
+  --shared-cache-root '<CACHE_ROOT>' --output-root '<NEW_RUN_ROOT>' < /dev/null
+```
+
+终端打印登录进程 PID 和 `launcher.log` 路径。前台按一次 Ctrl+C，或从另一终端核对 PID 后执行
+`kill -INT <登录进程PID>`，等待脚本回收本次 step。不要取消共享作业。脚本会打印 `Archive ready`，
+成功产物为 `single64.tar.gz` 和同名 `.sha256`，失败包带 `-FAILED`。状态以命令退出码和归档的
+`measurements.json` 为准。各次启动独立发布 `rdzv.*/endpoint.json`，退出后应有内容一致的
+`released.json` 和每节点 `attempts/0/nodes/*.cleanup`。重试请更换输出目录。
+
+`--only single32` 和 `--only nofault32` 接受 4 个节点。`--only nofault64` 为后续评测预留，
+目前会在创建目录或启动 step 前退出。下文的默认三项矩阵不用于本次补跑。
+
 ### 1. 准备共享目录与干净代码
 
 优先登录 `zz-login02`。登录节点需要 Git、Python 3.10+ 和 NumPy。计算节点需能使用合同指定的容器镜像和 Slurm 作业分配。代码、只读缓存和输出均使用所有节点及容器可见的 `/public/home/qianyj1/` 下的 NFS 绝对路径。

@@ -24,8 +24,10 @@ names was really killed and every rank it does not name exited cleanly.
 """
 
 import argparse
+from contextlib import ExitStack, suppress
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -53,6 +55,26 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def terminate(signum, _frame):
+    """Unwind the launcher's cleanup stack on SIGTERM."""
+    raise SystemExit(128 + signum)
+
+
+def cleanup_children(children):
+    """Kill any remaining local workers, then reap every successful spawn."""
+    def stop(child):
+        if child.poll() is None:
+            with suppress(ProcessLookupError):
+                child.kill()
+
+    # Run all stops before any wait, even if one cleanup raises.
+    with ExitStack() as cleanup:
+        for child in children:
+            cleanup.callback(child.wait)
+        for child in children:
+            cleanup.callback(stop, child)
+
+
 def launch(config_path: Path, failures_path: Path, *, timeout: float = DEFAULT_TIMEOUT):
     """Run the whole job and return ``(exit codes by rank, ranks the schedule killed)``."""
     loaded = load_config(config_path, failures_path)
@@ -65,17 +87,19 @@ def launch(config_path: Path, failures_path: Path, *, timeout: float = DEFAULT_T
     # has always done.
     local_world_size = int(os.environ.get(LOCAL_WORLD_SIZE_ENV, world_size))
     supervisor = Supervisor(range(world_size))
-    for rank in range(world_size):
-        environ = {
-            **os.environ,
-            **supervisor.env(),
-            "RANK": str(rank),
-            "LOCAL_RANK": str(rank % local_world_size),
-            "WORLD_SIZE": str(world_size),
-        }
-        supervisor.register(
-            rank,
-            subprocess.Popen(
+    children = []
+    with ExitStack() as cleanup:
+        cleanup.callback(supervisor.close)
+        cleanup.callback(cleanup_children, children)
+        for rank in range(world_size):
+            environ = {
+                **os.environ,
+                **supervisor.env(),
+                "RANK": str(rank),
+                "LOCAL_RANK": str(rank % local_world_size),
+                "WORLD_SIZE": str(world_size),
+            }
+            child = subprocess.Popen(
                 [
                     sys.executable,
                     "-m",
@@ -86,15 +110,16 @@ def launch(config_path: Path, failures_path: Path, *, timeout: float = DEFAULT_T
                     str(failures_path),
                 ],
                 env=environ,
-            ),
-        )
-    if loaded.train.model_family == "qwen3":
-        from .observe import ControllerClock
-        clock = ControllerClock(loaded.failures, loaded.train.iterations)
-        codes = supervisor.serve(timeout=timeout, clock=clock)
-        clock.events.write("exit_codes", codes=codes)
-        return codes, clock.targets
-    return supervisor.serve(timeout=timeout), scheduled
+            )
+            children.append(child)
+            supervisor.register(rank, child)
+        if loaded.train.model_family == "qwen3":
+            from .observe import ControllerClock
+            clock = ControllerClock(loaded.failures, loaded.train.iterations)
+            codes = supervisor.serve(timeout=timeout, clock=clock)
+            clock.events.write("exit_codes", codes=codes)
+            return codes, clock.targets
+        return supervisor.serve(timeout=timeout), scheduled
 
 
 def summarize(exit_codes, scheduled) -> tuple[dict, bool]:
@@ -128,4 +153,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     raise SystemExit(main())

@@ -28,13 +28,13 @@ IFACE="${RESIHP_IFACE:-eno1}"
 HEAD_IP_WAIT=120
 
 PHASE="login"
-SCALE=""; JOBID=""; NODELIST=""; NODES=""; PORT=29500; TIMEOUT=1800
+SCALE=""; JOBID=""; NODELIST=""; NODES=""; PORT=0; TIMEOUT=1800; RDZV=""
 HEAD_IP=""; RUN_DIR=""; SCRIPT=""; RANKS_PER_NODE=""
 
 usage() {
     cat >&2 <<'USAGE'
 usage: launch_dcu.sh --scale {2|8|16|32|64} --jobid JOBID --nodelist NODELIST --nodes N
-                     [--port 29500] [--timeout 1800] [--head-ip ADDR]
+                     [--port 0] [--timeout 1800] [--head-ip ADDR]
        launch_dcu.sh --world-size {32|64|128|256} --config TRAIN --faults FAULTS
                      --output-dir RUN --jobid JOBID --nodelist NODELIST [--dry-run]
 env overrides: REPO_DIR RUN_ROOT RESIHP_IMAGE RESIHP_IFACE
@@ -55,6 +55,7 @@ while [ $# -gt 0 ]; do
         --nodelist)        NODELIST="$2"; shift 2 ;;
         --nodes)           NODES="$2"; shift 2 ;;
         --port)            PORT="$2"; shift 2 ;;
+        --rendezvous-dir)  RDZV="$2"; shift 2 ;;
         --timeout)         TIMEOUT="$2"; shift 2 ;;
         --head-ip)         HEAD_IP="$2"; shift 2 ;;
         --phase)           PHASE="$2"; shift 2 ;;
@@ -111,8 +112,11 @@ if [ "$PHASE" = "login" ]; then
     SCRIPT="$(readlink -f "$0")"
     RUN_DIR="${RUN_DIR:-$RUN_ROOT/${SCALE}card-${JOBID}-$(date +%Y%m%d-%H%M%S)}"
     mkdir -p "$RUN_DIR/logs"
+    # Every launch, including an immediate checkpoint restart, has a private
+    # endpoint. Never consume a previous controller's NFS publication.
+    RDZV=$(mktemp -d "$RUN_DIR/rdzv.XXXXXXXX")
     echo "run directory: $RUN_DIR"
-    echo "scale $SCALE = $NODES nodes x $RANKS_PER_NODE ranks, store port $PORT"
+    echo "scale $SCALE = $NODES nodes x $RANKS_PER_NODE ranks, store endpoint $RDZV/endpoint.json"
 
     STEP_ARGS=()
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
@@ -125,15 +129,36 @@ if [ "$PHASE" = "login" ]; then
         fi
     fi
     set +e
+    trap ':' USR1
     srun "${STEP_ARGS[@]}" --jobid="$JOBID" --overlap --export=ALL \
          -w "$NODELIST" -N "$NODES" --ntasks-per-node=1 \
          bash "$SCRIPT" --phase node \
               --scale "$SCALE" --nodes "$NODES" --ranks-per-node "$RANKS_PER_NODE" \
-              --port "$PORT" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
+              --port "$PORT" --rendezvous-dir "$RDZV" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
               --script "$SCRIPT" ${HEAD_IP:+--head-ip "$HEAD_IP"} < /dev/null
     STATUS=$?
+    trap - USR1
     set -e
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        # srun has drained the step. Require positive cleanup evidence even on
+        # failure and keep the original nonzero exit code for diagnosis.
+        # Refresh directory entries before auditing receipts written over NFS.
+        for ((retry=0; retry<4; retry++)); do
+            ls -a "$RDZV" "$RUN_DIR/attempts/0/nodes" >/dev/null 2>&1 || true
+            receipts=("$RUN_DIR"/attempts/0/nodes/*.cleanup)
+            if [[ -s "$RDZV/released.json" && ${#receipts[@]} == "$NODES" ]]; then break; fi
+            sleep 1
+        done
+        if ! cmp -s "$RDZV/endpoint.json" "$RDZV/released.json"; then
+            echo "TCPStore release not confirmed in $RDZV" >&2
+            if (( STATUS == 0 )); then STATUS=1; fi
+        fi
+        for ((i=0; i<NODES; i++)); do
+            if ! grep -qxE 'absent|removed' "$RUN_DIR/attempts/0/nodes/$i.cleanup"; then
+                echo "node $i: cleanup not confirmed" >&2
+                if (( STATUS == 0 )); then STATUS=1; fi
+            fi
+        done
         python3 -m resihp.eval_preflight --finish "$RUN_DIR" "$STATUS"
     fi
     echo "run directory: $RUN_DIR"
@@ -147,6 +172,7 @@ fi
 # connect to the controller's TCPStore (resihp/membership.py).
 
 if [ "$PHASE" = "node" ]; then
+    RDZV="${RDZV:-$RUN_DIR}"
     NODE_ID="${SLURM_NODEID:-0}"
     if [[ ${RESIHP_ATOMIC:-0} == 1 ]]; then
         # Slurm's internal node indices need not follow the requested physical trace.
@@ -162,15 +188,15 @@ if [ "$PHASE" = "node" ]; then
         if [ "$NODE_ID" = "0" ]; then
             HEAD_IP="$(ip -4 -o addr show "$IFACE" | awk 'NR == 1 {split($4, a, "/"); print a[1]}')"
             [ -n "$HEAD_IP" ] || { echo "node 0 has no IPv4 on $IFACE" >&2; exit 1; }
-            printf '%s\n' "$HEAD_IP" > "$RUN_DIR/head_ip.tmp"
-            mv "$RUN_DIR/head_ip.tmp" "$RUN_DIR/head_ip"
-            sync "$RUN_DIR/head_ip" "$RUN_DIR"
+            printf '%s\n' "$HEAD_IP" > "$RDZV/head_ip.tmp"
+            mv "$RDZV/head_ip.tmp" "$RDZV/head_ip"
+            sync "$RDZV/head_ip" "$RDZV"
         else
             deadline=$((SECONDS + HEAD_IP_WAIT))
             while :; do
                 # Refresh the directory entry on this client before opening the published file.
-                ls -la -- "$RUN_DIR" >/dev/null 2>&1 || true
-                if HEAD_IP=$(cat -- "$RUN_DIR/head_ip" 2>/dev/null) && [[ -n "$HEAD_IP" ]]; then
+                ls -la -- "$RDZV" >/dev/null 2>&1 || true
+                if HEAD_IP=$(cat -- "$RDZV/head_ip" 2>/dev/null) && [[ -n "$HEAD_IP" ]]; then
                     break
                 fi
                 if (( SECONDS >= deadline )); then
@@ -186,7 +212,6 @@ if [ "$PHASE" = "node" ]; then
     # for this fabric. GLOO_SOCKET_IFNAME is as load-bearing as the NCCL ones -- the
     # world group is Gloo, and every recovery all_gather_object rides it.
     EXTRA_ENV=()
-    DOCKER=(exec docker)
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         NODE_LOG="$RUN_DIR/attempts/0/nodes"
         mkdir -p "$NODE_LOG" "$RUN_DIR/checkpoints"
@@ -197,20 +222,32 @@ if [ "$PHASE" = "node" ]; then
         # A fresh label prevents cleanup from acting on a foreign container.
         OWNER=$(cat /proc/sys/kernel/random/uuid)
         cleanup_node() {
-            local rc=$? cid label outcome=absent
+            local rc=$? cid label remaining outcome=absent
+            trap '' TERM INT USR1
+            if [[ -n ${DOCKER_PID:-} ]]; then
+                kill "$DOCKER_PID" 2>/dev/null || true
+            fi
             if [[ -s "$CIDFILE" ]]; then
                 read -r cid < "$CIDFILE" || true
                 if [[ "$cid" =~ ^[a-f0-9]{64}$ ]] && label=$(docker inspect --format '{{index .Config.Labels "resihp.owner"}}' "$cid" 2>/dev/null); then
                     if [[ "$label" == "$OWNER" ]] && docker rm -f "$cid" >/dev/null; then outcome=removed; else outcome=failed; rc=1; fi
                 fi
             fi
+            if [[ -n ${DOCKER_PID:-} ]]; then wait "$DOCKER_PID" 2>/dev/null || true; fi
+            if ! remaining=$(docker ps -aq --filter "label=resihp.owner=$OWNER") || [[ -n "$remaining" ]]; then
+                echo "node $NODE_ID: could not confirm owned container exit" >&2
+                outcome=failed
+                rc=1
+            fi
+            if [[ "$NODE_ID" == 0 && -f "$RDZV/endpoint.json" ]]; then
+                python3 "$REPO_DIR/resihp/rendezvous.py" "$RDZV" || rc=1
+            fi
             echo "$outcome" > "$NODE_LOG/$NODE_ID.cleanup"
             exit "$rc"
         }
         trap cleanup_node EXIT
-        trap 'exit 143' TERM INT
+        trap 'exit 143' TERM INT USR1
         docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$IMAGE" > "$NODE_LOG/$NODE_ID.image"
-        DOCKER=(docker)
     fi
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         EXTRA_ENV=(--cidfile "$CIDFILE" --label "resihp.owner=$OWNER" -e RESIHP_CONFIG -e RESIHP_FAULTS -e RESIHP_RUN_DIR -e RESIHP_IMAGE="$IMAGE"
@@ -219,7 +256,7 @@ if [ "$PHASE" = "node" ]; then
                    -e NU_RECOVERY_SYNC_WAVES="${NU_RECOVERY_SYNC_WAVES:-0}")
         EXTRA_ENV+=(-e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
     fi
-    run_container() { "${DOCKER[@]}" run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \
+    run_container() { exec docker run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \
         --ulimit memlock=-1:-1 \
         --device=/dev/kfd --device=/dev/mkfd --device=/dev/dri \
         --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
@@ -248,11 +285,15 @@ if [ "$PHASE" = "node" ]; then
         "$IMAGE" \
         bash "$SCRIPT" --phase container \
              --scale "$SCALE" --nodes "$NODES" --ranks-per-node "$RANKS_PER_NODE" \
-             --port "$PORT" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
+             --port "$PORT" --rendezvous-dir "$RDZV" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
              --head-ip "$HEAD_IP" --script "$SCRIPT"; }
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         run_container &
-        wait "$!"
+        DOCKER_PID=$!
+        status=0
+        wait "$DOCKER_PID" || status=$?
+        DOCKER_PID=""
+        exit "$status"
     else
         run_container
     fi
@@ -265,13 +306,17 @@ if [ "$PHASE" = "container" ]; then
     NODE_ID="${SLURM_NODEID:-0}"
     cd "$REPO_DIR"
     export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
+    [[ -d "$RDZV" && -r "$RDZV" && -x "$RDZV" ]] || {
+        echo "node $NODE_ID cannot access rendezvous directory $RDZV" >&2; exit 1; }
+    if [[ "$NODE_ID" == 0 ]]; then
+        [[ -w "$RDZV" ]] || { echo "cannot publish in $RDZV" >&2; exit 1; }
+        (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 501 )) || {
+            echo "head container requires Bash 5.1+ for wait -n -p" >&2; exit 1; }
+    fi
 
     LOGS="$RUN_DIR/logs"
     CTRL="$RUN_DIR/controller.out"
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
-        if [[ "$NODE_ID" == 0 ]]; then
-            python3 -c 'import socket,sys; s=socket.socket(); s.bind((sys.argv[1],int(sys.argv[2]))); s.close()' "$HEAD_IP" "$PORT"
-        fi
         LOGS="$RUN_DIR/attempts/0/ranks"
         CTRL="$RUN_DIR/attempts/0/controller.log"
         mkdir -p "$LOGS" "$RUN_DIR/attempts/0/nodes"
@@ -289,7 +334,7 @@ if [ "$PHASE" = "container" ]; then
     if [ "$NODE_ID" = "0" ]; then
         python3 -m resihp.cluster controller \
             --config "$CONFIG" --failures "$FAILURES" \
-            --host "$HEAD_IP" --port "$PORT" --timeout "$TIMEOUT" \
+            --host "$HEAD_IP" --port "$PORT" --rendezvous-dir "$RDZV" --timeout "$TIMEOUT" \
             > "$CTRL" 2>&1 &
         CONTROLLER_PID=$!
     fi
@@ -297,22 +342,26 @@ if [ "$PHASE" = "container" ]; then
     set +e
     python3 -m resihp.cluster agent \
         --config "$CONFIG" --failures "$FAILURES" \
-        --host "$HEAD_IP" --port "$PORT" \
+        --host "$HEAD_IP" --port "$PORT" --rendezvous-dir "$RDZV" \
         --node-id "$NODE_ID" --ranks-per-node "$RANKS_PER_NODE" \
-        --log-dir "$LOGS"
-    AGENT_STATUS=$?
-    if [[ $AGENT_STATUS != 0 && -n "$CONTROLLER_PID" ]]; then kill "$CONTROLLER_PID" 2>/dev/null || true; fi
-    set -e
-
+        --log-dir "$LOGS" &
+    AGENT_PID=$!
     if [ -n "$CONTROLLER_PID" ]; then
-        set +e
-        wait "$CONTROLLER_PID"
-        CONTROLLER_STATUS=$?
-        set -e
+        # A failed controller cannot publish a usable endpoint. Stop only its
+        # sibling, and reap both processes before the container exits.
+        wait -n -p DONE "$CONTROLLER_PID" "$AGENT_PID"
+        STATUS=$?
+        OTHER=$CONTROLLER_PID
+        if [[ "${DONE:-}" == "$CONTROLLER_PID" ]]; then OTHER=$AGENT_PID; fi
+        if (( STATUS != 0 )); then kill "$OTHER" 2>/dev/null || true; fi
+        wait "$OTHER"
+        OTHER_STATUS=$?
         cat "$CTRL"
-        exit "$CONTROLLER_STATUS"
+        if (( STATUS != 0 )); then exit "$STATUS"; fi
+        exit "$OTHER_STATUS"
     fi
-    exit "$AGENT_STATUS"
+    wait "$AGENT_PID"
+    exit $?
 fi
 
 echo "unknown phase: $PHASE" >&2
