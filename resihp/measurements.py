@@ -82,6 +82,10 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
         return []
     # Compare every executed row against the common, preflight-verified cache.
     data = Samples(_parse_train(read(run / "configs/train.json")))
+    # Older logs always saved once per step and have no explicit save marker.
+    periodic = any("checkpoint_saved" in e for e in events["commit"])
+    if periodic and data.config.checkpoint_interval != spec["checkpoint_interval"]:
+        raise ValueError("training checkpoint interval differs from the workload")
     ready = [e for e in events["train_ready"] if e["rank"] == 0]
     if len(ready) != 1:
         raise ValueError("missing unique rank-0 train_ready")
@@ -132,8 +136,21 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
             anchor = next(e for e in group if e["rank"] == 0)
             now, save = anchor["monotonic_ns"], anchor["save_s"]
             wall = (now - previous) / 1e9
-            if not (math.isfinite(save) and 0 < save < wall):
+            saved = not periodic or i % data.config.checkpoint_interval == 0
+            if any(
+                (periodic and e.get("checkpoint_saved") is not saved)
+                or type(e["save_s"]) not in (int, float)
+                or not math.isfinite(e["save_s"])
+                or (e["save_s"] <= 0 if saved else e["save_s"] != 0)
+                for e in group
+            ) or save >= wall:
                 raise ValueError("invalid commit interval or save duration")
+            if periodic and any(
+                type(e.get("compute_only_s")) not in (int, float)
+                or not math.isfinite(e["compute_only_s"]) or e["compute_only_s"] <= 0
+                for e in active
+            ):
+                raise ValueError("invalid compute_only_s")
             crossed_fault = i - 1 in transitions
             compute = None if crossed_fault else wall - save
             if crossed_fault and spec["mode"] == ATOMIC:
@@ -144,6 +161,8 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
                 compute = (now - starts[0]) / 1e9 - save
                 if compute <= 0:
                     raise ValueError("invalid resumed compute duration")
+            if periodic and compute is not None and anchor["compute_only_s"] > compute:
+                raise ValueError("compute_only_s exceeds commit time excluding saves")
             total += count
             record = dict(
                 iteration=i,
@@ -151,6 +170,8 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
                 commit_interval_s=wall,
                 losses_by_rank={e["rank"]: e["loss"] for e in active if e["loss"] is not None},
                 compute_s=compute,
+                compute_only_s=anchor.get("compute_only_s"),
+                checkpoint_saved=saved,
                 save_s=save,
                 consumed_samples=i * spec["gbs"],
                 effective_tokens=total,
@@ -230,6 +251,7 @@ def observed_faults(spec, events, layouts, steps, codes, errors, issues):
             if len(ends) != 1 or not (math.isfinite(ends[0]["wall_s"]) and ends[0]["wall_s"] >= 0):
                 raise ValueError("missing controller recovery end")
             after = layouts[gen + bool(targets)]
+            rollback_steps = 0
             if targets:
                 returns = [e for e in events["recovery_return"] if e["event_id"] == n]
                 if (
@@ -245,6 +267,20 @@ def observed_faults(spec, events, layouts, steps, codes, errors, issues):
                     )
                 ):
                     raise ValueError("incomplete restored state or progress")
+                if any("rollback_steps" in e for e in returns):
+                    active = [e for e in returns if e["rank"] in after["active"]]
+                    timing = next((e for e in active if e["rank"] == 0), None)
+                    if timing is None:
+                        raise ValueError("missing rank-0 replay evidence")
+                    rollback_steps = timing["rollback_steps"]
+                    fields = [e["sources"]["checkpoint"] for e in active]
+                    if (type(rollback_steps) is not int or not 0 <= rollback_steps <= i
+                            or any(e["rollback_steps"] != rollback_steps for e in active)
+                            or any(type(n) is not int or n < 0 for n in fields)
+                            or not math.isfinite(timing["replay_s"]) or timing["replay_s"] < 0):
+                        raise ValueError("invalid disk recovery evidence")
+                    # Replay runs inside restore, so its cost is already in wall_s.
+                    rec.update(checkpoint_fields_read=sum(fields), replay_s=timing["replay_s"])
             if not set(after["active"]) <= alive:
                 raise ValueError("failed device became active")
             wall = ends[0]["wall_s"] if targets else 0.0
@@ -253,7 +289,7 @@ def observed_faults(spec, events, layouts, steps, codes, errors, issues):
                 wall_s=wall,
                 net_s=wall,
                 rollback_s=0.0,
-                rollback_steps=0,
+                rollback_steps=rollback_steps,
             )
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             issues.append(f"fault {n}: {exc}")
@@ -297,6 +333,8 @@ def export(run):
     if not aborted and high:
         bounds.append(unverified["iteration"] if unverified else high)
     stages = []
+    periodic = any("checkpoint_saved" in e for e in events["commit"])
+    checkpoint_interval = spec["checkpoint_interval"] if periodic else 1
     for a, b in zip(bounds, bounds[1:]):
         ordinary = [s for s in steps if a < s["iteration"] <= b and s["compute_s"] is not None]
         window = (
@@ -315,6 +353,7 @@ def export(run):
         members = list(range(spec["world_size"])) if stage_idx == 0 else recs[stage_idx - 1].get("active_ranks")
         active = len(members) if members is not None else None
         stage_steps = [s for s in steps if a < s["iteration"] <= b]
+        saves = [s["save_s"] for s in (stage_steps if periodic else window) if s["checkpoint_saved"]]
         for s in stage_steps:
             wall = s["commit_interval_s"]
             s.update(
@@ -337,7 +376,7 @@ def export(run):
                 gpu_retention_ratio=active / alive if active is not None and alive else None,
                 active_fraction_of_initial=active/spec["world_size"] if active is not None else None,
                 t_s=mean(s["compute_s"] for s in window) if window else None,
-                save_s=mean(s["save_s"] for s in window) if window else None,
+                save_s=mean(saves) if saves else (0.0 if stage_steps and periodic else None),
                 effective_tokens_per_sample=mean(s["new_effective_tokens"] for s in window)
                 / spec["gbs"]
                 if window
@@ -473,7 +512,10 @@ def export(run):
         stages=stages,
         steps=steps,
         recoveries=recs,
-        checkpoint_interval=1,
+        checkpoint_interval=checkpoint_interval,
+        observed_checkpoint_interval=checkpoint_interval if steps else None,
+        checkpoint_save_count=sum(s["checkpoint_saved"] for s in steps),
+        checkpoint_save_total_s=sum(s["save_s"] for s in steps),
         progress_highwater=high,
         effective_tokens=steps[-1]["effective_tokens"] if steps else 0,
         phase_timings=events["recovery_phase"],
@@ -538,7 +580,7 @@ def atomic_metrics(run, spec, result, events, meta):
         result["status"] = "incomplete"
     result.update(lifecycle=lifecycle, fault_steps=[f["inject_step"] for f in spec["faults"]],
                   checkpoint_interval=spec["contract"]["projection_checkpoint_interval"],
-                  observed_checkpoint_interval=1, workload_id=spec["workload_id"],
+                  workload_id=spec["workload_id"],
                   kind="validation" if spec["case_id"] == "continuous4" else "atomic")
     # Re-export a fault run after its independent no-fault run has finished.
     ref = result

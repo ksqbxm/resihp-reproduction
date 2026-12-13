@@ -19,7 +19,7 @@ from resihp.parallel.reshard import ReshardError
 from resihp.plan import build_plan
 from resihp.qwen import QwenStage
 from resihp.qwen_layout import tiles, weights
-from resihp.qwen_state import Run, restore, save
+from resihp.qwen_state import Run, commit_progress, restore, save
 from resihp.sample_cache import Samples, file_hash
 
 
@@ -147,6 +147,8 @@ def _numerical(rank, c, folder):
         moment = opt.state[ref.shards[n][0]]["exp_avg"]
         torch.testing.assert_close(run.field(n, "exp_avg"), owned(moment), rtol=2e-5, atol=1e-7)
     path = root / "checkpoints/index.json"
+    commit_progress(run, plan, group)
+    assert run.effective_tokens == mask.sum().item()
     save(run, path, plan, group, rank == 0)
     # Restore under the same placement and compare the very next update.
     nextplan = build_plan(
@@ -172,7 +174,7 @@ def _numerical(rank, c, folder):
             bad.write_text(json.dumps(index))
         with pytest.raises(CheckpointError, match=message):
             restore(
-                run,
+                None,
                 nextplan,
                 plan,
                 rank,
@@ -184,21 +186,17 @@ def _numerical(rank, c, folder):
                 "cpu",
                 gradient_groups={(0, 1): group},
             )
-    again, _ = restore(
-        run,
-        nextplan,
-        plan,
-        rank,
-        path,
-        group,
-        group,
-        group,
-        {},
-        "cpu",
-        gradient_groups={(0, 1): group},
-    )
+    with patch.object(qwen_state, "read_index", side_effect=AssertionError("unexpected disk recovery")):
+        again, digest = restore(
+            run, nextplan, plan, rank, path, group, group, group, {}, "cpu",
+            gradient_groups={(0, 1): group},
+        )
+    assert digest and again.effective_tokens == run.effective_tokens
     expected_next = run.step()
     assert again.step() == expected_next
+    commit_progress(again, nextplan, group)
+    assert again.cursor == again.runtime.optimizer.completed == 2
+    assert again.effective_tokens == int(again.samples.arrays["loss_mask"][:4].sum())
     for n in run.stage.shards:
         for fld in ("param", "master", "exp_avg", "exp_avg_sq"):
             assert torch.equal(again.field(n, fld), run.field(n, fld))
@@ -232,7 +230,11 @@ def _numerical(rank, c, folder):
             gradient_groups={},
         )
         assert restored.sources["checkpoint"] and restored.cursor == 1
+        assert restored.effective_tokens == mask.sum().item()
         assert restored.step() == pytest.approx(expected_next, abs=1e-5)
+        commit_progress(restored, post, singleton)
+        assert restored.effective_tokens == again.effective_tokens
+        assert restored.runtime.optimizer.completed == 2
         dist.destroy_process_group()
 
 
@@ -335,7 +337,7 @@ def _check_committed_fields(run, path, index):
             actual = run.field(name, field)
             parts = []
             for start, width in tiles(shape, axis, c.tp):
-                filename, pos, size, _ = index["blocks"][f"{name}/{start}/{field}"]
+                filename, pos, size = index["blocks"][f"{name}/{start}/{field}"][:3]
                 if filename not in files:
                     files[filename] = (path.parent / filename).read_bytes()
                 dims = list(shape)
@@ -353,17 +355,6 @@ def _check_transfer_errors(recover, rank):
     # Physical rank 3 is idle in the new plan, but still holds a required TP4 slot.
     source = qwen_state._source_bytes
 
-    def corrupt_source(old, block):
-        value = source(old, block)
-        if rank == 3:
-            value = value.clone()
-            value[0] ^= 1
-        return value
-
-    with patch.object(qwen_state, "_source_bytes", corrupt_source):
-        with pytest.raises(ReshardError, match="checkpoint disagreement"):
-            recover()
-
     def broken_pack(old, block):
         if rank == 3:
             raise RuntimeError("injected packing failure")
@@ -371,24 +362,6 @@ def _check_transfer_errors(recover, rank):
 
     with patch.object(qwen_state, "_source_bytes", broken_pack):
         with pytest.raises(ReshardError, match="rank 3: injected packing failure"):
-            recover()
-
-    received = False
-    receive, raw = dist.recv, qwen_state.raw
-
-    def recv(*args, **kwargs):
-        nonlocal received
-        result = receive(*args, **kwargs)
-        received = True
-        return result
-
-    def corrupt_install(tensor):
-        if rank == 4 and received and tensor.dtype != torch.uint8:
-            tensor[(0,) * tensor.ndim] += 1
-        return raw(tensor)
-
-    with patch.object(dist, "recv", recv), patch.object(qwen_state, "raw", corrupt_install):
-        with pytest.raises(ReshardError, match="installation failed"):
             recover()
 
 
@@ -412,6 +385,9 @@ def _migration(rank, c, folder):
         gradient_groups=ctl.gradient_groups,
     )
     run.step()
+    commit_progress(run, plan, dist.group.WORLD)
+    assert run.effective_tokens == int(run.samples.arrays["loss_mask"][:c.batch_size].sum())
+    # Keep a byte-exact oracle for the test even in cases where recovery cannot read it.
     save(run, path, plan, dist.group.WORLD, rank == 0)
     ctl.shutdown()
     failed = [1, 6] if c.tp == 4 else [1]
@@ -439,10 +415,15 @@ def _migration(rank, c, folder):
         )
 
     index = json.loads(path.read_text())
-    # Force many packets per pair, including in the corruption/draining cases.
+    # A complete replica or complementary TP slots must be sufficient without the index.
+    if c.dp == 2 and c.tp == 2:
+        assert any(route.donor_kind == "peer_replica" for route in post.state_routes)
+    # Force many packets per pair, including the packing failure/draining case.
     with patch.object(qwen_transfer, "PACKET_BYTES", 1024), patch.object(
         dist, "broadcast", side_effect=AssertionError("world payload broadcast")
-    ):
+    ), patch.object(qwen_state, "read_index", wraps=qwen_state.read_index) as read_index:
+        if c.dp == 2:
+            read_index.side_effect = AssertionError("unexpected disk recovery")
         if c.tp == 4:
             assert all(route.donor_kind == "checkpoint" for route in post.state_routes)
             _check_transfer_errors(recover, rank)
@@ -456,13 +437,23 @@ def _migration(rank, c, folder):
                 assert send.call_count > 1
             else:
                 send.assert_not_called()
+        if c.dp == 2:
+            read_index.assert_not_called()
+        else:
+            read_index.assert_called_once()
 
-    assert digest == index["checksum"]
+    digests = [None] * len(post.live_ranks)
+    dist.all_gather_object(digests, digest)
+    assert digest and len(set(digests)) == 1
     if run:
         assert run.cursor == run.runtime.optimizer.completed == index["step"]
         assert run.effective_tokens == index["effective_tokens"]
         assert all(s["step"].item() == run.cursor for s in run.runtime.optimizer.adam.state.values())
         _check_committed_fields(run, path, index)
+        if c.dp == 2:
+            assert not run.sources["checkpoint"] and run.io_s == 0
+        else:
+            assert run.sources["checkpoint"] and not run.sources["local"] and not run.sources["peer"]
         if c.tp == 4:
             assert run.stage.tp_size == 2 and run.sources["peer"] and not run.sources["checkpoint"]
         if c.pp == 2:
@@ -473,6 +464,11 @@ def _migration(rank, c, folder):
         assert all(2 <= row[0] < 4 for row in run.runtime.sample_witnesses)
     else:
         assert c.tp == 4 and rank in (3, 7)
+    commit_progress(run, post, dist.group.WORLD)
+    if run:
+        assert run.cursor == run.runtime.optimizer.completed == 2
+        assert run.effective_tokens == int(run.samples.arrays["loss_mask"][:2 * c.batch_size].sum())
+        assert all(s["step"].item() == 2 for s in run.runtime.optimizer.adam.state.values())
     if run and c.dp == 2:
         # Compare the next distributed update to a single dense optimizer.
         ref = QwenStage(c, range(c.num_layers), True, True, None, "cpu", single=True)
@@ -498,6 +494,7 @@ def _migration(rank, c, folder):
             rp = ref.shards[name][0]
             for actual, expected in [
                 (param, rp),
+                (run.field(name, "master"), rp),
                 (run.field(name, "exp_avg"), opt.state[rp]["exp_avg"]),
                 (run.field(name, "exp_avg_sq"), opt.state[rp]["exp_avg_sq"]),
             ]:

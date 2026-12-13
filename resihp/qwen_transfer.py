@@ -1,5 +1,6 @@
-"""Describe the local work and the incident Gloo payloads for one physical rank."""
+"""Describe local work and incident state transfers for one physical rank."""
 
+import math
 from collections import defaultdict
 from typing import NamedTuple
 
@@ -15,10 +16,7 @@ class Block(NamedTuple):
     axis: int | None
     start: int
     width: int
-    filename: str
-    offset: int
     size: int
-    digest: str
 
 
 def _donor(route, options, available, name, axis, start, length):
@@ -35,7 +33,7 @@ def _donor(route, options, available, name, axis, start, length):
     return None
 
 
-def rank_work(plan, rank, reports, index_blocks):
+def rank_work(plan, rank, reports):
     """Return fields installed without a send and payloads touching this rank."""
     inventory = {}
     available = {}
@@ -67,10 +65,11 @@ def rank_work(plan, rank, reports, index_blocks):
         if not kept and not moved:
             continue
         length = shape[axis] if axis is not None else 1
+        stride = math.prod(shape) // length if axis is not None else 1
         for start, width in tiles(shape, axis, plan.config.tp):
             work = []
             if kept and (axis is None or slot == start * stage.tp_degree // length):
-                work.append(direct["local"])
+                work.append(direct["local" if name in available[rank] else "checkpoint"])
             for route in moved:
                 donor = _donor(route, inventory.get(name, {}), available, name, axis, start, length)
                 targets = route.target_ranks
@@ -87,14 +86,15 @@ def rank_work(plan, rank, reports, index_blocks):
                         work.append(links[donor, target])
             if work:
                 for field in FIELDS:
-                    block = Block(name, field, axis, start, width, *index_blocks[f"{name}/{start}/{field}"])
+                    itemsize = 2 if field == "param" and plan.config.dtype == "bfloat16" else 4
+                    block = Block(name, field, axis, start, width, stride * width * itemsize)
                     for items in work:
                         items.append(block)
     return direct, links
 
 
 def packets(items):
-    """Greedily pack whole validated checkpoint fields, in their canonical order."""
+    """Greedily pack whole fields in their canonical order."""
     begin = size = 0
     for i, block in enumerate(items):
         if block.size > PACKET_BYTES:

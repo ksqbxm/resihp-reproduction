@@ -395,9 +395,8 @@ class ControlPlane:
     def commit_checkpoint(self, plan: ExecutionPlan) -> None:
         """Safe-point step 2: gather every shard into the one atomic checkpoint.
 
-        Run at the end of *every* iteration, because a killed rank cannot contribute
-        afterwards: the checkpoint that has to hold the dead rank's shards is the one
-        written while it was still alive. Every process in the world joins the gather,
+        Qwen calls this only on its configured save interval, after progress
+        commits. The reference model checkpoints every step. All ranks join,
         contributing nothing when it holds no state, so the union of the plan's stages
         and replicas is the whole model.
         """
@@ -489,7 +488,7 @@ class ControlPlane:
     ) -> tuple[ExecutionPlan, tuple[int, ...]]:
         """Run the strict fail-stop safe point and return the new plan.
 
-        Steps 1-2 (complete the iteration, commit the checkpoint) are the caller's, done
+        Steps 1-2 (complete the iteration, commit progress and any due save) are the caller's, done
         while the rank about to die was still alive; steps 3-4 are :meth:`observe`,
         which handed back ``lost``. Steps 5-8 run here in the mandated order, with one
         addition a real kill forces: the world group is dissolved and re-formed over the

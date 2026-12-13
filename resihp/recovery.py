@@ -395,7 +395,10 @@ def recover(
 ):
     """Safe-point step 7: execute the new plan's state routes.
 
-    Reads the checkpoint anchor, then runs one collective acquisition pass per source
+    Qwen uses live shards first and rolls back the entire model only if a shard
+    cannot be recovered. Its digest covers progress and plan agreement.
+
+    The reference path reads the checkpoint anchor, then runs one acquisition pass per source
     layout the plan's routes declare, fetching exactly the state groups those routes
     target at this rank. Healthy peers supply what they still hold and the checkpoint
     supplies only what survives nowhere -- the order the plan itself chose. The stage is

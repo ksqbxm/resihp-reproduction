@@ -52,6 +52,7 @@ def placement(log, plan, run):
 
 
 def train(loaded, path, device):
+    from .qwen_state import commit_progress
     from .train import runtime_identity, terminate_worker
     from .eval import ATOMIC, check_allocator, read, compare
     from .observe import root
@@ -152,24 +153,34 @@ def train(loaded, path, device):
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             log.write("step_start", iteration=step)
+            compute_start = time.monotonic_ns()
             loss = ctl.training_step()
             if loss is not None and not math.isfinite(loss):
                 raise FloatingPointError("non-finite loss")
             if device.type == "cuda":
-                # Finish the update before timing the save.
                 torch.cuda.synchronize(device)
-            phase = "checkpoint"
-            log.write("checkpoint_start", iteration=step)
-            save_start = time.monotonic_ns()
-            ctl.commit_checkpoint(plan)
-            end = time.monotonic_ns()
+            compute_only_s = (time.monotonic_ns() - compute_start) / 1e9 if run else None
+            phase = "commit"
+            cursor = commit_progress(run, plan, ctl.world_group)
+            if cursor != step:
+                raise RuntimeError("committed cursor differs from training step")
+            checkpoint_saved = cursor % c.checkpoint_interval == 0
+            save_s = 0.0
+            if checkpoint_saved:
+                phase = "checkpoint"
+                log.write("checkpoint_start", iteration=step)
+                save_start = time.monotonic_ns()
+                ctl.commit_checkpoint(plan)
+                save_s = (time.monotonic_ns() - save_start) / 1e9
             log.write(
                 "commit",
                 iteration=step,
-                save_s=(end - save_start) / 1e9,
+                compute_only_s=compute_only_s,
+                checkpoint_saved=checkpoint_saved,
+                save_s=save_s,
                 role_active=run is not None,
                 loss=loss,
-                consumed_samples=step * c.batch_size,
+                consumed_samples=cursor * c.batch_size,
                 effective_tokens=run.effective_tokens if run else None,
                 samples=run.runtime.sample_witnesses if run else [],
                 peak_bytes=(
@@ -229,6 +240,8 @@ def train(loaded, path, device):
                     cursor=run.cursor * c.batch_size if run else None,
                     sources=run.sources if run else {},
                     io_s=run.io_s if run else None,
+                    rollback_steps=run.rollback_steps if run else None,
+                    replay_s=run.replay_s if run else None,
                     state_digest=ctl.state_digest,
                     peak_bytes=torch.cuda.max_memory_allocated(device)
                     if device.type == "cuda"

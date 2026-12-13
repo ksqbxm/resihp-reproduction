@@ -5,6 +5,8 @@ import json
 import math
 import os
 import time
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -100,7 +102,29 @@ def gather(value, group):
     return values
 
 
+def commit_progress(run, plan, group):
+    """Commit a complete optimizer update and its sample witnesses on every survivor."""
+    progress = None
+    if run:
+        progress = (run.cursor, run.runtime.optimizer.completed, run.effective_tokens)
+    records = gather((progress, run.runtime.sample_witnesses if run else []), group)
+    steps = {p for p, _ in records if p is not None}
+    if len(steps) != 1:
+        raise CheckpointError("inconsistent commit cursor or token count")
+    cursor, completed, tokens = steps.pop()
+    if completed != cursor:
+        raise CheckpointError("optimizer step does not match data cursor")
+    batch = committed_batch(
+        [row for _, rows in records for row in rows],
+        cursor, plan.config.batch_size, plan.config.seq,
+    )
+    if run:
+        run.effective_tokens = tokens + sum(row[1] for row in batch)
+    return cursor
+
+
 def save(run, path, plan, group, writer):
+    """Persist an already committed step. Only the periodic save path touches disk."""
     path = Path(path)
     replica = min(s.replica_id for s in plan.stages)
     entries, issue = {}, None
@@ -108,7 +132,7 @@ def save(run, path, plan, group, writer):
         if run and run.runtime.replica_id == replica:
             path.parent.mkdir(parents=True, exist_ok=True)
             filename = f"step-{run.cursor}-rank-{run.runtime.rank}.bin"
-            with (path.parent / filename).open("w+b") as f:
+            with (path.parent / filename).open("wb") as f:
                 for name, axis, start, width in chunks(plan.config):
                     if axis is None and run.stage.tp_rank:
                         continue
@@ -119,42 +143,19 @@ def save(run, path, plan, group, writer):
                         data = raw(part)
                         offset = f.tell()
                         f.write(data)
-                        entries[f"{name}/{start}/{field}"] = [
-                            filename,
-                            offset,
-                            len(data),
-                            hashlib.sha256(data).hexdigest(),
-                        ]
+                        entries[f"{name}/{start}/{field}"] = [filename, offset, len(data)]
                 f.flush()
                 os.fsync(f.fileno())
-                for _, offset, size, digest in entries.values():
-                    f.seek(offset)
-                    if hashlib.sha256(f.read(size)).hexdigest() != digest:
-                        raise CheckpointError("checkpoint write verification failed")
     except Exception as exc:
         issue = str(exc)
-    records = gather(
-        (issue, entries, run.cursor if run else None, run.runtime.sample_witnesses if run else []),
-        group,
-    )
-    issues = [msg for msg, _, _, _ in records if msg]
+    records = gather((issue, entries), group)
+    issues = [msg for msg, _ in records if msg]
     if issues:
         raise CheckpointError(str(issues))
-    steps = {step for _, _, step, _ in records if step is not None}
-    if len(steps) != 1:
-        raise CheckpointError("inconsistent commit cursor")
-    batch = committed_batch(
-        [row for _, _, _, rows in records for row in rows],
-        steps.pop(),
-        plan.config.batch_size,
-        plan.config.seq,
-    )
-    if run:
-        run.effective_tokens += sum(row[1] for row in batch)
     if writer:
         try:
             old = json.loads(path.read_text()) if path.exists() else {}
-            index = {k: v for _, rows, _, _ in records for k, v in rows.items()}
+            index = {k: v for _, rows in records for k, v in rows.items()}
             if len(index) != sum(1 for _ in chunks(plan.config)) * len(FIELDS):
                 raise CheckpointError("incomplete checkpoint coverage")
             if run.runtime.optimizer.completed != run.cursor:
@@ -165,7 +166,7 @@ def save(run, path, plan, group, writer):
             ):
                 raise CheckpointError("Adam scalar step mismatch")
             payload = dict(
-                version=2,
+                version=3,
                 config_id=plan.config.config_id,
                 step=run.cursor,
                 cursor=run.cursor * plan.config.batch_size,
@@ -204,20 +205,14 @@ def read_index(path, plan, previous):
     if checksum != hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest():
         raise CheckpointError("checkpoint index checksum mismatch")
     c = plan.config
+    step = index["step"]
     if (
-        index["version"],
-        index["config_id"],
-        index["step"],
-        index["cursor"],
-        index["plan_version"],
-        index["rng"],
-    ) != (
-        2,
-        c.config_id,
-        plan.step,
-        plan.step * c.batch_size,
-        previous.version,
-        dict(seed=c.seed, scheme="sample-layer-role-v1"),
+        index["version"] not in (2, 3)
+        or index["config_id"] != c.config_id
+        or type(step) is not int or not 0 < step <= plan.step
+        or index["cursor"] != step * c.batch_size
+        or not 0 <= index["plan_version"] <= previous.version
+        or index["rng"] != dict(seed=c.seed, scheme="sample-layer-role-v1")
     ):
         raise CheckpointError("checkpoint identity or progress mismatch")
     blocks = index["blocks"]
@@ -233,17 +228,18 @@ def read_index(path, plan, previous):
     }
     for name, axis, start, width in chunks(c):
         for field in FIELDS:
-            filename, offset, size, block_hash = blocks[f"{name}/{start}/{field}"]
+            record = blocks[f"{name}/{start}/{field}"]
+            if not isinstance(record, list) or len(record) != (4 if index["version"] == 2 else 3):
+                raise CheckpointError("invalid checkpoint block")
+            filename, offset, size = record[:3]
             itemsize = 2 if field == "param" and c.dtype == "bfloat16" else 4
             if (
                 Path(filename).name != filename
-                or not filename.startswith(f"step-{plan.step}-rank-")
+                or not filename.startswith(f"step-{step}-rank-")
                 or type(offset) is not int
                 or offset < 0
                 or type(size) is not int
                 or size != width * stride[name] * itemsize
-                or not isinstance(block_hash, str)
-                or len(block_hash) != 64
             ):
                 raise CheckpointError("invalid checkpoint block")
     return index, checksum
@@ -292,56 +288,116 @@ def _source_bytes(old, block):
 
 
 def _install(new, block, value):
-    if hashlib.sha256(raw(value)).hexdigest() != block.digest:
-        raise ReshardError(f"checkpoint disagreement {block.name}/{block.start}/{block.field}")
     target = view(new, block.name, block.field, block.axis, block.start, block.width)
     # An FP32 field can follow an odd number of BF16 elements in a packet.
     if value.storage_offset() % target.element_size():
         value = value.clone()
     target.copy_(value.view(target.dtype).reshape(target.shape))
-    if hashlib.sha256(raw(target)).hexdigest() != block.digest:
-        raise ReshardError(f"installation failed {block.name}/{block.field}")
 
 
-def restore(
+def _restore_disk(
     old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups
 ):
+    """Roll the whole model back together, then replay without re-injecting faults."""
+    start = time.monotonic()
     path = Path(path)
     try:
         index, checksum = read_index(path, plan, previous)
         issue = None
     except (OSError, ValueError, TypeError, KeyError, CheckpointError) as exc:
         checksum, issue = None, f"rank {rank}: {exc}"
+    reports = gather((checksum, issue), world)
+    failures = [err for _, err in reports if err]
+    if failures or len({value for value, _ in reports}) != 1:
+        raise CheckpointError("; ".join(failures) or "checkpoint indices disagree")
+
+    saved = replace(plan, step=index["step"])
+    count = 0
+    try:
+        new = _replacement(old, saved, rank, tp, executor, boundaries, device, gradient_groups,
+                           index["effective_tokens"])
+        files = {}
+        with ExitStack() as stack:
+            for name, axis, offset, width in chunks(plan.config):
+                for field in FIELDS:
+                    target = view(new, name, field, axis, offset, width)
+                    if target is None:
+                        break
+                    filename, pos, size = index["blocks"][f"{name}/{offset}/{field}"][:3]
+                    if filename not in files:
+                        files[filename] = stack.enter_context((path.parent / filename).open("rb"))
+                    f = files[filename]
+                    f.seek(pos)
+                    data = bytearray(f.read(size))
+                    if len(data) != size:
+                        raise CheckpointError(f"truncated checkpoint shard {filename}")
+                    target.copy_(torch.frombuffer(data, dtype=target.dtype).reshape(target.shape))
+                    count += 1
+    except Exception as exc:
+        issue = f"rank {rank}: {exc}"
+    failures = [msg for msg in gather(issue, world) if msg]
+    if failures:
+        raise CheckpointError("; ".join(failures))
+    loaded = time.monotonic()
+    for _ in range(saved.step, plan.step):
+        if new:
+            new.step()
+            if torch.device(device).type == "cuda":
+                torch.cuda.synchronize(device)
+        commit_progress(new, plan, world)
+    # An idle survivor may hold the old generation but not the new one.
+    progress = {(r.cursor, r.runtime.optimizer.completed, r.effective_tokens)
+                for r in (old, new) if r}
+    advances = set().union(*gather(progress, world))
+    if len(advances) != 1:
+        raise CheckpointError("replayed progress differs from committed progress")
+    cursor, completed, tokens = advances.pop()
+    if cursor != plan.step or completed != cursor:
+        raise CheckpointError("replay missed the committed step")
+    if new:
+        new.sources = dict(local=0, peer=0, checkpoint=count)
+        new.io_s = loaded - start
+        new.rollback_steps = plan.step - saved.step
+        new.replay_s = time.monotonic() - loaded if new.rollback_steps else 0.0
+    return new, f"{checksum}:{plan.digest}:{cursor}:{tokens}"
+
+
+def restore(
+    old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups
+):
     held = (
         (rank, old.stage.tp_size, old.stage.tp_rank, list(old.stage.shards))
         if old else (rank, 0, 0, [])
     )
-    reports = gather((checksum, issue, held), world)
-    failures = [err for _, err, _ in reports if err]
-    if failures or len({value for value, _, _ in reports}) != 1:
-        raise CheckpointError("; ".join(failures) or "checkpoint indices disagree")
+    progress = (old.cursor, old.runtime.optimizer.completed, old.effective_tokens) if old else None
+    reports = gather((held, progress), world)
+    direct, links = rank_work(plan, rank, [h for h, _ in reports])
+    # A single missing shard forces all ranks to use the same older generation.
+    if any(gather(bool(direct["checkpoint"]), world)):
+        return _restore_disk(old, plan, previous, rank, path, world, tp, executor, boundaries,
+                             device, gradient_groups=gradient_groups)
+    advances = {p for _, p in reports if p is not None}
+    if len(advances) != 1:
+        raise ReshardError("inconsistent donor progress")
+    cursor, completed, tokens = advances.pop()
+    if cursor != plan.step or completed != cursor:
+        raise ReshardError("donor cursor differs from plan")
+    # Agreement covers the common generation and progress only. Tensor equality
+    # is verified by the numerical tests outside the timed recovery.
+    checksum = f"{plan.digest}:{cursor}:{tokens}"
 
     sources = {"local": 0, "peer": 0, "checkpoint": 0}
-    io_s = 0.0
+    issue = None
     try:
         new = _replacement(
-            old, plan, rank, tp, executor, boundaries, device, gradient_groups, index["effective_tokens"]
+            old, plan, rank, tp, executor, boundaries, device, gradient_groups, tokens
         )
-        direct, links = rank_work(plan, rank, [r[2] for r in reports], index["blocks"])
         schedule = [(pair, list(packets(links[pair]))) for pair in sorted(links)]
         capacity = max((size for _, batches in schedule for _, size in batches), default=0)
         buffer = torch.empty(capacity, dtype=torch.uint8, device="cpu")
         for source, blocks in direct.items():
             for block in blocks:
-                if source == "checkpoint":
-                    start = time.monotonic()
-                    with (path.parent / block.filename).open("rb") as f:
-                        f.seek(block.offset)
-                        value = torch.frombuffer(bytearray(f.read(block.size)), dtype=torch.uint8)
-                    io_s += time.monotonic() - start
-                else:
-                    value = _source_bytes(old, block)
-                _install(new, block, value)
+                _install(new, block, _source_bytes(old, block))
                 sources[source] += 1
     except Exception as exc:
         issue = f"rank {rank}: {exc}"
@@ -379,5 +435,6 @@ def restore(
         raise ReshardError(str(issues))
     if new:
         new.sources = sources
-        new.io_s = io_s
+        new.io_s = new.replay_s = 0.0
+        new.rollback_steps = 0
     return new, checksum

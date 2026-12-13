@@ -50,7 +50,10 @@ def test_8b_single_gpu_payload(world_size, installed):
     sends, receives = {}, {}
     count = 0
     for rank in new.live_ranks:
-        direct, links = rank_work(new, rank, reports, index)
+        direct, links = rank_work(new, rank, reports)
+        for blocks in (*direct.values(), *links.values()):
+            for block in blocks:
+                assert block.size == index[f"{block.name}/{block.start}/{block.field}"][2]
         assert not direct["checkpoint"]
         if rank >= 32:
             assert not links
