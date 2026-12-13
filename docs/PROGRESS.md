@@ -1757,3 +1757,21 @@ ResiHP 在 32、64、128 卡各生成 8b 的两项原子测量，256 卡沿用�
 同一 SOFT 提交上的原 256 卡门禁通过，十份原合同记录均成功导入，原有 72 条投影均可用。
 本地全量 `python -m pytest -q tests` 共 308 项，270 项通过，37 项需要 CUDA、1 项需要双 HIP 设备而跳过。
 Python 文件通过 `ast.parse`，启动脚本通过 `bash -n`。
+
+## 2026-12-13 · P0 恢复实验基线
+
+从 `exp/eval-256-atomic` 的 `5e8d0e6a8a862abc8976a2bc1044c8aa2db49d82` 创建
+`codex/resihp-recovery-v2`。以 `fb938a0` 为起点逐项核对以下历史。
+
+| 提交 | 内容与实验影响 |
+|---|---|
+| d360d18 | 引入 atomic256 合同、故障边界、训练窗口和独立的学习率衰减长度，支持离线验收 |
+| 76779d5 | 对齐冻结的 SOFT 工作负载、观测证据与指标导出 |
+| fe38946 | 扩展到四档弱扩展规模，绑定物理故障轨迹 |
+| 875faca | 允许显式指定 Slurm 作业和节点 |
+| 46df6ef | 同步 head IP 发布，刷新 NFS 目录查询 |
+| 5e8d0e6 | 仅为实际参与传输的 Gloo 对端打包 Qwen 状态 |
+
+六个提交均未修改 `configs/` 或 TP、PP、DP 规划算法。前三项改变了评测合同相关代码，
+尤其是训练长度、调度和故障窗口，需要逐字段核验。基线执行
+`python -B -m pytest -q -p no:cacheprovider tests/test_plan.py tests/test_memory.py tests/test_planner_dp.py`，61 项通过。
