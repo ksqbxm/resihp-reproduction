@@ -24,6 +24,7 @@ from resihp.eval import (
     write,
 )
 from resihp.measurements import export
+from resihp.memory import qwen_memory_budget
 from resihp.sample_cache import file_hash
 
 
@@ -32,6 +33,7 @@ SOFT_CLI = (
     / "experiments/e2e_eval/eval.py"
 )
 FIXTURE = Path(__file__).parent / "fixtures/soft_14b_single_v3.json"
+DCU_CAPACITY_BYTES = 68_702_699_520
 
 
 def reference(spec=None):
@@ -290,11 +292,13 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepare
         c = _parse_train(read(run / "configs/train.json"))
         arrays = Samples(c).arrays
         identity = read(run / "launch.json")["evidence_identity"]
-        planning = dict(memory_budget=128 * 1024**3, sequence_length=c.seq, vocab_size=c.vocab)
+        budget = qwen_memory_budget(DCU_CAPACITY_BYTES, int(spec["env"]["NU_PREALLOC_VRAM_GB"]))
+        planning = dict(memory_budget=budget, sequence_length=c.seq, vocab_size=c.vocab)
         plan = build_plan(c, step=0, version=0, **planning)
     else:
         arrays, identity = fake_inputs(run, spec)
-    rt = identity["runtime"]
+    rt = identity.get("runtime") or dict(torch="synthetic", hip="synthetic", image=spec["image"],
+                                         device_name="BW", memory_bytes=DCU_CAPACITY_BYTES)
     write(
         run / "status.json",
         dict(status="failed" if aborted else "finished", exit_code=int(aborted), synthetic=True),
@@ -351,7 +355,8 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepare
 
     for r in alive:
         emit(r, 0, "runtime", 0, runtime=rt, reference_runtime=rt, local_rank=r % 8,
-             capacity_bytes=planning["memory_budget"] if prepared else None)
+             capacity_bytes=DCU_CAPACITY_BYTES if prepared else None,
+             memory_budget_bytes=budget if prepared else None)
     inputs = place(0)
     now = 1
     emit(0, 0, "train_ready", now, iteration=0)

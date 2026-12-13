@@ -1,0 +1,921 @@
+{
+  "$comment": "SOFT fa70f21 experiments/e2e_eval/contracts/v4/measurements.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SOFT atomic v4 observed run or assembled collection",
+  "$defs": {
+    "continuous_policy": {
+      "type": "object",
+      "required": [
+        "rule"
+      ],
+      "properties": {
+        "rule": {
+          "enum": [
+            "all_survivors",
+            "rank_trace"
+          ]
+        },
+        "active_after": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "uniqueItems": true
+          },
+          "minItems": 1,
+          "maxItems": 8
+        },
+        "trace_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "rule": {
+                "const": "rank_trace"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "active_after"
+            ]
+          }
+        }
+      ]
+    },
+    "policy_length_32": {
+      "properties": {
+        "active_after": {
+          "anyOf": [
+            {
+              "minItems": 1,
+              "maxItems": 1
+            },
+            {
+              "minItems": 4,
+              "maxItems": 4
+            }
+          ]
+        }
+      }
+    },
+    "policy_length_64": {
+      "properties": {
+        "active_after": {
+          "anyOf": [
+            {
+              "minItems": 2,
+              "maxItems": 2
+            },
+            {
+              "minItems": 4,
+              "maxItems": 4
+            }
+          ]
+        }
+      }
+    },
+    "policy_length_128": {
+      "properties": {
+        "active_after": {
+          "anyOf": [
+            {
+              "minItems": 4,
+              "maxItems": 4
+            }
+          ]
+        }
+      }
+    },
+    "policy_length_256": {
+      "properties": {
+        "active_after": {
+          "anyOf": [
+            {
+              "minItems": 4,
+              "maxItems": 4
+            },
+            {
+              "minItems": 8,
+              "maxItems": 8
+            }
+          ]
+        }
+      }
+    },
+    "record": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "mode",
+        "world_size",
+        "model_name",
+        "case_id",
+        "repeat_id",
+        "config_id",
+        "workload_id",
+        "checkpoint_interval",
+        "method",
+        "kind",
+        "status",
+        "contract",
+        "parallel_identity",
+        "progress_highwater",
+        "steps",
+        "stages",
+        "recoveries",
+        "lifecycle",
+        "fault_steps",
+        "evidence_identity"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 4
+        },
+        "mode": {
+          "const": "atomic256"
+        },
+        "world_size": {
+          "enum": [
+            32,
+            64,
+            128,
+            256
+          ]
+        },
+        "model_name": {
+          "enum": [
+            "8b",
+            "14b",
+            "32b"
+          ]
+        },
+        "case_id": {
+          "enum": [
+            "no_fault",
+            "single_gpu",
+            "same_node_double",
+            "cross_node_double",
+            "node_failure",
+            "continuous4"
+          ]
+        },
+        "repeat_id": {
+          "const": 0
+        },
+        "config_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "workload_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "checkpoint_interval": {
+          "const": 20
+        },
+        "method": {
+          "enum": [
+            "soft",
+            "ckpt_restart",
+            "chameleon",
+            "resihp"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "atomic",
+            "validation"
+          ]
+        },
+        "status": {
+          "enum": [
+            "aborted",
+            "blocked",
+            "estimated_infeasible",
+            "failed",
+            "incomplete",
+            "ok",
+            "oom",
+            "unsupported"
+          ]
+        },
+        "contract": {
+          "$ref": "spec.schema.json#/$defs/workload"
+        },
+        "parallel_identity": {
+          "type": "object",
+          "required": [
+            "tp",
+            "pp",
+            "dp"
+          ],
+          "properties": {
+            "tp": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "pp": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "dp": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "progress_highwater": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/stage"
+          }
+        },
+        "recoveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/recovery"
+          }
+        },
+        "lifecycle": {
+          "type": "object",
+          "required": [
+            "init_s",
+            "teardown_s",
+            "source"
+          ],
+          "properties": {
+            "init_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "teardown_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "fault_steps": {
+          "type": "array",
+          "items": {
+            "enum": [
+              3,
+              7,
+              11,
+              15
+            ]
+          }
+        },
+        "initial_layer_ranges": {
+          "$ref": "spec.schema.json#/properties/initial_layer_ranges"
+        },
+        "producer": {
+          "type": "string"
+        },
+        "reference_mtti_s": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "recovery_mtti_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "applicable_intervals_s": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "evidence_identity": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "issues": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "continuous_policy": {
+          "$ref": "#/$defs/continuous_policy"
+        },
+        "continuous_policies": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/continuous_policy"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "chameleon"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "applicable_intervals_s"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "ok",
+                  "aborted"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence_identity": {
+                "type": "object",
+                "required": [
+                  "input_sha256",
+                  "effective_model",
+                  "sample_anchors"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "world_size": {
+                "const": 32
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "contract": {
+                "properties": {
+                  "world_size": {
+                    "const": 32
+                  }
+                }
+              },
+              "continuous_policy": {
+                "$ref": "#/$defs/policy_length_32"
+              },
+              "continuous_policies": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/policy_length_32"
+                }
+              },
+              "stages": {
+                "items": {
+                  "properties": {
+                    "initial_gpus": {
+                      "const": 32
+                    }
+                  }
+                }
+              },
+              "applicable_intervals_s": {
+                "items": {
+                  "enum": [
+                    4800,
+                    14400,
+                    28800,
+                    57600,
+                    247680,
+                    627840
+                  ]
+                }
+              },
+              "model_name": {
+                "const": "8b"
+              },
+              "case_id": {
+                "enum": [
+                  "no_fault",
+                  "single_gpu"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "world_size": {
+                "const": 64
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "contract": {
+                "properties": {
+                  "world_size": {
+                    "const": 64
+                  }
+                }
+              },
+              "continuous_policy": {
+                "$ref": "#/$defs/policy_length_64"
+              },
+              "continuous_policies": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/policy_length_64"
+                }
+              },
+              "stages": {
+                "items": {
+                  "properties": {
+                    "initial_gpus": {
+                      "const": 64
+                    }
+                  }
+                }
+              },
+              "applicable_intervals_s": {
+                "items": {
+                  "enum": [
+                    2400,
+                    7200,
+                    14400,
+                    28800,
+                    123840,
+                    313920
+                  ]
+                }
+              },
+              "model_name": {
+                "const": "8b"
+              },
+              "case_id": {
+                "enum": [
+                  "no_fault",
+                  "single_gpu"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "world_size": {
+                "const": 128
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "contract": {
+                "properties": {
+                  "world_size": {
+                    "const": 128
+                  }
+                }
+              },
+              "continuous_policy": {
+                "$ref": "#/$defs/policy_length_128"
+              },
+              "continuous_policies": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/policy_length_128"
+                }
+              },
+              "stages": {
+                "items": {
+                  "properties": {
+                    "initial_gpus": {
+                      "const": 128
+                    }
+                  }
+                }
+              },
+              "applicable_intervals_s": {
+                "items": {
+                  "enum": [
+                    1200,
+                    3600,
+                    7200,
+                    14400,
+                    61920,
+                    156960
+                  ]
+                }
+              },
+              "model_name": {
+                "const": "8b"
+              },
+              "case_id": {
+                "enum": [
+                  "no_fault",
+                  "single_gpu"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "world_size": {
+                "const": 256
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "contract": {
+                "properties": {
+                  "world_size": {
+                    "const": 256
+                  }
+                }
+              },
+              "continuous_policy": {
+                "$ref": "#/$defs/policy_length_256"
+              },
+              "continuous_policies": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/policy_length_256"
+                }
+              },
+              "stages": {
+                "items": {
+                  "properties": {
+                    "initial_gpus": {
+                      "const": 256
+                    }
+                  }
+                }
+              },
+              "applicable_intervals_s": {
+                "items": {
+                  "enum": [
+                    600,
+                    1800,
+                    3600,
+                    7200,
+                    30960,
+                    78480
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "stage": {
+      "type": "object",
+      "required": [
+        "t_s",
+        "save_s",
+        "window_iterations",
+        "valid_steps",
+        "initial_gpus",
+        "alive_gpus",
+        "active_gpus",
+        "gpu_retention_ratio",
+        "active_fraction_of_initial",
+        "gbs",
+        "gbs_consistent",
+        "effective_tokens_per_sample"
+      ],
+      "properties": {
+        "t_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "save_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "window_iterations": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "valid_steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "initial_gpus": {
+          "enum": [
+            32,
+            64,
+            128,
+            256
+          ]
+        },
+        "alive_gpus": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "active_gpus": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gpu_retention_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "active_fraction_of_initial": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "gbs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gbs_consistent": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "effective_tokens_per_sample": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "recovery": {
+      "type": "object",
+      "required": [
+        "event_id",
+        "iteration",
+        "failed_ranks",
+        "active_ranks",
+        "wall_s",
+        "rollback_s",
+        "recovery_credit_steps",
+        "detection_s",
+        "decision_s",
+        "comm_rebuild_s",
+        "state_transfer_s",
+        "restart_init_s",
+        "load_s",
+        "recovery_peak_bytes"
+      ],
+      "properties": {
+        "event_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "iteration": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failed_ranks": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255
+          },
+          "uniqueItems": true
+        },
+        "active_ranks": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              },
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wall_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "rollback_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "recovery_credit_steps": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "aborted": {
+          "type": "boolean"
+        },
+        "no_active_target": {
+          "type": "boolean"
+        },
+        "net_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "load_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "detection_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "decision_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "comm_rebuild_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "state_transfer_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "restart_init_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "recovery_peak_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": [
+        "iteration",
+        "compute_s",
+        "commit_interval_s",
+        "loss",
+        "batch_verified",
+        "gbs_consistent"
+      ],
+      "properties": {
+        "iteration": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "compute_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "commit_interval_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "batch_verified": {
+          "type": "boolean"
+        },
+        "gbs_consistent": {
+          "type": "boolean"
+        },
+        "loss_missing_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "replay": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/record"
+    },
+    {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "mode",
+        "records"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 4
+        },
+        "mode": {
+          "const": "atomic256"
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/record"
+          }
+        }
+      }
+    }
+  ]
+}

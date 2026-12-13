@@ -13,7 +13,7 @@ from resihp.atomic_traces import projection_traces
 from resihp.eval import ROOT, digest, main, read, write
 from resihp.measurements import continuous_policies
 from test_eval_atomic import CASES, atomic_spec, shared_inputs
-from test_eval_contract import fake_commits
+from test_eval_contract import DCU_CAPACITY_BYTES, fake_commits
 
 
 # Independent expected results of SOFT's seed-1234 sampling without replacement.
@@ -107,18 +107,22 @@ def test_four_scale_matrix(tmp_path, capsys, monkeypatch):
             if (spec["model_name"], spec["case_id"]) != ("8b", "single_gpu"):
                 continue
             trace = weak_events(world)
-            if world == 256:
-                legacy = read(manifest)["continuous_traces"][0]
-                assert m["continuous_policy"] == m["continuous_policies"][digest(legacy)]
-                assert len(m["continuous_policy"]["active_after"]) == 4
-                policy = m["continuous_policies"][digest(trace)]
+            runtime = [dict(capacity_bytes=DCU_CAPACITY_BYTES) for _ in range(world)]
+            if world in (128, 256):
+                # TP2 on the embedding stage exceeds 36 GiB at rank 65/208.
+                # Verify the feasible prefix without publishing an invented full trajectory.
+                assert "continuous_policy" not in m and not m.get("continuous_policies")
+                assert m["weak_scaling_unavailable"] == "rank transitions could not be verified"
+                n = {128: 2, 256: 1}[world]
+                assert not continuous_policies(run, spec, m, runtime, {"weak_scaling": trace[:n+1]})
+                trace = trace[:n]
+                policy = continuous_policies(run, spec, m, runtime, {"weak_scaling": trace})["weak_scaling"]
             else:
                 policy = m["continuous_policy"]
             assert policy["trace_hash"] == digest(trace) and policy["rule"] == "rank_trace"
-            assert len(policy["active_after"]) == world//32
+            assert len(policy["active_after"]) == len(trace)
             assert policy["active_after"][0] == m["recoveries"][0]["active_ranks"]
             mismatched = dict(m, recoveries=[dict(m["recoveries"][0], active_ranks=[0])])
-            runtime = [dict(capacity_bytes=128 * 1024**3) for _ in range(world)]
             assert not continuous_policies(run, spec, mismatched, runtime, {"weak_scaling": trace})
             # Each sampled victim hits a different TP4 group. Its lowest two
             # surviving ranks form the new TP2 stage; the other survivor idles.

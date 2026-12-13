@@ -22,11 +22,8 @@ class TrainConfig:
     pp: int
     dp: int
     iterations: int
-    #: Per-rank resident-byte ceiling the analytical memory model gates plans against
-    #: (:mod:`resihp.memory`). ``None`` imposes no artificial limit and every plan is
-    #: chosen on topology alone; a positive integer turns on the feasibility gate that
-    #: TP candidate selection and DP rerouting share. Never a measured GPU figure --
-    #: nothing in this project reads the hardware.
+    #: Optional extra ceiling for the TP and DP gates. GPU workers also apply
+    #: the hardware safety margin and the workload's per-card limit.
     memory_budget_bytes: int | None = None
 
     model_family: str = "tiny"
@@ -44,6 +41,8 @@ class TrainConfig:
     scaled_init: bool = True
     config_id: str = ""
     lr_decay_iters: int | None = None
+    initial_layer_ranges: list[list[int]] | None = None
+    checkpoint_interval: int = 1
 
     @property
     def world_size(self) -> int:
@@ -121,7 +120,7 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
         raise ConfigError(f"missing Qwen3 fields: {sorted(extra - raw.keys())}")
     unknown = raw.keys() - _TRAIN_FIELDS - _OPTIONAL_TRAIN_FIELDS - extra
     if qwen:
-        unknown.discard("lr_decay_iters")
+        unknown.difference_update(("lr_decay_iters", "initial_layer_ranges", "checkpoint_interval"))
     if unknown:
         raise ConfigError(f"训练配置包含未知字段: {sorted(unknown)}")
     values = {field: _positive_int(raw, field, "训练配置") for field in _TRAIN_FIELDS}
@@ -130,6 +129,22 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
     )
     if qwen:
         values["lr_decay_iters"] = _optional_positive_int(raw, "lr_decay_iters", "Qwen3")
+        if "checkpoint_interval" in raw:
+            values["checkpoint_interval"] = _positive_int(raw, "checkpoint_interval", "Qwen3")
+        ranges = raw.get("initial_layer_ranges")
+        if ranges is not None:
+            if not isinstance(ranges, list) or len(ranges) != values["pp"]:
+                raise ConfigError("initial_layer_ranges must specify one range per stage")
+            cursor = 0
+            for pair in ranges:
+                if (not isinstance(pair, list) or len(pair) != 2
+                        or any(type(i) is not int for i in pair)
+                        or pair[0] != cursor or pair[1] <= cursor):
+                    raise ConfigError("initial_layer_ranges must be contiguous and nonempty")
+                cursor = pair[1]
+            if cursor != values["num_layers"]:
+                raise ConfigError("initial_layer_ranges must cover the model")
+            values["initial_layer_ranges"] = ranges
         if values["micro_batch_size"] != 1:
             raise ConfigError("Qwen3 requires micro_batch_size=1")
         values.update({key: raw[key] for key in extra})

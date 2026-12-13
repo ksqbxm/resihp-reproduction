@@ -1,10 +1,10 @@
 """Tests for the immutable, versioned ExecutionPlan and its invariants."""
 
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 
 import pytest
 
-from resihp.config import TrainConfig
+from resihp.config import ConfigError, TrainConfig, _parse_train
 from resihp.control import STOP_CODES
 from resihp.memory import estimate_memory
 from resihp.plan import (
@@ -36,6 +36,21 @@ CONFIG = TrainConfig(
 
 def stage_members(plan):
     return {(s.replica_id, s.stage_id): s.tp_members for s in plan.stages}
+
+
+def test_qwen_layout_config_validates_ranges_and_checkpoint_interval():
+    raw = asdict(replace(CONFIG, model_family="qwen3", micro_batch_size=1,
+                         groups=2, kv=16, ffn=256, initial_layer_ranges=[[0, 3], [3, 4]],
+                         checkpoint_interval=20))
+    config = _parse_train(raw)
+    assert asdict(config) == raw
+    assert [s.layer_range for s in build_plan(config, step=0, version=0).stages] == [(0, 3), (3, 4)] * 2
+    for invalid in ([[0, 4]], [[0, 2], [1, 4]], [[0, 1], [2, 4]], [[0, 2], [2, 3]],
+                    [[0, 0], [0, 4]], [[False, 3], [3, 4]]):
+        with pytest.raises(ConfigError, match="initial_layer_ranges"):
+            _parse_train(dict(raw, initial_layer_ranges=invalid))
+    with pytest.raises(ConfigError, match="checkpoint_interval"):
+        _parse_train(dict(raw, checkpoint_interval=0))
 
 
 def test_initial_plan_covers_the_full_topology_and_is_stable():

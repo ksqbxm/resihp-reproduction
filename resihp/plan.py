@@ -188,11 +188,12 @@ def _old_layout(config: TrainConfig, previous: "ExecutionPlan | None") -> dict[i
         return layout
 
     domains = _stage_domains(config)
-    # The pristine layout is the planner's own base partition, laid out by the planner's
-    # own range function -- never a second copy of either rule.
-    ranges = owner_ranges(
-        tuple(len(stage) for stage in balanced_layers(config.num_layers, config.pp))
-    )
+    if config.initial_layer_ranges is not None:
+        ranges = tuple(tuple(pair) for pair in config.initial_layer_ranges)
+    else:
+        ranges = owner_ranges(
+            tuple(len(stage) for stage in balanced_layers(config.num_layers, config.pp))
+        )
     return {
         replica: {stage: (domains[replica][stage], ranges[stage]) for stage in range(config.pp)}
         for replica in range(config.dp)

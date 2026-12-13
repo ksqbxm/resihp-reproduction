@@ -9,6 +9,7 @@ from statistics import mean
 from .atomic_traces import intervals, projection_traces
 from .config import _parse_train
 from .eval import ATOMIC, digest, read, workload, write
+from .memory import common_device_runtime, qwen_memory_budget
 from .sample_cache import Samples, committed_batch, witness
 
 
@@ -398,16 +399,33 @@ def export(run):
         "failed" in {e["status"] for e in errors} or (not aborted and "failed" in statuses)
     ):
         status = "failed"
+    budget = None
     if status is None:
         runtime = info.get("evidence_identity", {}).get("runtime")
         ranks = set(range(spec["world_size"]))
+        if spec.get("_source"):
+            try:
+                devices = [e["reference_runtime"] for e in events["runtime"]]
+                runtime = common_device_runtime(devices, spec["image"])
+                train = _parse_train(read(run / "configs/train.json"))
+                budget = qwen_memory_budget(
+                    runtime["memory_bytes"], int(spec["env"]["NU_PREALLOC_VRAM_GB"]),
+                    train.memory_budget_bytes,
+                )
+                if any(e.get("capacity_bytes") != e["reference_runtime"]["memory_bytes"]
+                       or e.get("memory_budget_bytes") != budget for e in events["runtime"]):
+                    raise ValueError("inconsistent planner memory evidence")
+                info["evidence_identity"]["runtime"] = runtime
+            except (ValueError, KeyError, OSError) as exc:
+                issues.append(str(exc))
         if (
             not runtime
             or info.get("contract") != spec["contract"]
+            or len(events["runtime"]) != len(ranks)
             or {e["rank"] for e in events["runtime"]} != ranks
             or any(
                 not e["runtime"].get("hip")
-                or e["reference_runtime"] != runtime
+                or (not spec.get("_source") and e["reference_runtime"] != runtime)
                 or e["local_rank"] != e["rank"] % 8
                 for e in events["runtime"]
             )
@@ -472,6 +490,8 @@ def export(run):
         else None,
         timing_source="local rank-0 commit intervals; controller measures recovery",
     )
+    if spec.get("_source"):
+        result.update(initial_layer_ranges=spec["initial_layer_ranges"], memory_budget_bytes=budget)
     if atomic:
         atomic_metrics(run, spec, result, events, meta)
     if aborted and result["status"] != "aborted":
@@ -562,12 +582,12 @@ def continuous_policies(run, spec, result, runtime, traces):
     from .plan import InfeasiblePlan, build_plan
 
     c = _parse_train(read(run / "configs/train.json"))
-    budget = c.memory_budget_bytes
-    if budget is None:
-        capacities = [e.get("capacity_bytes") for e in runtime]
-        if len(capacities) != c.world_size or not all(type(n) is int and n > 0 for n in capacities):
-            return {}
-        budget = min(capacities)
+    capacities = [e.get("capacity_bytes") for e in runtime]
+    if len(capacities) != c.world_size or not all(type(n) is int and n > 0 for n in capacities):
+        return {}
+    budget = qwen_memory_budget(
+        min(capacities), int(spec["env"]["NU_PREALLOC_VRAM_GB"]), c.memory_budget_bytes
+    )
     args = dict(memory_budget=budget, sequence_length=c.seq, vocab_size=c.vocab)
     try:
         initial = build_plan(c, step=0, version=0, **args)

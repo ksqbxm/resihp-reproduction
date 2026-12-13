@@ -9,7 +9,7 @@ from dataclasses import asdict
 import torch
 
 from .control import ConsistentStop, ControlPlane
-from .memory import estimate_memory
+from .memory import common_device_runtime, estimate_memory, qwen_memory_budget
 from .observe import Events
 from .plan import build_plan, InfeasiblePlan
 from .planner.pp import peak_in_flight
@@ -81,19 +81,11 @@ def train(loaded, path, device):
                 memory_bytes=properties.total_memory,
             )
             phase = "runtime_validation"
-            compare("runtime", read(root() / "launch.json")["evidence_identity"]["runtime"], actual)
+            if not spec.get("_source"):
+                compare("runtime", read(root() / "launch.json")["evidence_identity"]["runtime"], actual)
             phase = "initialize"
         else:
             actual = None
-        log.write(
-            "runtime",
-            reference_runtime=actual,
-            runtime=runtime_identity(),
-            local_rank=int(os.environ.get("LOCAL_RANK", 0)),
-            capacity_bytes=torch.cuda.get_device_properties(device).total_memory
-            if device.type == "cuda"
-            else None,
-        )
         budget = c.memory_budget_bytes
         ctl = ControlPlane.initialize(
             vocab_size=c.vocab, sequence_length=c.seq, memory_budget=budget
@@ -101,14 +93,26 @@ def train(loaded, path, device):
         ctl.phase_observer = lambda name, duration: log.write(
             "recovery_phase", phase=name, duration_s=duration, iteration=step
         )
-        if budget is None and device.type == "cuda":
-            capacities = [None] * ctl.world_size
-            torch.distributed.all_gather_object(
-                capacities,
-                torch.cuda.get_device_properties(device).total_memory,
-                group=ctl.world_group,
+        if actual is not None:
+            phase = "runtime_validation"
+            devices = [None] * ctl.world_size
+            torch.distributed.all_gather_object(devices, actual, group=ctl.world_group)
+            if spec.get("_source"):
+                capacity = common_device_runtime(devices, spec["image"])["memory_bytes"]
+            else:
+                capacity = min(d["memory_bytes"] for d in devices)
+            budget = ctl.memory_budget = qwen_memory_budget(
+                capacity, int(spec.get("env", {}).get("NU_PREALLOC_VRAM_GB", 0)), budget
             )
-            budget = ctl.memory_budget = min(capacities)
+            phase = "initialize"
+        log.write(
+            "runtime",
+            reference_runtime=actual,
+            runtime=runtime_identity(),
+            local_rank=int(os.environ.get("LOCAL_RANK", 0)),
+            capacity_bytes=actual["memory_bytes"] if actual else None,
+            memory_budget_bytes=budget,
+        )
         plan = build_plan(
             c, step=0, version=0, sequence_length=c.seq, vocab_size=c.vocab, memory_budget=budget
         )
@@ -116,6 +120,9 @@ def train(loaded, path, device):
             for stage in plan.stages:
                 start = (stage.replica_id * c.pp + stage.stage_id) * c.tp
                 compare("initial TP placement", list(range(start, start + c.tp)), list(stage.tp_members))
+                if spec.get("_source"):
+                    compare("initial PP placement", spec["initial_layer_ranges"][stage.stage_id],
+                            list(stage.layer_range))
             compare("initial active ranks", list(range(c.world_size)), list(plan.active_ranks))
         ctl.build_training_groups(plan)
         ctl.attach_run(

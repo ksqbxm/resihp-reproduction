@@ -11,7 +11,7 @@ from dataclasses import replace
 import pytest
 
 from resihp.config import TrainConfig
-from resihp.memory import memory_feasible, estimate_memory
+from resihp.memory import common_device_runtime, memory_feasible, estimate_memory, qwen_memory_budget
 from resihp.planner.pp import peak_in_flight
 
 
@@ -27,6 +27,23 @@ CONFIG = TrainConfig(
     dp=1,
     iterations=1,
 )
+
+
+def test_qwen_budget_uses_physical_headroom_and_prealloc_limit():
+    # The archived BW runs reported this capacity on all 32 and 64 ranks.
+    assert qwen_memory_budget(68_702_699_520, 36) == 36 << 30
+    assert qwen_memory_budget(40 << 30, 36) == 28 << 30
+    assert qwen_memory_budget(40 << 30, 0) == 28 << 30
+    assert qwen_memory_budget(68_702_699_520, 36, 32 << 30) == 32 << 30
+
+
+def test_common_device_runtime_uses_smallest_capacity_and_same_software():
+    card = dict(torch="2.13.0", hip="7.2", image="container", device_name="BW", memory_bytes=68_702_699_520)
+    smaller = dict(card, memory_bytes=40 << 30)
+    assert common_device_runtime([card, smaller], "container") == smaller
+    for changed in (dict(card, hip="7.1"), dict(card, memory_bytes=0), dict(card, device_name="other")):
+        with pytest.raises(ValueError):
+            common_device_runtime([card, changed], "container")
 
 
 def test_known_memory_breakdown_matches_independent_hand_calculation():

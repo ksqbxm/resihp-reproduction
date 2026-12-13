@@ -12,13 +12,13 @@ from pathlib import Path
 
 from .atomic_traces import REFERENCE_MTBF, WORLDS, intervals, projection_traces, published_weak_trace
 from .config import TrainConfig, _parse_failures, _parse_train
+from .eval_contract import local_layout, local_manifest, schedule
 from .qwen_layout import weights
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 3
 ATOMIC = "atomic256"
 ATOMIC_VERSION = 4
-SOFT_CLUSTER = "/public/home/qianyj1/harry/lxh/SOFT"
 ATOMIC_ENV = dict(RCCL_DELAY_UNLINK_SHM="1", NCCL_DEBUG="INFO", NCCL_DEBUG_SUBSYS="INIT",
                   NU_PREALLOC_VRAM_GB="36", NU_RECOVERY_WAVE_MB="32", NU_RECOVERY_SYNC_WAVES="1")
 MODELS = {
@@ -55,7 +55,10 @@ def check_environment(spec):
     env = spec["env"]
     for key, value in ENV.items():
         compare(key, value, env.get(key))
-    if spec["mode"] == ATOMIC:
+    if spec.get("_source"):
+        compare("local atomic environment", {**ENV, **ATOMIC_ENV, "TORCH_COMPILE_DISABLE": "1",
+                "NU_RECOVERY_WAVE_MB": "64", "NU_RECOVERY_SYNC_WAVES": "0"}, env)
+    elif spec["mode"] == ATOMIC:
         compare("atomic environment", {**ENV, **ATOMIC_ENV}, env)
     else:
         required = set(ENV) | {"NU_RECOVERY_WAVE_MB", "NU_RECOVERY_SYNC_WAVES"}
@@ -292,6 +295,9 @@ def translate(spec, cache, evidence, effective, layout):
     )
     for key, value in fixed.items():
         compare(key, value, effective[key])
+    identity = [contract, effective, evidence, layout]
+    if spec.get("_source"):
+        identity.extend([local_layout(spec), spec["checkpoint_interval"]])
     c = TrainConfig(
         h,
         l,
@@ -316,7 +322,9 @@ def translate(spec, cache, evidence, effective, layout):
         cache=str(cache),
         per_token_loss=effective["calculate_per_token_loss"],
         scaled_init=effective["scaled_init"],
-        config_id=digest([contract, effective, evidence, layout]),
+        config_id=digest(identity),
+        initial_layer_ranges=spec.get("initial_layer_ranges"),
+        checkpoint_interval=spec["checkpoint_interval"],
     )
     _parse_train(asdict(c))
     compare("effective_model", effective_model(c, effective["eod_mask_loss"]), em)
@@ -337,8 +345,10 @@ def translate(spec, cache, evidence, effective, layout):
 
 def generate(args):
     out = external(args.output_dir)
-    manifest_path = Path(args.soft_manifest).resolve()
-    manifest = read(manifest_path)
+    standalone = not args.soft_manifest
+    if standalone and not args.shared_cache_root:
+        raise ValueError("local 8b evaluation requires --shared-cache-root")
+    manifest = local_manifest(args.world_size) if standalone else read(args.soft_manifest)
     mode = args.mode or (ATOMIC if manifest.get("mode") == ATOMIC else "formal")
     version = ATOMIC_VERSION if mode == ATOMIC else SCHEMA_VERSION
     compare("SOFT schema version", version, manifest["schema_version"])
@@ -387,10 +397,11 @@ def generate(args):
                     ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
                     if (model == "14b" or case in ("no_fault", "single_gpu"))
                     and (args.world_size == 256 or model == "8b")
+                    and not (standalone and args.world_size == 64 and case == "no_fault")
                     and (not args.model or model == args.model) and (not args.case or case == args.case)]
         compare("atomic matrix", sorted(expected), sorted((s["model_name"], s["case_id"]) for _, s in selected))
         reference = next((s for _, s in selected if s["model_name"] == "8b"), None)
-        if reference and "weak_scaling" not in paired_traces and not flat_cache:
+        if not standalone and reference and "weak_scaling" not in paired_traces and not flat_cache:
             soft_repo = Path(os.environ.get("SOFT_REPO", ROOT.parent / "SOFT"))
             weak_trace = published_weak_trace(soft_repo, reference)
             if weak_trace is not None:
@@ -412,6 +423,8 @@ def generate(args):
         run.mkdir(parents=True)
         d = run / "configs"
         write(d / "soft-spec.json", spec)
+        if standalone:
+            write(d / "layout.json", local_layout(spec))
         cache, effective = args.cache, args.effective
         if cache_root:
             root = scoped_cache if mode == ATOMIC and not flat_cache else cache_root
@@ -425,7 +438,7 @@ def generate(args):
                 method="resihp",
                 reference=str(Path(path).resolve()),
                 reference_hash=digest(spec),
-                reference_dir=spec["output_dir"],
+                reference_dir=None if standalone else spec["output_dir"],
                 parallel_identity=layout,
                 cache=str(Path(cache).resolve()) if cache else None,
                 effective=str(Path(effective).resolve()) if effective else None,
@@ -474,10 +487,17 @@ def prepare(run, verify):
     meta = read(run / "manifest.json")
     spec = read(run / "configs/soft-spec.json")
     compare("SOFT reference", meta["reference_hash"], digest(spec))
-    ref = Path(meta["reference_dir"])
-    cache = Path(meta["cache"]) if meta["cache"] else ref / "data_cache/samples.json"
-    ev = read(ref / "evidence.json")
-    effective = read(meta["effective"] or ref / "effective.json")
+    if meta["reference_dir"] is None:
+        from .eval_inputs import shared_inputs
+        compare("initial layout", local_layout(spec), read(run / "configs/layout.json"))
+        cache = Path(meta["cache"])
+        ev, effective = shared_inputs(spec, cache)
+        ref = None
+    else:
+        ref = Path(meta["reference_dir"])
+        cache = Path(meta["cache"]) if meta["cache"] else ref / "data_cache/samples.json"
+        ev = read(ref / "evidence.json")
+        effective = read(meta["effective"] or ref / "effective.json")
     c, contract, failures = translate(spec, cache, ev, effective, meta["parallel_identity"])
     from .sample_cache import Samples, file_hash, witness
 
@@ -522,12 +542,12 @@ def prepare(run, verify):
             compare(f"exported {flag}", [wanted], [v for k, v in zip(argv, argv[1:]) if k == flag])
         if "evidence_identity" in exported:
             identity = exported["evidence_identity"]
-            for key in ("sample_anchors", "input_sha256", "effective_model"):
-                if key == "sample_anchors" or key in identity:
+            keys = ("sample_anchors",) if ref is None else ("sample_anchors", "input_sha256", "effective_model")
+            for key in keys:
+                if key in identity or (key == "sample_anchors" and ref is not None):
                     compare(f"exported {key}", actual[key], identity[key])
-    reference_result = ref / "measurements/measurements.json"
-    if reference_result.exists():
-        measured = read(reference_result)
+    if ref is not None and (ref / "measurements/measurements.json").exists():
+        measured = read(ref / "measurements/measurements.json")
         compare("reference measurement schema", spec["schema_version"], measured["schema_version"])
         if measured["status"] in ("ok", "aborted"):
             compare("measured reference identity", measured["evidence_identity"], actual)
@@ -548,6 +568,9 @@ def materialize(run, verify):
         ).strip(),
         dirty=bool(subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"])),
     )
+    if c.initial_layer_ranges:
+        info.update(initial_layer_ranges=c.initial_layer_ranges,
+                    optimizer_schedule=schedule(read(run / "configs/soft-spec.json")))
     write(run / "launch.json", info)
     return info
 
@@ -617,7 +640,7 @@ def launch(args):
     ]
     env = {**os.environ, **spec["env"]}
     if atomic:
-        env["SOFT_REPO"] = SOFT_CLUSTER
+        env.pop("SOFT_REPO", None)
     env.update(REPO_DIR=str(ROOT), RESIHP_IMAGE=spec["image"], RESIHP_IFACE="eno1")
     info = dict(
         argv=cmd,
@@ -626,11 +649,11 @@ def launch(args):
         nodes=spec["world_size"] // 8,
         ranks_per_node=8,
         mounts=["/opt/hyhal:ro", "/public/home/qianyj1"],
-        checkpoint_interval=1,
+        checkpoint_interval=spec["checkpoint_interval"],
     )
     if atomic:
         info.update(preflight_argv=probe_argv, jobid=job, ordered_nodes=nodes,
-                    soft_repo=env["SOFT_REPO"], train_iters=spec["train_iters"])
+                    train_iters=spec["train_iters"])
     if args.dry_run and not atomic:
         probe = Path(env.get("SOFT_REPO", ROOT.parent / "SOFT")) / "experiments/e2e_eval/preflight.py"
         preview = subprocess.check_output(
@@ -681,7 +704,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     gen = commands.add_parser("generate")
     gen.add_argument("--world-size", type=int, choices=WORLDS, default=128)
-    gen.add_argument("--soft-manifest", required=True)
+    gen.add_argument("--soft-manifest", help="Legacy manifest. Omit for the bundled 32/64-card 8B contract.")
     gen.add_argument("--output-dir", required=True)
     gen.add_argument("--model", choices=MODELS)
     gen.add_argument("--case")

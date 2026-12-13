@@ -16,6 +16,32 @@ from .validate import positive_int
 _BYTES_PER_FP32 = 4
 
 
+def qwen_memory_budget(capacity_bytes: int, prealloc_gib: int, ceiling: int | None = None) -> int:
+    """SOFT fa70f21, nonuniform_recovery_engine._recovery_hbm_bytes_per_gpu.
+
+    The preallocation setting caps the planner's 70% hardware budget in GiB.
+    """
+    budget = capacity_bytes * 7 // 10
+    if prealloc_gib > 0:
+        budget = min(budget, prealloc_gib << 30)
+    return min(budget, ceiling) if ceiling is not None else budget
+
+
+def common_device_runtime(devices, image):
+    """Match runtime identities, retaining the smallest observed card capacity."""
+    if not devices or not all(isinstance(d, dict) for d in devices):
+        raise ValueError("missing device runtime")
+    capacities = [d.get("memory_bytes") for d in devices]
+    if not all(type(n) is int and n > 0 for n in capacities):
+        raise ValueError("invalid physical memory capacity")
+    runtime = dict(devices[0], memory_bytes=min(capacities))
+    if (runtime.get("image") != image
+            or not all(runtime.get(k) for k in ("torch", "hip", "device_name"))
+            or any(dict(d, memory_bytes=runtime["memory_bytes"]) != runtime for d in devices)):
+        raise ValueError("inconsistent DCU runtime")
+    return runtime
+
+
 @dataclass(frozen=True)
 class MemoryBreakdown:
     sharded_parameters: int

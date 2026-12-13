@@ -1,0 +1,18 @@
+{
+  "_source": "SOFT fa70f21 experiments/e2e_eval/config.py generate, weak_trace, fault_ranks",
+  "schema_version": 4,
+  "mode": "atomic256",
+  "world_size": 32,
+  "runs": [
+    "no_fault.json",
+    "single_gpu.json"
+  ],
+  "weak_scaling_trace": [
+    {
+      "event_id": 0,
+      "kill_ranks": [
+        13
+      ]
+    }
+  ]
+}

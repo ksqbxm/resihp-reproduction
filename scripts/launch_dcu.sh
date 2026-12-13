@@ -23,7 +23,6 @@ REPO_DIR="${REPO_DIR:-/public/home/qianyj1/harry/lxh/resihp/resihp-reproduction}
 RUN_ROOT="${RUN_ROOT:-/public/home/qianyj1/harry/lxh/resihp/runs}"
 IMAGE="${RESIHP_IMAGE:-42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146}"
 IFACE="${RESIHP_IFACE:-eno1}"
-export SOFT_REPO="${SOFT_REPO:-/public/home/qianyj1/harry/lxh/SOFT}"
 # How long workers wait for node 0 to publish its address.
 HEAD_IP_WAIT=120
 
@@ -79,7 +78,9 @@ if [ "$PHASE" = "login" ]; then
         REPO_REAL=$(realpath "$REPO_DIR")
         [[ "$RUN_DIR" != "$REPO_REAL" && "$RUN_DIR" != "$REPO_REAL/"* ]] || usage
         MODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$RUN_DIR/configs/soft-spec.json")
-        probe=("${PYTHON:-python3}" "$SOFT_REPO/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
+        if [[ "$MODE" != atomic256 ]]; then
+            probe=("${PYTHON:-python3}" "${SOFT_REPO:-/public/home/qianyj1/harry/lxh/SOFT}/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
+        fi
         if [[ ${DRY:-0} == 1 ]]; then
             if [[ "$MODE" != atomic256 ]]; then "${probe[@]}" --dry-run; fi
             echo "$NODES nodes x 8 workers; config=$CONFIG faults=$FAILURES output=$RUN_DIR image=$IMAGE"
@@ -215,7 +216,7 @@ if [ "$PHASE" = "node" ]; then
                    -e LAUNCH_BACKEND=torchrun -e NU_DISABLE_SPLIT_GROUP=1 -e CUDA_DEVICE_MAX_CONNECTIONS=1
                    -e TOKENIZERS_PARALLELISM=false -e NU_RECOVERY_WAVE_MB="${NU_RECOVERY_WAVE_MB:-64}"
                    -e NU_RECOVERY_SYNC_WAVES="${NU_RECOVERY_SYNC_WAVES:-0}")
-        EXTRA_ENV+=(-e SOFT_REPO -e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
+        EXTRA_ENV+=(-e TORCH_COMPILE_DISABLE=1 -e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
     fi
     run_container() { "${DOCKER[@]}" run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \
         --ulimit memlock=-1:-1 \

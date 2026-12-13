@@ -1,0 +1,960 @@
+{
+  "$comment": "SOFT fa70f21 experiments/e2e_eval/contracts/v4/spec.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SOFT atomic v4 generated specification",
+  "$defs": {
+    "workload": {
+      "type": "object",
+      "required": [
+        "model",
+        "model_name",
+        "world_size",
+        "gbs",
+        "mbs",
+        "seq_length",
+        "dtype",
+        "seed",
+        "tokenizer",
+        "data_path",
+        "split",
+        "recompute",
+        "steady_window",
+        "fault_trace_hash",
+        "architecture",
+        "optimizer",
+        "measurement_semantics",
+        "lr_decay_iters",
+        "dataset_iters",
+        "projection_checkpoint_interval",
+        "mtbf_s",
+        "continuous_trace"
+      ],
+      "properties": {
+        "model": {
+          "enum": [
+            {
+              "layers": 36,
+              "hidden": 4096,
+              "ffn": 12288,
+              "heads": 32,
+              "groups": 8,
+              "kv": 128
+            },
+            {
+              "layers": 40,
+              "hidden": 5120,
+              "ffn": 17408,
+              "heads": 40,
+              "groups": 8,
+              "kv": 128
+            },
+            {
+              "layers": 64,
+              "hidden": 5120,
+              "ffn": 25600,
+              "heads": 64,
+              "groups": 8,
+              "kv": 128
+            }
+          ]
+        },
+        "model_name": {
+          "enum": [
+            "8b",
+            "14b",
+            "32b"
+          ]
+        },
+        "world_size": {
+          "enum": [
+            32,
+            64,
+            128,
+            256
+          ]
+        },
+        "gbs": {
+          "enum": [
+            32,
+            64,
+            128,
+            256
+          ]
+        },
+        "mbs": {
+          "const": 1
+        },
+        "seq_length": {
+          "const": 2048
+        },
+        "dtype": {
+          "const": "bf16"
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tokenizer": {
+          "const": "/public/home/qianyj1/yuhui/models/Qwen3-8B"
+        },
+        "data_path": {
+          "const": "/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document"
+        },
+        "split": {
+          "const": "98,1,1"
+        },
+        "recompute": {
+          "enum": [
+            null,
+            {
+              "granularity": "full",
+              "method": "uniform",
+              "num_layers": 1
+            }
+          ]
+        },
+        "steady_window": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "fault_trace_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "architecture": {
+          "const": {
+            "position": "rope",
+            "rotary_base": 1000000,
+            "attention": "GQA",
+            "activation": "swiglu",
+            "normalization": "RMSNorm",
+            "qk_layernorm": true,
+            "bias_linear": false,
+            "tied_embeddings": false,
+            "attention_softmax_in_fp32": true
+          }
+        },
+        "optimizer": {
+          "const": {
+            "name": "adam",
+            "lr": 1e-05,
+            "min_lr": 1e-06,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "eps": 1e-08,
+            "weight_decay": 0.01,
+            "clip_grad": 1,
+            "decay": "cosine",
+            "warmup_iters": 0,
+            "init_std": 0.02,
+            "hidden_dropout": 0.1,
+            "attention_dropout": 0.1
+          }
+        },
+        "measurement_semantics": {
+          "const": "atomic256"
+        },
+        "lr_decay_iters": {
+          "const": 18
+        },
+        "dataset_iters": {
+          "const": 18
+        },
+        "projection_checkpoint_interval": {
+          "const": 20
+        },
+        "continuous_trace": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "event_id",
+              "iteration",
+              "inject_step",
+              "kill_ranks"
+            ],
+            "properties": {
+              "event_id": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "iteration": {
+                "enum": [
+                  2,
+                  6,
+                  10,
+                  14
+                ]
+              },
+              "inject_step": {
+                "enum": [
+                  3,
+                  7,
+                  11,
+                  15
+                ]
+              },
+              "kill_ranks": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 255
+                },
+                "uniqueItems": true
+              }
+            }
+          },
+          "minItems": 4,
+          "maxItems": 4
+        }
+      },
+      "anyOf": [
+        {
+          "properties": {
+            "mtbf_s": {
+              "const": [
+                600,
+                1800,
+                3600,
+                7200,
+                30960,
+                78480
+              ]
+            }
+          }
+        },
+        {
+          "properties": {
+            "mtbf_s": {
+              "const": [
+                4800,
+                14400,
+                28800,
+                57600,
+                247680,
+                627840
+              ]
+            },
+            "world_size": {
+              "const": 32
+            }
+          }
+        },
+        {
+          "properties": {
+            "mtbf_s": {
+              "const": [
+                2400,
+                7200,
+                14400,
+                28800,
+                123840,
+                313920
+              ]
+            },
+            "world_size": {
+              "const": 64
+            }
+          }
+        },
+        {
+          "properties": {
+            "mtbf_s": {
+              "const": [
+                1200,
+                3600,
+                7200,
+                14400,
+                61920,
+                156960
+              ]
+            },
+            "world_size": {
+              "const": 128
+            }
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "$ref": "#/$defs/scale"
+        }
+      ]
+    },
+    "scale": {
+      "oneOf": [
+        {
+          "properties": {
+            "world_size": {
+              "const": 32
+            },
+            "model_name": {
+              "const": "8b"
+            },
+            "gbs": {
+              "const": 32
+            }
+          }
+        },
+        {
+          "properties": {
+            "world_size": {
+              "const": 64
+            },
+            "model_name": {
+              "const": "8b"
+            },
+            "gbs": {
+              "const": 64
+            }
+          }
+        },
+        {
+          "properties": {
+            "world_size": {
+              "const": 128
+            },
+            "model_name": {
+              "const": "8b"
+            },
+            "gbs": {
+              "const": 128
+            }
+          }
+        },
+        {
+          "properties": {
+            "world_size": {
+              "const": 256
+            }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "model_name": {
+                  "const": "8b"
+                },
+                "gbs": {
+                  "const": 256
+                }
+              }
+            },
+            {
+              "properties": {
+                "model_name": {
+                  "const": "14b"
+                },
+                "gbs": {
+                  "const": 128
+                }
+              }
+            },
+            {
+              "properties": {
+                "model_name": {
+                  "const": "32b"
+                },
+                "gbs": {
+                  "const": 64
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema_version",
+    "mode",
+    "world_size",
+    "model_name",
+    "case_id",
+    "repeat_id",
+    "config_id",
+    "workload_id",
+    "checkpoint_interval",
+    "method",
+    "model",
+    "reference_mtti_s",
+    "recovery_mtti_seconds",
+    "recovery_calibration_mode",
+    "initial_layer_ranges",
+    "diagnostic",
+    "run_id",
+    "output_dir",
+    "contract",
+    "seed",
+    "fault_seed",
+    "faults",
+    "gbs",
+    "recompute",
+    "train_iters",
+    "env",
+    "image"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 4
+    },
+    "mode": {
+      "const": "atomic256"
+    },
+    "world_size": {
+      "enum": [
+        32,
+        64,
+        128,
+        256
+      ]
+    },
+    "model_name": {
+      "enum": [
+        "8b",
+        "14b",
+        "32b"
+      ]
+    },
+    "case_id": {
+      "enum": [
+        "no_fault",
+        "single_gpu",
+        "same_node_double",
+        "cross_node_double",
+        "node_failure",
+        "continuous4"
+      ]
+    },
+    "repeat_id": {
+      "const": 0
+    },
+    "config_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "workload_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "checkpoint_interval": {
+      "const": 20
+    },
+    "method": {
+      "enum": [
+        "soft",
+        "ckpt_restart"
+      ]
+    },
+    "model": {
+      "enum": [
+        {
+          "layers": 36,
+          "hidden": 4096,
+          "ffn": 12288,
+          "heads": 32,
+          "groups": 8,
+          "kv": 128,
+          "tp": 4,
+          "pp": 4
+        },
+        {
+          "layers": 40,
+          "hidden": 5120,
+          "ffn": 17408,
+          "heads": 40,
+          "groups": 8,
+          "kv": 128,
+          "tp": 4,
+          "pp": 8
+        },
+        {
+          "layers": 64,
+          "hidden": 5120,
+          "ffn": 25600,
+          "heads": 64,
+          "groups": 8,
+          "kv": 128,
+          "tp": 8,
+          "pp": 8
+        }
+      ]
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "output_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "contract": {
+      "$ref": "#/$defs/workload"
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "fault_seed": {
+      "const": 1234
+    },
+    "faults": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "event_id",
+          "iteration",
+          "inject_step",
+          "kill_ranks"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "iteration": {
+            "enum": [
+              2,
+              6,
+              10,
+              14
+            ]
+          },
+          "inject_step": {
+            "enum": [
+              3,
+              7,
+              11,
+              15
+            ]
+          },
+          "kill_ranks": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 255
+            },
+            "uniqueItems": true
+          }
+        }
+      }
+    },
+    "gbs": {
+      "enum": [
+        32,
+        64,
+        128,
+        256
+      ]
+    },
+    "recompute": {
+      "type": "boolean"
+    },
+    "train_iters": {
+      "enum": [
+        5,
+        7,
+        18
+      ]
+    },
+    "reference_mtti_s": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "recovery_mtti_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "recovery_calibration_mode": {
+      "const": "require"
+    },
+    "diagnostic": {
+      "const": false
+    },
+    "initial_layer_ranges": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "env": {
+      "const": {
+        "PYTHONUNBUFFERED": "1",
+        "LAUNCH_BACKEND": "torchrun",
+        "NU_DISABLE_SPLIT_GROUP": "1",
+        "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+        "HSA_FORCE_FINE_GRAIN_PCIE": "1",
+        "OMP_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "NCCL_IB_HCA": "shca_0:1,shca_1:1,shca_2:1,shca_3:1",
+        "NCCL_PXN_DISABLE": "0",
+        "NCCL_PLUGIN_P2P": "ib",
+        "NCCL_SOCKET_IFNAME": "eno1",
+        "GLOO_SOCKET_IFNAME": "eno1",
+        "NCCL_NET_PLUGIN": "shca",
+        "RCCL_PXN_GPU_BALANCE": "1",
+        "SHCA_DEBUG_MASK": "0",
+        "SHCA_CMR_LOG_LEVEL": "1",
+        "UCX_IB_NUM_PATHS": "1",
+        "TORCH_COMPILE_DISABLE": "1",
+        "NU_RECOVERY_WAVE_MB": "64",
+        "NU_RECOVERY_SYNC_WAVES": "0",
+        "NU_PREALLOC_VRAM_GB": "36",
+        "NCCL_DEBUG": "INFO",
+        "RCCL_DELAY_UNLINK_SHM": "1",
+        "NCCL_DEBUG_SUBSYS": "INIT"
+      }
+    },
+    "image": {
+      "const": "42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "model_name": {
+            "const": "8b"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "model": {
+            "const": {
+              "layers": 36,
+              "hidden": 4096,
+              "ffn": 12288,
+              "heads": 32,
+              "groups": 8,
+              "kv": 128,
+              "tp": 4,
+              "pp": 4
+            }
+          },
+          "recompute": {
+            "const": false
+          },
+          "case_id": {
+            "enum": [
+              "single_gpu",
+              "no_fault"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "model_name": {
+            "const": "14b"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "model": {
+            "const": {
+              "layers": 40,
+              "hidden": 5120,
+              "ffn": 17408,
+              "heads": 40,
+              "groups": 8,
+              "kv": 128,
+              "tp": 4,
+              "pp": 8
+            }
+          },
+          "gbs": {
+            "const": 128
+          },
+          "recompute": {
+            "const": true
+          },
+          "case_id": {
+            "enum": [
+              "no_fault",
+              "single_gpu",
+              "same_node_double",
+              "cross_node_double",
+              "node_failure",
+              "continuous4"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "model_name": {
+            "const": "32b"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "model": {
+            "const": {
+              "layers": 64,
+              "hidden": 5120,
+              "ffn": 25600,
+              "heads": 64,
+              "groups": 8,
+              "kv": 128,
+              "tp": 8,
+              "pp": 8
+            }
+          },
+          "gbs": {
+            "const": 64
+          },
+          "recompute": {
+            "const": true
+          },
+          "case_id": {
+            "enum": [
+              "single_gpu",
+              "no_fault"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "case_id": {
+            "const": "no_fault"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "train_iters": {
+            "const": 5
+          },
+          "faults": {
+            "minItems": 0,
+            "maxItems": 0
+          },
+          "contract": {
+            "properties": {
+              "steady_window": {
+                "const": [
+                  [
+                    3,
+                    4,
+                    5
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "case_id": {
+            "const": "single_gpu"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "train_iters": {
+            "const": 7
+          },
+          "faults": {
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "contract": {
+            "properties": {
+              "steady_window": {
+                "const": [
+                  [],
+                  [
+                    5,
+                    6,
+                    7
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "case_id": {
+            "const": "same_node_double"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "train_iters": {
+            "const": 7
+          },
+          "faults": {
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "contract": {
+            "properties": {
+              "steady_window": {
+                "const": [
+                  [],
+                  [
+                    5,
+                    6,
+                    7
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "case_id": {
+            "const": "cross_node_double"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "train_iters": {
+            "const": 7
+          },
+          "faults": {
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "contract": {
+            "properties": {
+              "steady_window": {
+                "const": [
+                  [],
+                  [
+                    5,
+                    6,
+                    7
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "case_id": {
+            "const": "node_failure"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "train_iters": {
+            "const": 7
+          },
+          "faults": {
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "contract": {
+            "properties": {
+              "steady_window": {
+                "const": [
+                  [],
+                  [
+                    5,
+                    6,
+                    7
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "case_id": {
+            "const": "continuous4"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "train_iters": {
+            "const": 18
+          },
+          "faults": {
+            "minItems": 4,
+            "maxItems": 4
+          },
+          "contract": {
+            "properties": {
+              "steady_window": {
+                "const": [
+                  [],
+                  [
+                    5,
+                    6
+                  ],
+                  [
+                    9,
+                    10
+                  ],
+                  [
+                    13,
+                    14
+                  ],
+                  [
+                    17,
+                    18
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$ref": "#/$defs/scale"
+    }
+  ]
+}

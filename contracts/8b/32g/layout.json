@@ -1,0 +1,122 @@
+{
+  "_source": "SOFT fa70f21 experiments/e2e_eval/config.py layout",
+  "version": 2,
+  "replicas": [
+    {
+      "replica_id": 0,
+      "num_microbatches": 16,
+      "stages": [
+        {
+          "layers": [
+            0,
+            10
+          ],
+          "tp_size": 4,
+          "ranks": [
+            0,
+            1,
+            2,
+            3
+          ]
+        },
+        {
+          "layers": [
+            10,
+            20
+          ],
+          "tp_size": 4,
+          "ranks": [
+            4,
+            5,
+            6,
+            7
+          ]
+        },
+        {
+          "layers": [
+            20,
+            30
+          ],
+          "tp_size": 4,
+          "ranks": [
+            8,
+            9,
+            10,
+            11
+          ]
+        },
+        {
+          "layers": [
+            30,
+            36
+          ],
+          "tp_size": 4,
+          "ranks": [
+            12,
+            13,
+            14,
+            15
+          ]
+        }
+      ]
+    },
+    {
+      "replica_id": 1,
+      "num_microbatches": 16,
+      "stages": [
+        {
+          "layers": [
+            0,
+            10
+          ],
+          "tp_size": 4,
+          "ranks": [
+            16,
+            17,
+            18,
+            19
+          ]
+        },
+        {
+          "layers": [
+            10,
+            20
+          ],
+          "tp_size": 4,
+          "ranks": [
+            20,
+            21,
+            22,
+            23
+          ]
+        },
+        {
+          "layers": [
+            20,
+            30
+          ],
+          "tp_size": 4,
+          "ranks": [
+            24,
+            25,
+            26,
+            27
+          ]
+        },
+        {
+          "layers": [
+            30,
+            36
+          ],
+          "tp_size": 4,
+          "ranks": [
+            28,
+            29,
+            30,
+            31
+          ]
+        }
+      ]
+    }
+  ]
+}
