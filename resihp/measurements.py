@@ -9,7 +9,10 @@ from statistics import mean
 from .atomic_traces import intervals, projection_traces
 from .config import _parse_train
 from .eval import ATOMIC, digest, read, workload, write
+from .eval_contract import SOFT_COMMIT
 from .memory import common_device_runtime, qwen_memory_budget
+from .membership import DEFAULT_TIMEOUT, POLL_SECONDS
+from .placement_metrics import replica_changes
 from .sample_cache import Samples, committed_batch, witness
 
 
@@ -56,7 +59,8 @@ def events_by_kind(run, faults, issues):
                         raise ValueError("conflicting events")
                     if e["event"] == "recovery_phase" and key not in events:
                         phase, iteration, duration = e["phase"], e["iteration"], e["duration_s"]
-                        if (phase not in ("detection", "decision", "world_rebuild", "plan_agreement", "training_groups",
+                        if (phase not in ("detection", "decision", "world_rebuild", "comm_abort", "world_init",
+                                          "plan_agreement", "training_groups",
                                           "state_transfer_and_verify", "state_agreement")
                                 or type(iteration) is not int or iteration not in boundaries
                                 or type(duration) not in (float, int) or not math.isfinite(duration) or duration < 0):
@@ -84,6 +88,8 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
     data = Samples(_parse_train(read(run / "configs/train.json")))
     # Older logs always saved once per step and have no explicit save marker.
     periodic = any("checkpoint_saved" in e for e in events["commit"])
+    if spec.get("_source") and not periodic:
+        raise ValueError("missing periodic checkpoint evidence")
     if periodic and data.config.checkpoint_interval != spec["checkpoint_interval"]:
         raise ValueError("training checkpoint interval differs from the workload")
     ready = [e for e in events["train_ready"] if e["rank"] == 0]
@@ -163,6 +169,9 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
                     raise ValueError("invalid resumed compute duration")
             if periodic and compute is not None and anchor["compute_only_s"] > compute:
                 raise ValueError("compute_only_s exceeds commit time excluding saves")
+            if crossed_fault and spec.get("_source"):
+                # The first verified commit is credited to recovery, exactly once.
+                compute = None
             total += count
             record = dict(
                 iteration=i,
@@ -281,6 +290,12 @@ def observed_faults(spec, events, layouts, steps, codes, errors, issues):
                         raise ValueError("invalid disk recovery evidence")
                     # Replay runs inside restore, so its cost is already in wall_s.
                     rec.update(checkpoint_fields_read=sum(fields), replay_s=timing["replay_s"])
+                    if spec.get("_source"):
+                        peers = [e["sources"]["peer"] for e in active]
+                        if (any(type(x) is not int or x < 0 for x in peers) or not sum(peers)
+                                or any(e["io_s"] != 0 for e in active)):
+                            raise ValueError("missing evidence of live peer recovery")
+                        rec.update(peer_fields=sum(peers), checkpoint_read_s=0.0)
             if not set(after["active"]) <= alive:
                 raise ValueError("failed device became active")
             wall = ends[0]["wall_s"] if targets else 0.0
@@ -295,6 +310,57 @@ def observed_faults(spec, events, layouts, steps, codes, errors, issues):
             issues.append(f"fault {n}: {exc}")
             break
     return recs
+
+
+def aligned_recovery(rec, phases, events, layouts, steps, post, gbs):
+    """Measure request through verified progress on rank 0's monotonic clock."""
+    i = rec["iteration"]
+    gen = steps[i - 1]["generation"]
+
+    def stamp(kind, step, generation):
+        rows = [e for e in events[kind] if e["rank"] == 0 and e["iteration"] == step
+                and e["generation"] == generation]
+        if len(rows) != 1 or rows[0].get("event_id", rec["event_id"]) != rec["event_id"]:
+            raise ValueError(f"missing unique rank-0 {kind} at step {step}")
+        return rows[0]["monotonic_ns"]
+
+    start = stamp("fault_start", i, gen)
+    entry = stamp("recovery_entry", i, gen)
+    end = stamp("recovery_return", i, gen + 1)
+    resumed = stamp("step_start", i + 1, gen + 1)
+    commit = stamp("commit", i + 1, gen + 1)
+    if not (stamp("commit", i, gen) <= start <= entry <= end <= resumed < commit):
+        raise ValueError("recovery events out of order")
+    if (steps[i]["generation"] != gen + 1 or not steps[i]["batch_verified"]
+            or steps[i + 1]["compute_s"] is None or post["t_s"] is None):
+        raise ValueError("missing verified recovery commit or ordinary steps")
+    if rec["checkpoint_fields_read"] or rec["rollback_steps"] or rec["replay_s"]:
+        raise ValueError("single_gpu recovery used a checkpoint")
+    wall = (commit - start) / 1e9
+    detection = (entry - start) / 1e9
+    first = (commit - resumed) / 1e9
+    init = phases["world_init"] + phases["training_groups"]
+    comm = phases["comm_abort"] + init
+    accounted = phases["decision"] + comm + phases["state_transfer_and_verify"]
+    if accounted > (end - entry) / 1e9 + 1e-6:
+        raise ValueError("phase totals exceed recovery interval")
+    changes = replica_changes(layouts[gen], layouts[gen + 1], gbs)
+    rec.update(
+        return_wall_s=rec["wall_s"], wall_s=wall, recovery_credit_steps=1,
+        net_s=max(0.0, wall - post["t_s"]), detection_s=detection,
+        comm_abort_s=phases["comm_abort"], comm_init_s=init, comm_rebuild_s=comm,
+        recovery_step_s=first, first_ordinary_step_s=steps[i + 1]["compute_s"],
+        post_t_s=post["t_s"], unattributed_s=max(0.0, wall - detection - accounted - first),
+        replicas=changes, moved_microbatches=sum(row["moved_out"] for row in changes),
+    )
+    rec["phase_sources"].update(
+        return_wall_s="controller injection to observed return",
+        wall_s="rank 0 fault_start to verified resumed commit",
+        detection_s="rank 0 fault_start to recovery_entry",
+        comm_rebuild_s="rank 0 comm_abort + world_init + training_groups",
+        state_transfer_s="rank 0 restore through device completion",
+        recovery_step_s="rank 0 resumed step_start to commit",
+    )
 
 
 def export(run):
@@ -393,6 +459,11 @@ def export(run):
             rate = sum(s["new_effective_tokens"] for s in window) / elapsed
             stages[-1].update(samples_per_s=len(window) * spec["gbs"] / elapsed,
                               effective_tokens_per_s=rate, effective_tokens_per_s_alive_gpu=rate / alive)
+            if periodic:
+                compute = sum(s["compute_only_s"] for s in window)
+                stages[-1].update(commit_interval_s=elapsed / len(window),
+                                  compute_only_s=compute / len(window),
+                                  commit_over_compute=elapsed / compute)
     for r in recs:
         phases = {
             e["phase"]: e["duration_s"]
@@ -404,6 +475,8 @@ def export(run):
             if {"world_rebuild", "training_groups"} <= phases.keys()
             else None
         )
+        if {"comm_abort", "world_init", "training_groups"} <= phases.keys():
+            comm = phases["comm_abort"] + phases["world_init"] + phases["training_groups"]
         r.update(
             detection_s=phases.get("detection"),
             decision_s=phases.get("decision"),
@@ -426,6 +499,11 @@ def export(run):
             r["load_s"] = None  # State transfer and verification are timed together.
             r.setdefault("wall_s", None)
             r.setdefault("rollback_s", None)
+            if spec.get("_source") and not r["no_active_target"] and not r.get("aborted"):
+                try:
+                    aligned_recovery(r, phases, events, layouts, steps, stages[r["event_id"] + 1], spec["gbs"])
+                except (KeyError, ValueError, IndexError, TypeError) as exc:
+                    issues.append(f"recovery {r['event_id']}: {exc}")
             if not r["no_active_target"] and not r.get("aborted") and (
                     r["peak_allocated_bytes"] is None or
                     any(r[k] is None for k in ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s"))):
@@ -444,6 +522,8 @@ def export(run):
         ranks = set(range(spec["world_size"]))
         if spec.get("_source"):
             try:
+                if info.get("soft_commit") != SOFT_COMMIT:
+                    raise ValueError("missing matching SOFT revision")
                 devices = [e["reference_runtime"] for e in events["runtime"]]
                 runtime = common_device_runtime(devices, spec["image"])
                 train = _parse_train(read(run / "configs/train.json"))
@@ -533,7 +613,17 @@ def export(run):
         timing_source="local rank-0 commit intervals; controller measures recovery",
     )
     if spec.get("_source"):
-        result.update(initial_layer_ranges=spec["initial_layer_ranges"], memory_budget_bytes=budget)
+        result.update(
+            soft_commit=info.get("soft_commit"), optimizer_schedule=info.get("optimizer_schedule"),
+            resihp_commit=info.get("commit"), dirty=info.get("dirty"),
+            initial_layer_ranges=spec["initial_layer_ranges"], memory_budget_bytes=budget,
+            timing_source="rank 0 monotonic clock, controller for return_wall_s and lifecycle",
+            detector=dict(heartbeat_interval_s=None, agent_poll_s=POLL_SECONDS,
+                          controller_poll_s=POLL_SECONDS, exit_confirmations=1,
+                          store_timeout_s=DEFAULT_TIMEOUT.total_seconds()),
+            gradient_sync=dict(accumulation="fp32", method="blocking all_reduce by logical slice",
+                               overlap_backward=False),
+        )
     if atomic:
         atomic_metrics(run, spec, result, events, meta)
     if aborted and result["status"] != "aborted":

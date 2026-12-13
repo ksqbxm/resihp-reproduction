@@ -72,3 +72,34 @@ def test_no_migration_group_outside_qwen_gpu_recovery(monkeypatch, family, backe
     monkeypatch.setattr(dist, "new_group", Mock())
     control.build_training_groups(plan)
     assert control.migration_group is None
+
+
+def test_recovery_times_teardown_and_initialization_separately(monkeypatch):
+    before, _ = plans()
+    control = ControlPlane(0, before.live_ranks, None, "nccl")
+    elapsed = 0
+    phases = []
+
+    def delay(seconds):
+        def operation(*args, **kwargs):
+            nonlocal elapsed
+            elapsed += seconds
+        return operation
+
+    def record(phase, seconds):
+        nonlocal elapsed
+        phases.append((phase, seconds))
+        elapsed += 1  # The observer's own work must not inflate the next phase.
+
+    monkeypatch.setattr("time.monotonic", lambda: elapsed)
+    control.phase_observer = record
+    control.dissolve_world = delay(1)
+    control.form_world = delay(2)
+    control.agree = delay(3)
+    control.build_training_groups = delay(4)
+    control._recover_state = delay(5)
+    control.safe_point(before.config, before, (), (1,), next_step=2)
+    assert phases == [
+        ("decision", 0), ("comm_abort", 1), ("world_init", 2), ("plan_agreement", 3),
+        ("training_groups", 4), ("state_transfer_and_verify", 5), ("state_agreement", 6),
+    ]

@@ -5,6 +5,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1] / "contracts" / "8b"
+SOFT_COMMIT = "fa70f2121fca946d99a55fdbb85ef320b0060de8"
 
 
 def local_manifest(world):
@@ -13,6 +14,8 @@ def local_manifest(world):
         raise ValueError("the local 8b contract supports only 32 or 64 ranks")
     directory = ROOT / f"{world}g"
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("soft_commit") != SOFT_COMMIT:
+        raise ValueError("unexpected SOFT contract revision")
     names = ["no_fault.json", "single_gpu.json"] if world == 32 else ["single_gpu.json"]
     if manifest["world_size"] != world or manifest["runs"] != names:
         raise ValueError("unexpected local 8b matrix")
@@ -55,6 +58,9 @@ def schedule(spec):
     contract = spec["contract"]
     wd = contract["optimizer"]["weight_decay"]
     return dict(
+        lr_decay_iters=contract["lr_decay_iters"],
+        lr_decay_style=contract["optimizer"]["decay"],
+        lr_warmup_iters=contract["optimizer"]["warmup_iters"],
         lr_decay_steps=contract["lr_decay_iters"] * spec["gbs"],
         wd_incr_steps=spec["train_iters"] * spec["gbs"],
         wd_incr_style="constant",

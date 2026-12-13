@@ -5,7 +5,6 @@ import subprocess
 
 
 IDLE_SCRIPT = "/public/home/qianyj1/harry/lxh/e2e_runs/check_idle.py"
-BLACKLIST = set("a12r1n09 a14r4n12 a14r4n14 a14r4n15 a14r4n17 f14r1n11 a12r3n01 a12r3n02 a12r4n05".split())
 
 
 def idle_command(job, hosts, count):
@@ -14,7 +13,7 @@ def idle_command(job, hosts, count):
 
 
 def _output(argv):
-    return subprocess.check_output(argv, text=True, timeout=120)
+    return subprocess.check_output(argv, stdin=subprocess.DEVNULL, text=True, timeout=120)
 
 
 def select_nodes(required_nodes=32):
@@ -38,9 +37,6 @@ def requested_nodes(job, hosts, required_nodes, *, dry_run=False):
         nodes = [name.strip() for name in hosts.split(",")]
     if not all(nodes) or len(nodes) != required_nodes or len(set(nodes)) != required_nodes:
         raise ValueError(f"--nodelist must specify exactly {required_nodes} distinct nodes")
-    blocked = sorted(BLACKLIST.intersection(nodes))
-    if blocked:
-        raise ValueError(f"blacklisted nodes in --nodelist: {', '.join(blocked)}")
     nodes.sort()
     return _check_idle(job, ",".join(nodes), nodes, required_nodes, dry_run=dry_run)
 
@@ -57,7 +53,7 @@ def _check_idle(job, hosts, nodes, required_nodes, *, dry_run=False):
         states[parts[0]] = parts[1]
     if set(states) != set(nodes):
         raise ValueError("check_idle.py did not report the requested probe nodes")
-    idle = sorted(n for n in nodes if states[n] == "TRUE_IDLE" and n not in BLACKLIST)
+    idle = sorted(n for n in nodes if states[n] == "TRUE_IDLE")
     if len(idle) < required_nodes:
         raise ValueError(f"only {len(idle)} eligible idle nodes; need {required_nodes}")
     return str(job), idle[:required_nodes], probe

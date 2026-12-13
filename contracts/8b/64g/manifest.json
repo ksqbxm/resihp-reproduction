@@ -1,5 +1,6 @@
 {
   "_source": "SOFT fa70f21 experiments/e2e_eval/config.py generate, weak_trace, fault_ranks",
+  "soft_commit": "fa70f2121fca946d99a55fdbb85ef320b0060de8",
   "schema_version": 4,
   "mode": "atomic256",
   "world_size": 64,

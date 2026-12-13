@@ -158,7 +158,8 @@ def test_reject_bad_weak_trace(tmp_path, bad):
 @pytest.mark.parametrize("world", RANKS)
 def test_required_idle_nodes(world, monkeypatch):
     n = world//8
-    hosts = [*sorted(eval_nodes.BLACKLIST)[:1], *(f"node{i:02}" for i in range(n+2))]
+    hosts = [f"node{i:02}" for i in range(n+2)]
+    busy = {"node00"}
     size = len(hosts)
     queue = f"999 {n-1} short\n900 {n} smaller\n9 {size} older\n10 {size} chosen"
 
@@ -170,7 +171,7 @@ def test_required_idle_nodes(world, monkeypatch):
             assert argv[-1] == "chosen"
             return "\n".join(reversed(hosts))
         assert argv == eval_nodes.idle_command(10, "chosen", size)
-        return "\n".join(f"{h} {'BUSY' if h == 'node00' else 'TRUE_IDLE'}" for h in hosts)
+        return "\n".join(f"{h} {'BUSY' if h in busy else 'TRUE_IDLE'}" for h in hosts)
 
     monkeypatch.setattr(eval_nodes.subprocess, "check_output", query)
     assert eval_nodes.select_nodes(n)[:2] == ("10", [f"node{i:02}" for i in range(1,n+1)])
@@ -178,8 +179,7 @@ def test_required_idle_nodes(world, monkeypatch):
     with pytest.raises(ValueError, match=f"at least {n}"):
         eval_nodes.select_nodes(n)
     queue = f"10 {size} chosen"
-    hosts[-1] = "a14r4n12"
-    hosts[-2] = "a14r4n14"
+    busy.update(hosts[-2:])
     with pytest.raises(ValueError, match=f"need {n}"):
         eval_nodes.select_nodes(n)
 

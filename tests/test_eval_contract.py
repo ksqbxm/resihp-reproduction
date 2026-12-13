@@ -286,6 +286,7 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepare
     from resihp.sample_cache import Samples, witness
 
     world, gbs = spec["world_size"], spec["gbs"]
+    bundled = bool(spec.get("_source"))
     if prepared:
         from resihp.plan import build_plan
 
@@ -392,7 +393,8 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepare
                 loss=loss,
                 consumed_samples=i * gbs,
                 effective_tokens=total_tokens if active else None,
-                save_s=3.0,
+                save_s=0.0 if bundled else 3.0,
+                **(dict(checkpoint_saved=False, compute_only_s=5.0 if active else None) if bundled else {}),
                 role_active=active,
                 peak_bytes=120,
             )
@@ -400,6 +402,9 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepare
             event = schedule[i]
             victims = event["kill_ranks"]
             killed.update(victims)
+            if bundled:
+                emit(0, gen, "fault_start", now, event_id=gen, targets=victims, iteration=i)
+                emit(0, gen, "recovery_entry", now + 0.75, iteration=i)
             emit(
                 "controller",
                 gen,
@@ -417,7 +422,8 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepare
                 emit(0, 0, "error", now + 1, status="aborted", phase="recovery", iteration=i)
                 break
             if spec["mode"] == "atomic256":
-                for phase in ("detection", "decision", "training_groups", "world_rebuild", "state_transfer_and_verify"):
+                rebuild = ("comm_abort", "world_init") if bundled else ("world_rebuild",)
+                for phase in ("detection", "decision", "training_groups", *rebuild, "state_transfer_and_verify"):
                     emit(0, gen, "recovery_phase", now + 1, phase=phase, iteration=i, duration_s=0.5)
             if prepared:
                 plan = build_plan(c, step=i, version=gen+1, failed_ranks=killed, previous=plan, **planning)
@@ -433,6 +439,8 @@ def fake_commits(run, spec, *, aborted=False, bad=None, host_overhead=0, prepare
                     iteration=i,
                     cursor=i * gbs if not prepared or r in plan.active_ranks else None,
                     state_digest="same",
+                    **(dict(rollback_steps=0, replay_s=0.0, io_s=0.0, sources={"checkpoint": 0, "peer": int(r == 12)})
+                       if bundled and r in plan.active_ranks else {}),
                 )
             emit("controller", gen, "returned", now + 9, event_id=gen, wall_s=9.0)
             gen += 1

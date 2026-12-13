@@ -29,7 +29,8 @@ def test_frozen_contract(monkeypatch, world, case, lr_steps, wd_steps, workload_
     assert len(projection_traces(spec, manifest)["weak_scaling"]) == world // 32
     assert len(local_layout(spec)["replicas"]) == world // 16
     assert spec["initial_layer_ranges"] == [[0, 10], [10, 20], [20, 30], [30, 36]]
-    assert schedule(spec) == dict(lr_decay_steps=lr_steps, wd_incr_steps=wd_steps,
+    assert schedule(spec) == dict(lr_decay_iters=18, lr_decay_style="cosine", lr_warmup_iters=0,
+                                  lr_decay_steps=lr_steps, wd_incr_steps=wd_steps,
                                   wd_incr_style="constant", start_wd=0.01, end_wd=0.01)
 
     # Use the actual AdamW update on tiny tensors, with just one gradient owner.
@@ -42,7 +43,8 @@ def test_frozen_contract(monkeypatch, world, case, lr_steps, wd_steps, workload_
     monkeypatch.setattr(qwen, "gradient_partitions", lambda plan: [(key, ((0,),)) for key in stage.shards])
     monkeypatch.setattr(qwen.dist, "all_reduce", lambda *args, **kwargs: None)
     update = qwen.QwenUpdate(stage, None, None, 0, {})
-    for i in range(config.iterations):
+    # Exercise the entire scheduler including its endpoint on the tiny model.
+    for i in range(19):
         update.step()
         ratio = i * spec["gbs"] / lr_steps
         lr = 1e-6 + 0.5 * (1e-5 - 1e-6) * (1 + math.cos(math.pi * ratio))

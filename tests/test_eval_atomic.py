@@ -211,7 +211,7 @@ def test_atomic_fingerprints(tmp_path):
 
 
 def test_discover_allocation(monkeypatch):
-    nodes = sorted(eval_nodes.BLACKLIST) + [f"node{i:02}" for i in reversed(range(55))]
+    nodes = ["a12r1n09"] + [f"node{i:02}" for i in reversed(range(63))]
     table = "9999 32 small\n99 64 tie\n100 64 allocation\n9000 31 tiny"
     def fake(argv, **kwargs):
         if argv[0] == "squeue":
@@ -220,18 +220,19 @@ def test_discover_allocation(monkeypatch):
         if argv[0] == "scontrol":
             return "\n".join(nodes)
         assert argv == eval_nodes.idle_command(100, "allocation", 64)
+        assert kwargs["stdin"] == subprocess.DEVNULL
         return "\n".join(f"{n} {'BUSY' if n == 'node00' else 'TRUE_IDLE'}" for n in nodes)
     monkeypatch.setattr(eval_nodes.subprocess, "check_output", fake)
     job, selected, _ = eval_nodes.select_nodes()
-    assert job == "100" and selected == [f"node{i:02}" for i in range(1, 33)]
+    assert job == "100" and selected == ["a12r1n09"] + [f"node{i:02}" for i in range(1, 32)]
     table = "100 31 small"
     with pytest.raises(ValueError, match="at least 32"):
         eval_nodes.select_nodes()
     table = "100 32 allocation"
-    nodes = sorted(eval_nodes.BLACKLIST) + nodes[-23:]
+    nodes = nodes[:32]
     def undersized(argv, **kwargs):
         if argv[0] == "srun":
-            return "\n".join(n+" TRUE_IDLE" for n in nodes)
+            return "\n".join(f"{n} {'TRUE_IDLE' if i < 23 else 'BUSY'}" for i, n in enumerate(nodes))
         return fake(argv)
     monkeypatch.setattr(eval_nodes.subprocess, "check_output", undersized)
     with pytest.raises(ValueError, match="only 23"):
@@ -239,6 +240,7 @@ def test_discover_allocation(monkeypatch):
 
 
 def test_atomic_explicit_allocation(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCH_COMPILE_DISABLE", "0")
     run = tmp_path/"run"
     spec = atomic_spec(tmp_path, "14b", "single_gpu")
     write(run/"configs/soft-spec.json", spec)
@@ -255,10 +257,13 @@ def test_atomic_explicit_allocation(tmp_path, monkeypatch):
         if argv == ["scontrol", "show", "hostnames", "node[00-31]"]:
             return "\n".join(reversed(nodes))
         assert argv == probe
+        assert kwargs["stdin"] == subprocess.DEVNULL
         probes.append(argv)
         return "\n".join(f"{node} {state if node == nodes[-1] else 'TRUE_IDLE'}" for node in nodes)
 
     def launch(argv, **kwargs):
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["env"]["TORCH_COMPILE_DISABLE"] == "1"
         launches.append(argv)
         return subprocess.CompletedProcess(argv, 0)
 
@@ -269,8 +274,7 @@ def test_atomic_explicit_allocation(tmp_path, monkeypatch):
     selected = ["--nodelist", "node[00-31]"]
     for args, reason in ((job, "together"), (selected, "together"),
                          (job + ["--nodelist", nodes[0]], "32 distinct nodes"),
-                         (job + ["--nodelist", ",".join(nodes[1:] + [nodes[-1]])], "32 distinct nodes"),
-                         (job + ["--nodelist", ",".join(nodes[1:] + ["a12r1n09"])], "blacklisted")):
+                         (job + ["--nodelist", ",".join(nodes[1:] + [nodes[-1]])], "32 distinct nodes")):
         with pytest.raises(ValueError, match=reason):
             main(cmd + args)
     assert eval_nodes.requested_nodes("42", ",".join(reversed(nodes)), 32, dry_run=True) == ("42", nodes, probe)
@@ -282,9 +286,28 @@ def test_atomic_explicit_allocation(tmp_path, monkeypatch):
     main(cmd + job + selected)
     info = read(run/"launch.json")
     assert probes == [probe, probe] and launches == [info["argv"]]
+    assert info["environment"]["TORCH_COMPILE_DISABLE"] == "1"
     assert info["jobid"] == "42" and info["ordered_nodes"] == nodes
     index = info["argv"].index("--jobid")
     assert info["argv"][index:index+4] == ["--jobid", "42", "--nodelist", hosts]
+
+
+def test_login_srun_stdin(tmp_path):
+    bash = str(Path(shutil.which("git")).parents[1]/"bin/bash.exe") if os.name == "nt" else "bash"
+    (tmp_path/"fixture.json").write_text("{}")
+    cmd = [bash, "-c", '''
+srun() {
+    if read -r line; then exit 3; fi
+    echo "$TORCH_COMPILE_DISABLE" > compile-flag
+}
+source "$0" "$@"
+''', (ROOT/"scripts/launch_dcu.sh").as_posix(), "--scale", "8", "--jobid", "offline",
+           "--nodes", "1", "--nodelist", "node00", "--run-dir", "."]
+    env = dict(os.environ, RESIHP_RUN_DIR="", RESIHP_CONFIG="fixture.json",
+               RESIHP_FAULTS="fixture.json", TORCH_COMPILE_DISABLE="0")
+    result = subprocess.run(cmd, cwd=tmp_path, env=env, input="next command\n", text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path/"compile-flag").read_text().strip() == "1"
 
 
 def test_node_head_ip_publication_and_refresh(tmp_path):
@@ -335,6 +358,7 @@ sleep() {
     worker = node(1)
     assert worker.returncode == 0, worker.stderr
     args = argv.read_text().splitlines()
+    assert "TORCH_COMPILE_DISABLE=1" in args
     assert args[args.index("--head-ip")+1] == "10.12.13.14"
     assert polls.read_text().splitlines() == ["refresh", "sleep", "refresh"]
     addr.unlink()
@@ -376,7 +400,8 @@ esac
     assert p.returncode == int(foreign), p.stderr
     argv = (tmp_path/"args").read_text().splitlines()
     assert {"SLURM_NODEID=31", "RCCL_DELAY_UNLINK_SHM=1", "NCCL_PXN_DISABLE=0",
-            "RCCL_PXN_GPU_BALANCE=1", "resihp.owner=owner"} <= set(argv)
+            "TORCH_COMPILE_DISABLE=1", "RCCL_PXN_GPU_BALANCE=1", "resihp.owner=owner"} <= set(argv)
+    assert not {"--timing-log-level", "--nonuniform-parallel-profile-timers"} & set(argv)
     assert not any("NCCL_SHM_DISABLE" in a or "expandable_segments" in a for a in argv)
     cleanup = tmp_path/"attempts/0/nodes/31.cleanup"
     assert cleanup.read_text().strip() == ("failed" if foreign else "removed")

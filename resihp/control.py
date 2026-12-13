@@ -515,9 +515,9 @@ class ControlPlane:
         def observed(phase):
             nonlocal clock
             if hasattr(self, "phase_observer"):
-                now = time.monotonic()
-                self.phase_observer(phase, now-clock)
-                clock = now
+                self.phase_observer(phase, time.monotonic() - clock)
+                # Event logging still counts in the wall clock, outside each named phase.
+                clock = time.monotonic()
 
         new_plan = None
         reason = None
@@ -540,11 +540,12 @@ class ControlPlane:
 
         observed("decision")
         self.dissolve_world()  # 6a. release every group, the dead rank's world included
+        observed("comm_abort")
         self.form_world(survivors, epoch=self.epoch + 1)  # 6b. re-form over the survivors
+        observed("world_init")
         # Agree before anything is published: a plan no rank can execute, or one the
         # ranks disagree on, must never reach group construction. Building groups from
         # disagreeing plans is itself a deadlock, so this check cannot wait for step 8.
-        observed("world_rebuild")
         self.agree(reason, plan="" if new_plan is None else new_plan.digest)
 
         try:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .atomic_traces import REFERENCE_MTBF, WORLDS, intervals, projection_traces, published_weak_trace
 from .config import TrainConfig, _parse_failures, _parse_train
-from .eval_contract import local_layout, local_manifest, schedule
+from .eval_contract import SOFT_COMMIT, local_layout, local_manifest, schedule
 from .qwen_layout import weights
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -569,7 +569,7 @@ def materialize(run, verify):
         dirty=bool(subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"])),
     )
     if c.initial_layer_ranges:
-        info.update(initial_layer_ranges=c.initial_layer_ranges,
+        info.update(soft_commit=SOFT_COMMIT, initial_layer_ranges=c.initial_layer_ranges,
                     optimizer_schedule=schedule(read(run / "configs/soft-spec.json")))
     write(run / "launch.json", info)
     return info
@@ -638,13 +638,14 @@ def launch(args):
         "--timeout",
         str(args.timeout),
     ]
-    env = {**os.environ, **spec["env"]}
+    environment = {**spec["env"], "TORCH_COMPILE_DISABLE": "1"}
+    env = {**os.environ, **environment}
     if atomic:
         env.pop("SOFT_REPO", None)
     env.update(REPO_DIR=str(ROOT), RESIHP_IMAGE=spec["image"], RESIHP_IFACE="eno1")
     info = dict(
         argv=cmd,
-        environment=spec["env"],
+        environment=environment,
         image=spec["image"],
         nodes=spec["world_size"] // 8,
         ranks_per_node=8,
@@ -658,6 +659,7 @@ def launch(args):
         probe = Path(env.get("SOFT_REPO", ROOT.parent / "SOFT")) / "experiments/e2e_eval/preflight.py"
         preview = subprocess.check_output(
             [sys.executable, str(probe), args.jobid, args.nodelist, str(info["nodes"]), str(run), "--dry-run"],
+            stdin=subprocess.DEVNULL,
             text=True,
         )
         info["preflight_argv"] = json.loads(preview)
@@ -680,7 +682,7 @@ def launch(args):
     write(run / "launch.json", info)
     write(run / "status.json", dict(status="incomplete"))
     try:
-        result = subprocess.run(cmd, env=env)
+        result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL)
     except OSError as exc:
         write(run / "status.json", dict(status="blocked", error=str(exc)))
         raise

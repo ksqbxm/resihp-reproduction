@@ -194,6 +194,12 @@ def train(loaded, path, device):
             if event:
                 prefix = f"experiment/{event.event_id}"
                 if rank == 0:
+                    log.write(
+                        "fault_start" if expected else "no_active_target",
+                        event_id=event.event_id,
+                        iteration=step,
+                        targets=sorted(expected),
+                    )
                     ctl.store.set(
                         prefix + "/request",
                         json.dumps(
@@ -203,12 +209,6 @@ def train(loaded, path, device):
                                 targets=sorted(expected),
                             )
                         ),
-                    )
-                    log.write(
-                        "fault_start" if expected else "no_active_target",
-                        event_id=event.event_id,
-                        iteration=step,
-                        targets=sorted(expected),
                     )
                 ctl.store.get(prefix + "/release")
                 if rank in expected:

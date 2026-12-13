@@ -1811,3 +1811,28 @@ Qwen 每步核对更新次数、样本游标和全批样本证据，累计有效
 运行时不再对张量逐块计算哈希，state_digest 表示计划与提交进度的一致性。
 测试通过独立保存的参考值逐张量核对参数、主权重、Adam 一阶矩和二阶矩，并检查下一次更新。
 本地使用 CPU/Gloo 验证传输，双卡 NCCL/RCCL 和 DCU 显存峰值仍待有设备的环境实测。
+
+### P5 计时、放置证据与启动
+
+三项运行把 SOFT 完整提交号、ResiHP 版本及调度单位写入启动和测量记录。
+`lr_decay_iters=18` 按更新计，余弦衰减且无 warmup。WD 恒为 0.01，归一化参数沿用免衰减分组。
+针对小张量的真实 AdamW 测试核对从已完成 0 到 18 次更新的全部学习率取值，正式训练长度仍为 5 或 7。
+
+| 记录 | 口径 |
+|---|---|
+| return_wall_s | 原控制器从注入放行前到观察到恢复返回，32 卡主恢复指标，含建组预热和设备完成等待 |
+| wall_s、recovery_credit_steps、net_s | rank 0 发布注入请求前至首个有效恢复提交，含等待控制器放行。记 1 步，净开销为 max(0, wall_s − post_t_s) |
+| detection_s、decision_s | rank 0 注入请求起点到进入恢复，随后为规划时间 |
+| comm_abort_s、comm_init_s、comm_rebuild_s | 销毁旧组、新 Gloo world 加训练及迁移组创建和预热，两项相加得到重建耗时 |
+| state_transfer_s、recovery_step_s、unattributed_s | 恢复状态至设备工作完成、首个恢复步开始至提交、对齐墙钟减去上述各段的剩余时间，含一致性协议和日志等 |
+| first_ordinary_step_s、post_t_s | 恢复提交后的第一个普通步、第 5–7 步稳态平均，恢复的第 3 步不参与普通步计数 |
+| compute_only_s、commit_interval_s、commit_over_compute | 同一稳态窗口内的计算时间、相邻提交间隔、两者总时长之比（提交除以计算）。无故障窗口为第 3–5 步 |
+| recovery_peak_bytes、peak_allocated_bytes | 恢复期跨幸存者峰值和训练阶段普通步峰值，单位为字节 |
+| replicas、moved_microbatches | 逐副本输入数变化、迁入、迁出、TP 和层区间。按已核对样本证据的相对 batch 位置计算，迁出量求和，不重复计 TP 和 PP |
+
+检测器沿用默认配置。无独立心跳，节点 agent 和控制器均每 20 ms 轮询，操作系统确认进程退出 1 次即判定。
+300 s 是 store 超时。梯度用反向 hook 在本地累计 FP32，全部反向完成后按逻辑切片阻塞 all_reduce，再归约全局范数，
+DP 梯度通信与反向不重叠。运行时没有添加额外 profile 计时器。
+
+启动按 `check_idle.py` 当次的 TRUE_IDLE 选节点，显式节点也要复查。所有 srun 的标准输入接到 /dev/null。
+固定 `TORCH_COMPILE_DISABLE=1`。矩阵每两次实跑之间间隔 15 秒。

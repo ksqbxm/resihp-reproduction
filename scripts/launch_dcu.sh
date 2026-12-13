@@ -18,6 +18,7 @@
 # container -- so that nothing has to be quoted through a `bash -c`.
 
 set -euo pipefail
+export TORCH_COMPILE_DISABLE=1
 
 REPO_DIR="${REPO_DIR:-/public/home/qianyj1/harry/lxh/resihp/resihp-reproduction}"
 RUN_ROOT="${RUN_ROOT:-/public/home/qianyj1/harry/lxh/resihp/runs}"
@@ -82,14 +83,14 @@ if [ "$PHASE" = "login" ]; then
             probe=("${PYTHON:-python3}" "${SOFT_REPO:-/public/home/qianyj1/harry/lxh/SOFT}/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
         fi
         if [[ ${DRY:-0} == 1 ]]; then
-            if [[ "$MODE" != atomic256 ]]; then "${probe[@]}" --dry-run; fi
+            if [[ "$MODE" != atomic256 ]]; then "${probe[@]}" --dry-run < /dev/null; fi
             echo "$NODES nodes x 8 workers; config=$CONFIG faults=$FAILURES output=$RUN_DIR image=$IMAGE"
             exit 0
         fi
         python3 -m resihp.eval_preflight "$RUN_DIR" "$CONFIG" "$FAILURES" "$SCALE"
         if [[ "${MODE:-}" == atomic256 ]]; then
             python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if (m["jobid"],",".join(m["ordered_nodes"])) == tuple(sys.argv[2:]) else "allocation differs from discovery")' "$RUN_DIR/launch.json" "$JOBID" "$NODELIST"
-        elif ! "${probe[@]}"; then
+        elif ! "${probe[@]}" < /dev/null; then
             cp "$RUN_DIR/preflight/result.json" "$RUN_DIR/status.json"
             exit 1
         fi
@@ -129,7 +130,7 @@ if [ "$PHASE" = "login" ]; then
          bash "$SCRIPT" --phase node \
               --scale "$SCALE" --nodes "$NODES" --ranks-per-node "$RANKS_PER_NODE" \
               --port "$PORT" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
-              --script "$SCRIPT" ${HEAD_IP:+--head-ip "$HEAD_IP"}
+              --script "$SCRIPT" ${HEAD_IP:+--head-ip "$HEAD_IP"} < /dev/null
     STATUS=$?
     set -e
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
@@ -216,7 +217,7 @@ if [ "$PHASE" = "node" ]; then
                    -e LAUNCH_BACKEND=torchrun -e NU_DISABLE_SPLIT_GROUP=1 -e CUDA_DEVICE_MAX_CONNECTIONS=1
                    -e TOKENIZERS_PARALLELISM=false -e NU_RECOVERY_WAVE_MB="${NU_RECOVERY_WAVE_MB:-64}"
                    -e NU_RECOVERY_SYNC_WAVES="${NU_RECOVERY_SYNC_WAVES:-0}")
-        EXTRA_ENV+=(-e TORCH_COMPILE_DISABLE=1 -e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
+        EXTRA_ENV+=(-e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
     fi
     run_container() { "${DOCKER[@]}" run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \
         --ulimit memlock=-1:-1 \
@@ -227,7 +228,7 @@ if [ "$PHASE" = "node" ]; then
         -v /public/home/qianyj1:/public/home/qianyj1 \
         -w "$REPO_DIR" -e REPO_DIR="$REPO_DIR" \
         -e SLURM_NODEID="$NODE_ID" \
-        -e PYTHONUNBUFFERED=1 \
+        -e PYTHONUNBUFFERED=1 -e TORCH_COMPILE_DISABLE=1 \
         -e NCCL_IB_HCA="shca_0:1,shca_1:1,shca_2:1,shca_3:1" \
         -e NCCL_PXN_DISABLE=0 \
         -e NCCL_PLUGIN_P2P=ib \
