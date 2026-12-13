@@ -357,7 +357,7 @@ def generate(args):
     ckpt = args.method == "ckpt_restart"
     if ckpt and (not standalone or args.model not in (None, "8b") or args.mode not in (None, ATOMIC)):
         raise ValueError("ckpt_restart requires the local atomic 8b contract")
-    manifest = local_manifest(args.world_size, args.method) if standalone else read(args.soft_manifest)
+    manifest = local_manifest(args.world_size) if standalone else read(args.soft_manifest)
     mode = args.mode or (ATOMIC if manifest.get("mode") == ATOMIC else "formal")
     version = ATOMIC_VERSION if mode == ATOMIC else SCHEMA_VERSION
     compare("SOFT schema version", version, manifest["schema_version"])
@@ -406,7 +406,6 @@ def generate(args):
                     ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
                     if (model == "14b" or case in ("no_fault", "single_gpu"))
                     and (args.world_size == 256 or model == "8b")
-                    and not (standalone and not ckpt and args.world_size == 64 and case == "no_fault")
                     and (not args.model or model == args.model) and (not args.case or case == args.case)]
         compare("atomic matrix", sorted(expected), sorted((s["model_name"], s["case_id"]) for _, s in selected))
         reference = next((s for _, s in selected if s["model_name"] == "8b"), None)

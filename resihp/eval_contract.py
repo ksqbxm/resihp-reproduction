@@ -11,7 +11,7 @@ SOFT_COMMIT = "fa70f2121fca946d99a55fdbb85ef320b0060de8"
 RUN_ENV = {"RESIHP_GROUP_WARMUP": "1", "RESIHP_PG_DEVICE_ID": "0", "RESIHP_SKIP_CONTAINER_CHECK": "0"}
 
 
-def local_manifest(world, method="resihp"):
+def local_manifest(world):
     """Resolve only the checked-in runs, independent of cwd and external repositories."""
     if world not in (32, 64):
         raise ValueError("the local 8b contract supports only 32 or 64 ranks")
@@ -19,11 +19,9 @@ def local_manifest(world, method="resihp"):
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("soft_commit") != SOFT_COMMIT:
         raise ValueError("unexpected SOFT contract revision")
-    names = ["no_fault.json", "single_gpu.json"] if world == 32 else ["single_gpu.json"]
+    names = ["no_fault.json", "single_gpu.json"]
     if manifest["world_size"] != world or manifest["runs"] != names:
         raise ValueError("unexpected local 8b matrix")
-    if method == "ckpt_restart" and world == 64:
-        names.insert(0, "no_fault.json")
     manifest["runs"] = [str(directory / name) for name in names]
     return manifest
 
@@ -40,7 +38,7 @@ def checkpoint_spec(source):
 def local_layout(spec):
     """Verify the run's frozen spec and every physical PP/TP placement."""
     world = spec["world_size"]
-    paths = [Path(p) for p in local_manifest(world, spec.get("method"))["runs"]]
+    paths = [Path(p) for p in local_manifest(world)["runs"]]
     path = next((p for p in paths if p.stem == spec["case_id"]), None)
     source = json.loads(path.read_text(encoding="utf-8")) if path else None
     if source and spec.get("method") == "ckpt_restart":

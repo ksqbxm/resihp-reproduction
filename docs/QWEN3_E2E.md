@@ -1,37 +1,44 @@
 # ResiHP Qwen3 运行说明
 
-## 本轮正式交接 · 独立 8B 三项
+## 本轮正式交接 · 独立 8B 四项
 
-由实验负责人在集群上操作。使用仓库内的 [SOFT v2 合同和超参表](../contracts/8b/README.md) 及已有共享样本缓存，不需要 SOFT 工作区或配对运行。三项依次执行，每节点 8 张 DCU，初始 TP=4、PP=4，层数为 10/10/10/6。
+由实验负责人在集群上操作。使用仓库内的 [SOFT v2 合同和超参表](../contracts/8b/README.md) 及已有共享样本缓存，无需 SOFT 工作区。每节点 8 张 DCU，初始 TP=4、PP=4，层数为 10/10/10/6。
 
 | 顺序 | 目录（相对正式输出根） | 节点 | DP / GBS | 训练步数 | 稳态窗口 |
 |---|---|---:|---:|---:|---|
 | 1 | `32g/resihp-8b-no_fault-r0` | 4 | 2 / 32 | 5 | 第 3–5 步 |
 | 2 | `32g/resihp-8b-single_gpu-r0` | 4 | 2 / 32 | 7 | 第 5–7 步 |
-| 3 | `64g/resihp-8b-single_gpu-r0` | 8 | 4 / 64 | 7 | 第 5–7 步 |
+| 3 | `64g/resihp-8b-no_fault-r0` | 8 | 4 / 64 | 5 | 第 3–5 步 |
+| 4 | `64g/resihp-8b-single_gpu-r0` | 8 | 4 / 64 | 7 | 第 5–7 步 |
 
-两个故障用例均在已提交第 2 步、第 3 步开始前终止 rank 13。第 3 步为首个有效恢复提交，第 4 步预热。64 卡不运行无故障用例。
+两个故障用例均在已提交第 2 步、第 3 步开始前终止 rank 13。第 3 步为首个有效恢复提交，第 4 步预热。
 
-### 仅补跑 single64
+### 本次只补跑 nofault64 和 single64
 
 在独立干净的工作树内执行。使用现有 RUNNING 作业中的 8 个明确指定的节点，脚本先检查空间至少
 200 GB、64 卡缓存文件、样本和源文件签名，确认节点归属，再通过 `check_idle.py` 实测全部空闲。
 预检失败即停止，不切换到其他作业。探测和训练均只启动 step，标准输入接 `/dev/null`。
 
 ```bash
-python3 -uB scripts/run_recovery_matrix.py --only single64 \
+python3 -uB scripts/run_recovery_matrix.py --only nofault64,single64 \
   --jobid '<JOBID>' --nodes '<EIGHT_NODE_HOSTLIST>' --expected-commit '<RESIHP_SHA40>' \
   --shared-cache-root '<CACHE_ROOT>' --output-root '<NEW_RUN_ROOT>' < /dev/null
 ```
 
-终端打印登录进程 PID 和 `launcher.log` 路径。前台按一次 Ctrl+C，或从另一终端核对 PID 后执行
+先完成 `nofault64` 并归档，等待 15 秒，再核验缓存和同一批 8 个节点，执行 `single64`。
+两项运行目录在同一个 `64g/` 下，故障项导出时可核验同规模无故障基准。首项失败时停止，第二项失败保留首包。
+终端打印登录进程 PID 和各自的 `nofault64.launcher.log`、`single64.launcher.log` 路径。
+如遇 P2P 卡住或超时，立即停止并报告，保留现场。前台按一次 Ctrl+C，或从另一终端核对 PID 后执行
 `kill -INT <登录进程PID>`，等待脚本回收本次 step。不要取消共享作业。脚本会打印 `Archive ready`，
-成功产物为 `single64.tar.gz` 和同名 `.sha256`，失败包带 `-FAILED`。状态以命令退出码和归档的
+成功产物为 `nofault64.tar.gz`、`single64.tar.gz` 及各自的 `.sha256`，失败包带 `-FAILED`。状态以命令退出码和归档的
 `measurements.json` 为准。各次启动独立发布 `rdzv.*/endpoint.json`，退出后应有内容一致的
 `released.json` 和每节点 `attempts/0/nodes/*.cleanup`。重试请更换输出目录。
 
-`--only single32` 和 `--only nofault32` 接受 4 个节点。`--only nofault64` 为后续评测预留，
-目前会在创建目录或启动 step 前退出。下文的默认三项矩阵不用于本次补跑。
+`--only single32` 和 `--only nofault32` 接受 4 个节点，单项 `--only nofault64` 和 `--only single64` 接受 8 个节点。
+本次复用 `8a7397d` 的 32 卡正式结果。汇总时在独立目录中按上表放置四份原始
+`measurements/measurements.json`，对该目录运行 `scripts/report_recovery.py --output-root`。
+不同提交的结果只允许复用经 SHA-256 核验的两份 32 卡文件。保留各自的原提交号，勿改写或重新导出历史文件。
+下文为完整矩阵流程，本次补跑无需重跑 32 卡。
 
 ### 1. 准备共享目录与干净代码
 
@@ -58,7 +65,7 @@ git status --porcelain --untracked-files=all
 python3 -B scripts/run_recovery_matrix.py --shared-cache-root '<CACHE_ROOT>' --output-root '<NEW_DRY_ROOT>' --expected-commit '<RESIHP_SHA40>' --dry-run
 ```
 
-确认三条预览的 `input_status` 均为 `verified shared cache and worker configs`。预检不调用 Slurm、不等待 15 秒，作业和节点为占位符。设备容量、HIP 版本和容器身份由实跑 worker 上报。
+确认四条预览的 `input_status` 均为 `verified shared cache and worker configs`。预检不调用 Slurm、不等待 15 秒，作业和节点为占位符。设备容量、HIP 版本和容器身份由实跑 worker 上报。
 
 ### 3. 实跑与汇总
 
@@ -68,7 +75,7 @@ python3 -B scripts/run_recovery_matrix.py --shared-cache-root '<CACHE_ROOT>' --o
 df -h /public/home/qianyj1
 ```
 
-在新 clone 根目录执行。脚本先重新生成三项并全部预检，随后逐项启动，两次实跑之间自动等待 15 秒。每项完成后核对 `measurements.json` 的 `status=ok`、`resihp_commit` 与交付版本相同、`dirty=false`。任何一项失败就停止，保留现场，重跑使用新输出根。三项成功后，汇总脚本将 Markdown 表打印到终端，保留原始测量文件。
+在新 clone 根目录执行。脚本先生成四项并全部预检，随后逐项启动，两次实跑之间自动等待 15 秒。每项完成后核对 `measurements.json` 的 `status=ok`、`resihp_commit` 与交付版本相同、`dirty=false`。任何一项失败就停止，保留现场，重跑使用新输出根。四项成功后，汇总脚本将 Markdown 表打印到终端，保留原始测量文件。
 
 ```bash
 python3 -B scripts/run_recovery_matrix.py --shared-cache-root '<CACHE_ROOT>' --output-root '<NEW_RUN_ROOT>' --expected-commit '<RESIHP_SHA40>' &&
@@ -85,9 +92,9 @@ python3 -B scripts/report_recovery.py --output-root '<NEW_RUN_ROOT>'
 
 每项保留 `launch.json`、`configs/`、`attempts/0/` 和 `measurements/`。后者含 `measurements.json`、`steps.csv`、`events.jsonl`。按 [计时字段说明](PROGRESS.md) 核对以下证据。
 
-- 三项均按 20 步保存，短窗口内 `checkpoint_save_count=0`。检查样本游标、有效 token、`compute_only_s` 和 `commit_interval_s`。两个单卡故障均应有健康供体，`peer_fields>0`、`checkpoint_fields_read=0`、`rollback_steps=0`。这里读盘计数以状态字段为单位。
+- 四项均按 20 步保存，短窗口内 `checkpoint_save_count=0`。检查样本游标、有效 token、`compute_only_s` 和 `commit_interval_s`。两个单卡故障均应有健康供体，`peer_fields>0`、`checkpoint_fields_read=0`、`rollback_steps=0`。这里读盘计数以状态字段为单位。
 - 32 卡恢复主指标取 `recoveries[].return_wall_s`。对齐 SOFT 的 `wall_s` 从 rank 0 发出故障请求前量至首个有效恢复提交，`recovery_credit_steps=1`，`net_s=max(0, wall_s - post_t_s)`。核对 `comm_abort_s`、`comm_init_s` 和 `state_transfer_s`，按各自时钟单独比较。
-- `recoveries[].replicas` 记录各副本迁移前后 microbatch 数、迁入迁出数、恢复后 TP 和层区间。`moved_microbatches` 为迁出总数，值为零时如实报告。64 卡无同规模无故障实测。
+- `recoveries[].replicas` 记录各副本迁移前后 microbatch 数、迁入迁出数、恢复后 TP 和层区间。`moved_microbatches` 为迁出总数，值为零时如实报告。核实 `single64` 的 `t_iter_0_s` 对应同批 `nofault64` 的第 3–5 步平均值。
 
 ## 历史兼容入口（本轮无需执行）
 

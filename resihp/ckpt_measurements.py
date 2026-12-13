@@ -152,11 +152,16 @@ def verified(run, spec, result, events):
             sorted(e["rank"] for e in events["finished"]
                    if e["attempt"] == last and e["iteration"] == config.iterations))
     runtime = common_device_runtime([e["reference_runtime"] for e in events["runtime"]], spec["image"])
-    budget = qwen_memory_budget(runtime["memory_bytes"], int(spec["env"]["NU_PREALLOC_VRAM_GB"]),
-                                config.memory_budget_bytes)
-    if any(e["local_rank"] != e["rank"] % 8 or not e["runtime"].get("hip")
-           or e["memory_budget_bytes"] != budget for e in events["runtime"]):
-        raise ValueError("invalid runtime, device binding or memory budget")
+    budgets = []
+    for i in layouts:
+        workers = [e for e in events["runtime"] if e["attempt"] == i]
+        capacity = min(e["reference_runtime"]["memory_bytes"] for e in workers)
+        budget = qwen_memory_budget(capacity, int(spec["env"]["NU_PREALLOC_VRAM_GB"]),
+                                    config.memory_budget_bytes)
+        if any(e["local_rank"] != e["rank"] % 8 or not e["runtime"].get("hip")
+               or e["memory_budget_bytes"] != budget for e in workers):
+            raise ValueError("invalid runtime, device binding or memory budget")
+        budgets.append(budget)
     evidence = dict(info["evidence_identity"], runtime=runtime)
     issues = result["issues"]
     steps = steps_from_commits(run, spec, events, layouts, evidence["sample_anchors"], issues)
@@ -199,7 +204,7 @@ def verified(run, spec, result, events):
         raise ValueError("invalid launch lifecycle")
     result.update(status="ok", ports=[e["port"] for e in endpoints], endpoints=endpoints, layouts=list(layouts.values()),
                   steps=steps, stages=stages, recoveries=recs, evidence_identity=evidence,
-                  memory_budget_bytes=budget, progress_highwater=len(steps),
+                  memory_budget_bytes=min(budgets), attempt_memory_budget_bytes=budgets, progress_highwater=len(steps),
                   checkpoint_save_count=last, checkpoint_save_total_s=stages[0]["save_s"] or 0.,
                   checkpoint_io=io, elapsed_s=(end - begin) / 1e9,
                   lifecycle=dict(init_s=(ready - begin) / 1e9, teardown_s=(end - done) / 1e9,

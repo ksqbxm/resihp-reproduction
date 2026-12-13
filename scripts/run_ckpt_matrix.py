@@ -11,7 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.run_recovery_matrix import CACHE_SIGNATURES, check_checkout, evaluate, require_cache
+from scripts.run_recovery_matrix import CACHE_SIGNATURES, CASES, check_checkout, evaluate, require_cache
 from resihp.ckpt_io import check_space
 from resihp.eval import digest, prepare, read
 from resihp.sample_cache import file_hash
@@ -20,8 +20,6 @@ from resihp.sample_cache import file_hash
 RUNS = Path("/public/home/qianyj1/harry/lxh/e2e_runs")
 PORT_FIX = "52f868be95d775ba2cedfa4b5a39bd67795e99fc"
 REMOTE_REF = "refs/remotes/origin/codex/ckpt-restart-v1"
-CASES = {"nofault32": (32, "no_fault"), "single32": (32, "single_gpu"),
-         "nofault64": (64, "no_fault"), "single64": (64, "single_gpu")}
 
 
 def verify_checkout(sha):
@@ -63,7 +61,15 @@ def submit(run, name, args):
         print(json.dumps(check_space(config)), flush=True)
     with (run / "launcher.log").open("x", encoding="utf-8") as log:
         print("Cache verified", name, signature, file=log, flush=True)
-        evaluate("run", "--run-dir", str(run), "--jobid", args.jobid, log=log)
+        try:
+            evaluate("run", "--run-dir", str(run), "--jobid", args.jobid, log=log)
+        except subprocess.CalledProcessError:
+            path = run / "measurements/measurements.json"
+            if path.is_file():
+                for error in read(path)["errors"]:
+                    if error["phase"] == "disk_space":
+                        raise SystemExit(f"{name} stopped before save: {error['error']}") from None
+            raise
     m = read(run / "measurements/measurements.json")
     if (m["status"] != "ok" or m["method"] != "ckpt_restart" or m["dirty"]
             or m["resihp_commit"] != args.expected_commit

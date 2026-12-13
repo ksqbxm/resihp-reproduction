@@ -12,6 +12,7 @@ Megatron 的 `lr_decay_steps`、`wd_incr_steps` 按累计样本计。每次成�
 |---|---|---:|---:|---:|---:|---|
 | 32 卡 no_fault | 4 × 4 × 2 | 32 | 5 | 0–576 | 0–160 | 3、4、5 |
 | 32 卡 single_gpu | 4 × 4 × 2 | 32 | 7 | 0–576 | 0–224 | 5、6、7 |
+| 64 卡 no_fault | 4 × 4 × 4 | 64 | 5 | 0–1152 | 0–320 | 3、4、5 |
 | 64 卡 single_gpu | 4 × 4 × 4 | 64 | 7 | 0–1152 | 0–448 | 5、6、7 |
 
 ResiHP 以已完成的优化器更新数除以 18 计算余弦进度。固定 GBS 时，这与累计样本数除以 LR 总样本数相等。两次更新后注入 rank 13 故障，第 3 次更新使用进度 2/18，学习率约为 `9.72861679354e-6`。WD 在整个区间内恒定。
@@ -49,4 +50,4 @@ ResiHP 以已完成的优化器更新数除以 18 计算余弦进度。固定 GB
 
 词表依据为 SOFT `docs/soft_eval_v2_runbook.md`。默认值与参数分组依据为 `Megatron-LM/megatron/core/transformer/transformer_config.py`、`core/optimizer/optimizer_config.py` 和 `core/optimizer/__init__.py`。ResiHP 端见 `resihp/eval_inputs.py`、`resihp/eval.py`、`resihp/qwen.py` 与 `resihp/parallel/pp.py`。
 
-在仓库根目录运行 `python -m pytest -q tests/test_local_contract.py tests/test_standalone.py`，核对三份原始工作负载指纹、调度样本数、每次 AdamW 更新的 LR 与 WD、所有副本的布局及独立生成流程。
+在仓库根目录运行 `python -m pytest -q tests/test_local_contract.py tests/test_standalone.py`，核对四份原始工作负载指纹、调度样本数、每次 AdamW 更新的 LR 与 WD、所有副本的布局及独立生成流程。

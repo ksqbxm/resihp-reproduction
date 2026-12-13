@@ -1,4 +1,4 @@
-"""Exercise the three bundled runs without a reference checkout or scheduler."""
+"""Exercise the four bundled runs without a reference checkout or scheduler."""
 
 import json
 
@@ -9,8 +9,9 @@ from resihp.eval_contract import local_manifest
 from test_eval_atomic import shared_inputs
 
 
-@pytest.mark.parametrize("world,cases", [(32, ["no_fault", "single_gpu"]), (64, ["single_gpu"])])
-def test_standalone_dry_run(tmp_path, capsys, monkeypatch, world, cases):
+@pytest.mark.parametrize("world", [32, 64])
+def test_standalone_dry_run(tmp_path, capsys, monkeypatch, world):
+    cases = ["no_fault", "single_gpu"]
     monkeypatch.delenv("SOFT_REPO", raising=False)
     monkeypatch.setenv("RESIHP_GROUP_WARMUP", "0")
     monkeypatch.setattr("resihp.eval.published_weak_trace", lambda *_: pytest.fail("external trace"))
@@ -34,6 +35,9 @@ def test_standalone_dry_run(tmp_path, capsys, monkeypatch, world, cases):
         assert train["initial_layer_ranges"] == [[0, 10], [10, 20], [20, 30], [30, 36]]
         assert train["batch_size"] == world and train["lr_decay_iters"] == 18
         assert train["checkpoint_interval"] == 20
+        assert train["iterations"] == (5 if case == "no_fault" else 7)
+        if case == "no_fault":
+            assert preview["faults"] == [] and preview["contract"]["steady_window"] == [[3, 4, 5]]
         launch = read(run / "launch.json")
         assert launch["optimizer_schedule"]["lr_decay_steps"] == 18 * world
         assert launch["optimizer_schedule"]["wd_incr_steps"] == train["iterations"] * world

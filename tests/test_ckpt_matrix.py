@@ -27,7 +27,7 @@ def make_runs(root, world):
     return [Path(p) for p in read(out / "manifest.json")["runs"]]
 
 
-def simulate(run):
+def simulate(run, small_device=False):
     spec = read(run / "configs/soft-spec.json")
     c = _parse_train(read(run / "configs/train.json"))
     data = Samples(c)
@@ -76,8 +76,10 @@ def simulate(run):
         emit("controller", "exit_codes", 28 if stopped else 72 if gen else 28,
              codes={str(r): -9 if stopped else 0 for r in plan.active_ranks})
         for r in plan.active_ranks:
-            emit(r, "runtime", 0, runtime=rt, reference_runtime=rt, local_rank=r % 8,
-                 memory_budget_bytes=36 << 30)
+            small = small_device and gen == 0
+            actual = dict(rt, memory_bytes=48 << 30) if small and r == 13 else rt
+            emit(r, "runtime", 0, runtime=rt, reference_runtime=actual, local_rank=r % 8,
+                 memory_budget_bytes=(48 << 30)*7//10 if small else 36 << 30)
             emit(r, "placement", 0, layout_hash=plan.digest, input_batches=inputs, active=plan.active_ranks,
                  surviving=plan.active_ranks, stages=[asdict(s) for s in plan.stages])
             if gen:
@@ -143,6 +145,13 @@ def test_four_case_contract_and_maxima(tmp_path, world, capsys):
     assert export(runs[-1])["status"] == "incomplete"
 
 
+def test_new_attempt_uses_remaining_device_capacities(tmp_path):
+    single = make_runs(tmp_path, 32)[1]
+    result = simulate(single, small_device=True)
+    assert result["status"] == "ok", result["issues"]
+    assert result["attempt_memory_budget_bytes"] == [(48 << 30)*7//10, 36 << 30]
+
+
 def test_probe_all_and_use_only_idle(monkeypatch):
     calls = []
     def output(args):
@@ -178,6 +187,26 @@ def test_matrix_requires_port_fix_and_published_branch(monkeypatch):
     published = sha
     matrix.verify_checkout(sha)
     assert calls[-2][-2:] == [matrix.PORT_FIX, sha] and calls[-1][-1] == matrix.REMOTE_REF
+
+
+def test_report_space_change_before_worker_write(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    args = SimpleNamespace(expected_commit="a"*40, jobid="23")
+    evidence = dict(input_sha256={}, sample_anchors=[], effective_model={})
+    monkeypatch.setattr(matrix, "verify_checkout", lambda sha: None)
+    monkeypatch.setattr(matrix, "prepare", lambda *a: (None, None, None, evidence))
+    monkeypatch.setitem(matrix.CACHE_SIGNATURES, 32, digest(evidence))
+    monkeypatch.setattr(matrix, "check_space", lambda c: {"remaining_bytes": 201_000_000_000})
+
+    def evaluate(*a, **kw):
+        write(tmp_path / "measurements/measurements.json",
+              {"errors": [{"phase": "disk_space", "error": "shortfall=1 bytes"}]})
+        raise matrix.subprocess.CalledProcessError(1, "run")
+
+    monkeypatch.setattr(matrix, "evaluate", evaluate)
+    with pytest.raises(SystemExit, match="single32 stopped before save: shortfall=1"):
+        matrix.submit(tmp_path, "single32", args)
+    assert not (tmp_path / "checkpoints").exists()
 
 
 def test_matrix_gates_and_archive(tmp_path, monkeypatch):
