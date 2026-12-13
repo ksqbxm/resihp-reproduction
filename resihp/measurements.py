@@ -16,7 +16,7 @@ from .placement_metrics import replica_changes
 from .sample_cache import Samples, committed_batch, witness
 
 
-def events_by_kind(run, faults, issues):
+def events_by_kind(run, faults, issues, attempt=0):
     events = {}
     phase_keys = set()
     boundaries = {f["iteration"] for f in faults}
@@ -40,7 +40,7 @@ def events_by_kind(run, faults, issues):
         "recovery_return": ("event_id", "iteration", "cursor", "state_digest"),
         "error": ("status", "phase", "iteration"),
     }
-    for path in sorted(run.glob("attempts/0/events/*.jsonl")):
+    for path in sorted(run.glob(f"attempts/{attempt}/events/*.jsonl")):
         with path.open(encoding="utf-8") as stream:
             for line_no, line in enumerate(stream, 1):
                 try:
@@ -48,7 +48,7 @@ def events_by_kind(run, faults, issues):
                     key = (e["rank"], e["sequence"])
                     if (
                         e["run"] != run.name
-                        or e["attempt"] != 0
+                        or e["attempt"] != attempt
                         or e["generation"] < 0
                         or type(e["monotonic_ns"]) is not int
                         or path.stem != f"rank-{e['rank']}"
@@ -92,7 +92,8 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
         raise ValueError("missing periodic checkpoint evidence")
     if periodic and data.config.checkpoint_interval != spec["checkpoint_interval"]:
         raise ValueError("training checkpoint interval differs from the workload")
-    ready = [e for e in events["train_ready"] if e["rank"] == 0]
+    ckpt = spec["method"] == "ckpt_restart"
+    ready = [e for e in events["train_ready"] if e["rank"] == 0 and e["attempt"] == 0]
     if len(ready) != 1:
         raise ValueError("missing unique rank-0 train_ready")
     previous = ready[0]["monotonic_ns"]
@@ -143,6 +144,12 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
             now, save = anchor["monotonic_ns"], anchor["save_s"]
             wall = (now - previous) / 1e9
             saved = not periodic or i % data.config.checkpoint_interval == 0
+            if ckpt:
+                saved = i in {f["iteration"] for f in spec["faults"]}
+                if any(not e["peak_bytes"] or e["peak_bytes"] < 0 for e in active):
+                    raise ValueError("missing checkpoint worker peak memory")
+                if gen != int(any(i > f["iteration"] for f in spec["faults"])):
+                    raise ValueError("commit came from the wrong checkpoint attempt")
             if any(
                 (periodic and e.get("checkpoint_saved") is not saved)
                 or type(e["save_s"]) not in (int, float)
@@ -181,7 +188,7 @@ def steps_from_commits(run, spec, events, layouts, anchors, issues):
                 compute_s=compute,
                 compute_only_s=anchor.get("compute_only_s"),
                 checkpoint_saved=saved,
-                save_s=save,
+                save_s=max(e["save_s"] for e in group) if ckpt else save,
                 consumed_samples=i * spec["gbs"],
                 effective_tokens=total,
                 new_effective_tokens=count,
@@ -363,44 +370,14 @@ def aligned_recovery(rec, phases, events, layouts, steps, post, gbs):
     )
 
 
-def export(run):
-    spec = read(run / "configs/soft-spec.json")
-    workload(spec)
-    atomic = spec["mode"] == ATOMIC
-    info = read(run / "launch.json") if (run / "launch.json").exists() else {}
-    outcome = read(run / "status.json") if (run / "status.json").exists() else {}
-    issues = list(outcome.get("issues", []))
-    events = events_by_kind(run, spec["faults"], issues)
-    layouts = {}
-    for e in events["placement"]:
-        if layouts.setdefault(e["generation"], e)["layout_hash"] != e["layout_hash"]:
-            issues.append("layout disagreement")
-    try:
-        steps = steps_from_commits(
-            run,
-            spec,
-            events,
-            layouts,
-            info.get("evidence_identity", {}).get("sample_anchors"),
-            issues,
-        )
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        steps = []
-        issues.append(str(exc))
-    codes = events["exit_codes"][0]["codes"] if len(events["exit_codes"]) == 1 else {}
-    errors = events["error"]
-    recs = observed_faults(spec, events, layouts, steps, codes, errors, issues)
-    # An interrupted transition has no verified post-fault rank set. Preserve
-    # the pre-fault stage and raw events without publishing a recovery outcome.
-    unverified = recs.pop() if atomic and recs and "active_ranks" not in recs[-1] else None
-    aborted = bool(recs and recs[-1].get("aborted"))
+def measured_stages(spec, steps, recs, events, issues, aborted=False, unverified=None):
     high = len(steps)
     bounds = [0] + [r["iteration"] for r in recs]
     if not aborted and high:
         bounds.append(unverified["iteration"] if unverified else high)
     stages = []
     periodic = any("checkpoint_saved" in e for e in events["commit"])
-    checkpoint_interval = spec["checkpoint_interval"] if periodic else 1
+    atomic = spec["mode"] == ATOMIC
     for a, b in zip(bounds, bounds[1:]):
         ordinary = [s for s in steps if a < s["iteration"] <= b and s["compute_s"] is not None]
         window = (
@@ -442,7 +419,7 @@ def export(run):
                 gpu_retention_ratio=active / alive if active is not None and alive else None,
                 active_fraction_of_initial=active/spec["world_size"] if active is not None else None,
                 t_s=mean(s["compute_s"] for s in window) if window else None,
-                save_s=mean(saves) if saves else (0.0 if stage_steps and periodic else None),
+                save_s=mean(saves) if saves else (0.0 if stage_steps and periodic and spec["method"] != "ckpt_restart" else None),
                 effective_tokens_per_sample=mean(s["new_effective_tokens"] for s in window)
                 / spec["gbs"]
                 if window
@@ -464,6 +441,47 @@ def export(run):
                 stages[-1].update(commit_interval_s=elapsed / len(window),
                                   compute_only_s=compute / len(window),
                                   commit_over_compute=elapsed / compute)
+    return stages
+
+
+def export(run):
+    spec = read(run / "configs/soft-spec.json")
+    workload(spec)
+    if spec["method"] == "ckpt_restart":
+        from .ckpt_measurements import export_restart
+        return export_restart(run, spec)
+    atomic = spec["mode"] == ATOMIC
+    info = read(run / "launch.json") if (run / "launch.json").exists() else {}
+    outcome = read(run / "status.json") if (run / "status.json").exists() else {}
+    issues = list(outcome.get("issues", []))
+    events = events_by_kind(run, spec["faults"], issues)
+    layouts = {}
+    for e in events["placement"]:
+        if layouts.setdefault(e["generation"], e)["layout_hash"] != e["layout_hash"]:
+            issues.append("layout disagreement")
+    try:
+        steps = steps_from_commits(
+            run,
+            spec,
+            events,
+            layouts,
+            info.get("evidence_identity", {}).get("sample_anchors"),
+            issues,
+        )
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        steps = []
+        issues.append(str(exc))
+    codes = events["exit_codes"][0]["codes"] if len(events["exit_codes"]) == 1 else {}
+    errors = events["error"]
+    recs = observed_faults(spec, events, layouts, steps, codes, errors, issues)
+    # An interrupted transition has no verified post-fault rank set. Preserve
+    # the pre-fault stage and raw events without publishing a recovery outcome.
+    unverified = recs.pop() if atomic and recs and "active_ranks" not in recs[-1] else None
+    aborted = bool(recs and recs[-1].get("aborted"))
+    high = len(steps)
+    stages = measured_stages(spec, steps, recs, events, issues, aborted, unverified)
+    periodic = any("checkpoint_saved" in e for e in events["commit"])
+    checkpoint_interval = spec["checkpoint_interval"] if periodic else 1
     for r in recs:
         phases = {
             e["phase"]: e["duration_s"]
@@ -633,6 +651,10 @@ def export(run):
         else:
             recs[-1].pop("aborted")
             recs[-1].pop("active_ranks")
+    return write_measurements(run, result, steps, events)
+
+
+def write_measurements(run, result, steps, events):
     dest = run / "measurements"
     write(dest / "measurements.json", result)
     with (dest / "steps.csv").open("w", newline="", encoding="utf-8") as stream:

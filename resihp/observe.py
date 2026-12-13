@@ -14,16 +14,17 @@ def root():
 class Events:
     def __init__(self, rank):
         self.rank, self.sequence = rank, 0
-        directory = root() / "attempts/0/events"
+        self.attempt = int(os.environ.get("RESIHP_ATTEMPT", 0))
+        directory = root() / "attempts" / str(self.attempt) / "events"
         directory.mkdir(parents=True, exist_ok=True)
         self.fp = (directory / f"rank-{rank}.jsonl").open("x", encoding="utf-8")
-        self.generation = 0
+        self.generation = self.attempt
 
     def write(self, event, **data):
         self.sequence += 1
         row = dict(
             run=root().name,
-            attempt=0,
+            attempt=self.attempt,
             generation=self.generation,
             rank=self.rank,
             event=event,

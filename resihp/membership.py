@@ -187,6 +187,42 @@ class Supervisor:
                 )
             time.sleep(POLL_SECONDS)
 
+    def serve_checkpoint(self, *, timeout, clock):
+        """Detect an injected exit once and reap the whole job, without boundaries."""
+        deadline = time.monotonic() + timeout
+        stopping = False
+        try:
+            while self.alive:
+                clock.poll(self.store)
+                self._reap()
+                if clock.schedule and not stopping and self.exit_codes:
+                    event, = clock.schedule
+                    targets = list(event.failed_ranks)
+                    if clock.targets != targets or self.exit_codes != {r: -9 for r in targets}:
+                        raise RuntimeError(f"unexpected worker exit: {self.exit_codes}")
+                    clock.events.write("failure_detected", event_id=event.event_id,
+                                       iteration=event.after_iteration, targets=targets)
+                    stopping = True
+                    self.kill_all()
+                if any(code != (-9 if stopping else 0) for code in self.exit_codes.values()):
+                    raise RuntimeError(f"worker failed: {self.exit_codes}")
+                if not self.alive:
+                    break
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"workers did not exit: {self.alive}")
+                time.sleep(POLL_SECONDS)
+            if not stopping:
+                # Rank 0 can signal its last commit between poll() and _reap().
+                clock.poll(self.store)
+                if clock.markers:
+                    raise RuntimeError("workers exited without verified progress")
+            return dict(self.exit_codes)
+        except BaseException:
+            if not stopping:
+                self.kill_all()
+            clock.events.write("exit_codes", codes=dict(self.exit_codes))
+            raise
+
     def kill_all(self) -> None:
         """Last resort for a stuck run: nothing here is part of the failure model.
 

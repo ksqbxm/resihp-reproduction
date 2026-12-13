@@ -35,6 +35,19 @@ def select_nodes(required_nodes=32):
     raise ValueError("; ".join(failures))
 
 
+def checkpoint_nodes(job, required_nodes):
+    """Probe all eight allocated nodes before picking a complete 32/64-card step."""
+    queue = _output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING", "-o", "%i %D %N"])
+    rows = [row for row in map(str.split, queue.splitlines()) if row and row[0] == job]
+    if len(rows) != 1 or rows[0][1] != "8" or not job.isdecimal():
+        raise ValueError("ckpt_restart requires the specified running eight-node allocation")
+    hosts = rows[0][2]
+    nodes = _output(["scontrol", "show", "hostnames", hosts]).split()
+    if len(nodes) != 8 or len(set(nodes)) != 8:
+        raise ValueError("invalid eight-node allocation")
+    return _check_idle(job, hosts, nodes, required_nodes)
+
+
 def requested_nodes(job, hosts, required_nodes, *, dry_run=False):
     if "[" in hosts:
         nodes = _output(["scontrol", "show", "hostnames", hosts]).split()

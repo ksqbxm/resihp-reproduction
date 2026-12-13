@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .atomic_traces import REFERENCE_MTBF, WORLDS, intervals, projection_traces, published_weak_trace
 from .config import TrainConfig, _parse_failures, _parse_train
-from .eval_contract import RUN_ENV, SOFT_COMMIT, local_layout, local_manifest, schedule
+from .eval_contract import RUN_ENV, SOFT_COMMIT, checkpoint_spec, local_layout, local_manifest, schedule
 from .qwen_layout import weights
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -190,7 +190,10 @@ def workload(spec):
     compare("image", IMAGE, spec["image"])
     if spec["recompute"] is not (name != "8b"):
         raise ValueError("unexpected recompute")
-    compare("method", "soft", spec["method"])
+    if spec["method"] == "ckpt_restart":
+        local_layout(spec)
+    else:
+        compare("method", "soft", spec["method"])
     if not atomic and world not in (64, 128, 256):
         raise ValueError("unexpected world size")
     fixed = {
@@ -299,6 +302,8 @@ def translate(spec, cache, evidence, effective, layout):
     identity = [contract, effective, evidence, layout]
     if spec.get("_source"):
         identity.extend([local_layout(spec), spec["checkpoint_interval"]])
+    if spec["method"] == "ckpt_restart":
+        identity.extend([spec["method"], spec["runtime"]])
     c = TrainConfig(
         h,
         l,
@@ -349,7 +354,10 @@ def generate(args):
     standalone = not args.soft_manifest
     if standalone and not args.shared_cache_root:
         raise ValueError("local 8b evaluation requires --shared-cache-root")
-    manifest = local_manifest(args.world_size) if standalone else read(args.soft_manifest)
+    ckpt = args.method == "ckpt_restart"
+    if ckpt and (not standalone or args.model not in (None, "8b") or args.mode not in (None, ATOMIC)):
+        raise ValueError("ckpt_restart requires the local atomic 8b contract")
+    manifest = local_manifest(args.world_size, args.method) if standalone else read(args.soft_manifest)
     mode = args.mode or (ATOMIC if manifest.get("mode") == ATOMIC else "formal")
     version = ATOMIC_VERSION if mode == ATOMIC else SCHEMA_VERSION
     compare("SOFT schema version", version, manifest["schema_version"])
@@ -398,7 +406,7 @@ def generate(args):
                     ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
                     if (model == "14b" or case in ("no_fault", "single_gpu"))
                     and (args.world_size == 256 or model == "8b")
-                    and not (standalone and args.world_size == 64 and case == "no_fault")
+                    and not (standalone and not ckpt and args.world_size == 64 and case == "no_fault")
                     and (not args.model or model == args.model) and (not args.case or case == args.case)]
         compare("atomic matrix", sorted(expected), sorted((s["model_name"], s["case_id"]) for _, s in selected))
         reference = next((s for _, s in selected if s["model_name"] == "8b"), None)
@@ -414,7 +422,9 @@ def generate(args):
         if reference and not paired_traces:
             raise ValueError("missing atomic projection trace")
     for path, spec in selected:
-        stem = f"resihp-{spec['model_name']}-{spec['case_id']}-r{int(spec['repeat_id'])}"
+        if ckpt:
+            spec = checkpoint_spec(spec)
+        stem = f"{args.method}-{spec['model_name']}-{spec['case_id']}-r{int(spec['repeat_id'])}"
         layout = topology(spec, args.tp, args.pp)
         if (layout["tp"], layout["pp"]) != (spec["model"]["tp"], spec["model"]["pp"]):
             stem += f"-tp{layout['tp']}-pp{layout['pp']}"
@@ -436,7 +446,8 @@ def generate(args):
             dict(
                 schema_version=version,
                 run_id=stem,
-                method="resihp",
+                method=args.method,
+                **({"runtime": "resihp"} if ckpt else {}),
                 reference=str(Path(path).resolve()),
                 reference_hash=digest(spec),
                 reference_dir=None if standalone else spec["output_dir"],
@@ -487,6 +498,11 @@ def topology(spec, tp=None, pp=None):
 def prepare(run, verify):
     meta = read(run / "manifest.json")
     spec = read(run / "configs/soft-spec.json")
+    if "ckpt_restart" in (meta.get("method"), spec["method"]):
+        compare("checkpoint method", "ckpt_restart", meta.get("method"))
+        compare("worker method", "ckpt_restart", spec["method"])
+        compare("checkpoint runtime", "resihp", meta.get("runtime"))
+        compare("local checkpoint reference", None, meta["reference_dir"])
     compare("SOFT reference", meta["reference_hash"], digest(spec))
     if meta["reference_dir"] is None:
         from .eval_inputs import shared_inputs
@@ -585,7 +601,10 @@ def launch(args):
     atomic = spec["mode"] == ATOMIC
     probe_argv = None
     job, hosts = args.jobid, args.nodelist
-    if atomic and (job is not None or hosts is not None) and not (job and hosts):
+    ckpt = spec["method"] == "ckpt_restart"
+    if ckpt and (hosts or (not args.dry_run and not job)):
+        raise ValueError("ckpt_restart needs --jobid and selects idle nodes from that allocation")
+    if atomic and not ckpt and (job is not None or hosts is not None) and not (job and hosts):
         raise ValueError("--jobid and --nodelist must be supplied together")
     prepared = {}
     if not args.dry_run:
@@ -598,16 +617,18 @@ def launch(args):
             write(run / "status.json", dict(status="blocked", error=str(exc)))
             raise
     if atomic:
-        from .eval_nodes import idle_command, requested_nodes, select_nodes
+        from .eval_nodes import checkpoint_nodes, idle_command, requested_nodes, select_nodes
         check_allocator(os.environ)
         required_nodes = spec["world_size"] // 8
-        if args.dry_run and job is None:
+        if args.dry_run and (ckpt or job is None):
             job = "<selected-job>"
             nodes = [f"node{i:02}" for i in range(required_nodes)]
             probe_argv = idle_command(job, "<allocation-hosts>", "<allocation-node-count>")
         else:
             try:
-                if job is None:
+                if ckpt:
+                    job, nodes, probe_argv = checkpoint_nodes(job, required_nodes)
+                elif job is None:
                     job, nodes, probe_argv = select_nodes(required_nodes)
                 else:
                     job, nodes, probe_argv = requested_nodes(job, hosts, required_nodes, dry_run=args.dry_run)
@@ -642,7 +663,12 @@ def launch(args):
     environment = {**spec["env"], "TORCH_COMPILE_DISABLE": "1"}
     if spec.get("_source"):
         environment.update(RUN_ENV)
+    if ckpt:
+        environment["RESIHP_METHOD"] = "ckpt_restart"
     env = {**os.environ, **environment}
+    env.pop("RESIHP_ATTEMPT", None)
+    if not ckpt:
+        env.pop("RESIHP_METHOD", None)
     if atomic:
         env.pop("SOFT_REPO", None)
     env.update(REPO_DIR=str(ROOT), RESIHP_IMAGE=spec["image"], RESIHP_IFACE="eno1")
@@ -714,6 +740,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     gen = commands.add_parser("generate")
+    gen.add_argument("--method", choices=("resihp", "ckpt_restart"), default="resihp")
     gen.add_argument("--world-size", type=int, choices=WORLDS, default=128)
     gen.add_argument("--soft-manifest", help="External manifest. Omit for the bundled 32/64-card 8B contract.")
     gen.add_argument("--output-dir", required=True)

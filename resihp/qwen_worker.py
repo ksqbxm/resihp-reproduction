@@ -65,6 +65,15 @@ def train(loaded, path, device):
     try:
         spec_path = root() / "configs/soft-spec.json"
         spec = read(spec_path) if spec_path.exists() else {}
+        ckpt = spec.get("method") == "ckpt_restart"
+        restart = ckpt and log.generation == 1
+        if ckpt:
+            from . import ckpt_io, ckpt_training
+            compare("checkpoint launch", "ckpt_restart", os.environ.get("RESIHP_METHOD"))
+            if restart:
+                step = loaded.failures[0].after_iteration
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
         atomic = spec.get("mode") == ATOMIC
         if atomic:
             phase = "runtime_validation"
@@ -92,6 +101,8 @@ def train(loaded, path, device):
         else:
             actual = None
         budget = c.memory_budget_bytes
+        if ckpt:
+            log.write("comm_start")
         ctl = ControlPlane.initialize(
             vocab_size=c.vocab, sequence_length=c.seq, memory_budget=budget
         )
@@ -118,9 +129,13 @@ def train(loaded, path, device):
             capacity_bytes=actual["memory_bytes"] if actual else None,
             memory_budget_bytes=budget,
         )
-        plan = build_plan(
-            c, step=0, version=0, sequence_length=c.seq, vocab_size=c.vocab, memory_budget=budget
-        )
+        if ckpt:
+            plan = ckpt_training.fixed_plan(c, ctl.world_size, step)
+            c = plan.config
+        else:
+            plan = build_plan(
+                c, step=0, version=0, sequence_length=c.seq, vocab_size=c.vocab, memory_budget=budget
+            )
         if atomic:
             for stage in plan.stages:
                 start = (stage.replica_id * c.pp + stage.stage_id) * c.tp
@@ -131,7 +146,7 @@ def train(loaded, path, device):
             compare("initial active ranks", list(range(c.world_size)), list(plan.active_ranks))
         ctl.build_training_groups(plan)
         ctl.attach_run(
-            initial_run(
+            ckpt_training.start_run(ctl, plan, device, path, log, restart) if ckpt else initial_run(
                 plan,
                 rank=rank,
                 vocab_size=c.vocab,
@@ -146,15 +161,15 @@ def train(loaded, path, device):
             device=device,
         )
         placement(log, plan, ctl.training_run)
-        schedule = {e.after_iteration: e for e in loaded.failures}
+        schedule = {} if restart else {e.after_iteration: e for e in loaded.failures}
         failed = ()
-        log.write("train_ready", iteration=0)
+        log.write("train_ready", iteration=step)
         if rank == 0:
             ctl.store.set("experiment/train_ready", "1")
-        for step in range(1, c.iterations + 1):
+        for step in range(step + 1, c.iterations + 1):
             phase = "training"
             run = ctl.training_run
-            if device.type == "cuda":
+            if device.type == "cuda" and not (restart and step == plan.step + 1):
                 torch.cuda.reset_peak_memory_stats(device)
             log.write("step_start", iteration=step)
             compute_start = time.monotonic_ns()
@@ -165,17 +180,32 @@ def train(loaded, path, device):
                 torch.cuda.synchronize(device)
             compute_only_s = (time.monotonic_ns() - compute_start) / 1e9 if run else None
             phase = "commit"
+            # Gate the write using the existing progress collective. No shard can
+            # start before rank 0 has checked free space. Keep df out of save_s.
+            # Short ckpt trials measure C only at the injection boundary. The
+            # contract's nominal interval is not the projected Young–Daly p.
+            checkpoint_saved = step in schedule if ckpt else step % c.checkpoint_interval == 0
+            if ckpt and checkpoint_saved and rank == 0:
+                phase = "disk_space"
+                log.write("disk_space", iteration=step, **ckpt_io.check_space(c))
             cursor = commit_progress(run, plan, ctl.world_group)
             if cursor != step:
                 raise RuntimeError("committed cursor differs from training step")
-            checkpoint_saved = cursor % c.checkpoint_interval == 0
             save_s = 0.0
             if checkpoint_saved:
                 phase = "checkpoint"
                 log.write("checkpoint_start", iteration=step)
-                save_start = time.monotonic_ns()
-                ctl.commit_checkpoint(plan)
-                save_s = (time.monotonic_ns() - save_start) / 1e9
+                if ckpt:
+                    destination = path.parent.parent / f"iter_{cursor:07d}" / "index.json"
+                    io = ckpt_io.save(run, destination, plan, ctl.world_group, rank == 0)
+                    save_s = io["duration_s"]
+                    log.write("checkpoint_save", **io)
+                    if spec.get("diagnostic") and os.environ.get("RESIHP_VERIFY_CHECKPOINT") == "1":
+                        ckpt_io.verify(run, destination, plan)
+                else:
+                    save_start = time.monotonic_ns()
+                    ctl.commit_checkpoint(plan)
+                    save_s = (time.monotonic_ns() - save_start) / 1e9
             log.write(
                 "commit",
                 iteration=step,
@@ -194,6 +224,10 @@ def train(loaded, path, device):
             event = schedule.get(step)
             if step == c.iterations and rank == 0:
                 ctl.store.set("experiment/last_commit", "1")
+            if ckpt:
+                if event:
+                    ckpt_training.inject(ctl, event, log)
+                continue
             expected = set(event.failed_ranks) & set(plan.active_ranks) if event else set()
             if event:
                 prefix = f"experiment/{event.event_id}"
@@ -259,7 +293,7 @@ def train(loaded, path, device):
     except BaseException as exc:
         if isinstance(exc, torch.OutOfMemoryError):
             status = "oom"
-        elif phase == "runtime_validation":
+        elif phase in ("runtime_validation", "disk_space"):
             status = "blocked"
         elif isinstance(exc, ConsistentStop):
             status = "aborted" if exc.reason.code.startswith("no_") else "failed"

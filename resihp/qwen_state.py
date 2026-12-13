@@ -123,6 +123,47 @@ def commit_progress(run, plan, group):
     return cursor
 
 
+def write_shard(run, config, stream, filename):
+    entries = {}
+    for name, axis, start, width in chunks(config):
+        if axis is None and run.stage.tp_rank:
+            continue
+        for field in FIELDS:
+            part = view(run, name, field, axis, start, width)
+            if part is None:
+                break
+            data = raw(part)
+            offset = stream.tell()
+            stream.write(data)
+            entries[f"{name}/{start}/{field}"] = [filename, offset, len(data)]
+    stream.flush()
+    os.fsync(stream.fileno())
+    return entries
+
+
+def checkpoint_index(run, plan, records, version):
+    index = {k: v for _, rows in records for k, v in rows.items()}
+    if len(index) != sum(1 for _ in chunks(plan.config)) * len(FIELDS):
+        raise CheckpointError("incomplete checkpoint coverage")
+    if run.runtime.optimizer.completed != run.cursor:
+        raise CheckpointError("optimizer step does not match data cursor")
+    if any(
+        int(state["step"].item()) != run.cursor
+        for state in run.runtime.optimizer.adam.state.values()
+    ):
+        raise CheckpointError("Adam scalar step mismatch")
+    return dict(
+        version=version,
+        config_id=plan.config.config_id,
+        step=run.cursor,
+        cursor=run.cursor * plan.config.batch_size,
+        plan_version=plan.version,
+        effective_tokens=run.effective_tokens,
+        rng=dict(seed=plan.config.seed, scheme="sample-layer-role-v1"),
+        blocks=index,
+    )
+
+
 def save(run, path, plan, group, writer):
     """Persist an already committed step. Only the periodic save path touches disk."""
     path = Path(path)
@@ -133,19 +174,7 @@ def save(run, path, plan, group, writer):
             path.parent.mkdir(parents=True, exist_ok=True)
             filename = f"step-{run.cursor}-rank-{run.runtime.rank}.bin"
             with (path.parent / filename).open("wb") as f:
-                for name, axis, start, width in chunks(plan.config):
-                    if axis is None and run.stage.tp_rank:
-                        continue
-                    for field in FIELDS:
-                        part = view(run, name, field, axis, start, width)
-                        if part is None:
-                            break
-                        data = raw(part)
-                        offset = f.tell()
-                        f.write(data)
-                        entries[f"{name}/{start}/{field}"] = [filename, offset, len(data)]
-                f.flush()
-                os.fsync(f.fileno())
+                entries = write_shard(run, plan.config, f, filename)
     except Exception as exc:
         issue = str(exc)
     records = gather((issue, entries), group)
@@ -155,26 +184,7 @@ def save(run, path, plan, group, writer):
     if writer:
         try:
             old = json.loads(path.read_text()) if path.exists() else {}
-            index = {k: v for _, rows in records for k, v in rows.items()}
-            if len(index) != sum(1 for _ in chunks(plan.config)) * len(FIELDS):
-                raise CheckpointError("incomplete checkpoint coverage")
-            if run.runtime.optimizer.completed != run.cursor:
-                raise CheckpointError("optimizer step does not match data cursor")
-            if any(
-                int(state["step"].item()) != run.cursor
-                for state in run.runtime.optimizer.adam.state.values()
-            ):
-                raise CheckpointError("Adam scalar step mismatch")
-            payload = dict(
-                version=3,
-                config_id=plan.config.config_id,
-                step=run.cursor,
-                cursor=run.cursor * plan.config.batch_size,
-                plan_version=plan.version,
-                effective_tokens=run.effective_tokens,
-                rng=dict(seed=plan.config.seed, scheme="sample-layer-role-v1"),
-                blocks=index,
-            )
+            payload = checkpoint_index(run, plan, records, version=3)
             tmp = path.with_suffix(".tmp")
             payload["checksum"] = hashlib.sha256(
                 json.dumps(payload, sort_keys=True).encode()
@@ -198,16 +208,26 @@ def save(run, path, plan, group, writer):
 
 
 def read_index(path, plan, previous):
-    index = json.loads(path.read_text(encoding="utf-8"))
+    return parse_index(path.read_bytes(), plan, previous)
+
+
+def parse_index(data, plan, previous, *, restart=False):
+    index = json.loads(data)
     if not isinstance(index, dict):
         raise CheckpointError("invalid checkpoint index")
-    checksum = index.pop("checksum")
-    if checksum != hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest():
-        raise CheckpointError("checkpoint index checksum mismatch")
+    checksum = None
+    if restart and index["version"] == 4:
+        # Only the atomic, per-iteration ckpt_restart format omits a digest.
+        if "checksum" in index:
+            raise CheckpointError("unexpected v4 checksum")
+    else:
+        checksum = index.pop("checksum")
+        if checksum != hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest():
+            raise CheckpointError("checkpoint index checksum mismatch")
     c = plan.config
     step = index["step"]
     if (
-        index["version"] not in (2, 3)
+        index["version"] not in ((2, 3, 4) if restart else (2, 3))
         or index["config_id"] != c.config_id
         or type(step) is not int or not 0 < step <= plan.step
         or index["cursor"] != step * c.batch_size
@@ -245,6 +265,19 @@ def read_index(path, plan, previous):
     return index, checksum
 
 
+def prepare_optimizer(run, step, effective_tokens):
+    run.cursor = step
+    run.effective_tokens = effective_tokens
+    upd = run.runtime.optimizer
+    upd.completed = step
+    for m in upd.master.values():
+        upd.adam.state[m] = dict(
+            step=torch.tensor(float(step)),
+            exp_avg=torch.empty_like(m),
+            exp_avg_sq=torch.empty_like(m),
+        )
+
+
 def _replacement(plan, rank, tp, executor, boundaries, device, gradient_groups, effective_tokens):
     new = Run.build(
         plan,
@@ -257,15 +290,7 @@ def _replacement(plan, rank, tp, executor, boundaries, device, gradient_groups, 
         initialize=False,
     )
     if new:
-        upd = new.runtime.optimizer
-        upd.completed = plan.step
-        new.effective_tokens = effective_tokens
-        for m in upd.master.values():
-            upd.adam.state[m] = dict(
-                step=torch.tensor(float(plan.step)),
-                exp_avg=torch.empty_like(m),
-                exp_avg_sq=torch.empty_like(m),
-            )
+        prepare_optimizer(new, plan.step, effective_tokens)
     return new
 
 
@@ -290,6 +315,33 @@ def _exchange(payload, peer, sending, group):
         request.wait()
 
 
+def read_shards(run, config, path, index, *, verify=False):
+    files = {}
+    count = size_read = 0
+    with ExitStack() as stack:
+        for name, axis, offset, width in chunks(config):
+            for field in FIELDS:
+                target = view(run, name, field, axis, offset, width)
+                if target is None:
+                    break
+                filename, pos, size = index["blocks"][f"{name}/{offset}/{field}"][:3]
+                if filename not in files:
+                    files[filename] = stack.enter_context((path.parent / filename).open("rb"))
+                f = files[filename]
+                f.seek(pos)
+                data = bytearray(f.read(size))
+                if len(data) != size:
+                    raise CheckpointError(f"truncated checkpoint shard {filename}")
+                if verify:
+                    if data != raw(target):
+                        raise CheckpointError(f"state mismatch: {name}/{offset}/{field}")
+                else:
+                    target.copy_(torch.frombuffer(data, dtype=target.dtype).reshape(target.shape))
+                size_read += size
+                count += 1
+    return count, size_read
+
+
 def _restore_disk(
     old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups
 ):
@@ -311,23 +363,7 @@ def _restore_disk(
     try:
         new = _replacement(saved, rank, tp, executor, boundaries, device, gradient_groups,
                            index["effective_tokens"])
-        files = {}
-        with ExitStack() as stack:
-            for name, axis, offset, width in chunks(plan.config):
-                for field in FIELDS:
-                    target = view(new, name, field, axis, offset, width)
-                    if target is None:
-                        break
-                    filename, pos, size = index["blocks"][f"{name}/{offset}/{field}"][:3]
-                    if filename not in files:
-                        files[filename] = stack.enter_context((path.parent / filename).open("rb"))
-                    f = files[filename]
-                    f.seek(pos)
-                    data = bytearray(f.read(size))
-                    if len(data) != size:
-                        raise CheckpointError(f"truncated checkpoint shard {filename}")
-                    target.copy_(torch.frombuffer(data, dtype=target.dtype).reshape(target.shape))
-                    count += 1
+        count, _ = read_shards(new, plan.config, path, index)
     except Exception as exc:
         issue = f"rank {rank}: {exc}"
     failures = [msg for msg in gather(issue, world) if msg]

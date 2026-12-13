@@ -1,5 +1,6 @@
 """Offline 8B inputs from SOFT fa70f21, experiments/e2e_eval/config.py."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -10,7 +11,7 @@ SOFT_COMMIT = "fa70f2121fca946d99a55fdbb85ef320b0060de8"
 RUN_ENV = {"RESIHP_GROUP_WARMUP": "1", "RESIHP_PG_DEVICE_ID": "0", "RESIHP_SKIP_CONTAINER_CHECK": "0"}
 
 
-def local_manifest(world):
+def local_manifest(world, method="resihp"):
     """Resolve only the checked-in runs, independent of cwd and external repositories."""
     if world not in (32, 64):
         raise ValueError("the local 8b contract supports only 32 or 64 ranks")
@@ -21,16 +22,30 @@ def local_manifest(world):
     names = ["no_fault.json", "single_gpu.json"] if world == 32 else ["single_gpu.json"]
     if manifest["world_size"] != world or manifest["runs"] != names:
         raise ValueError("unexpected local 8b matrix")
+    if method == "ckpt_restart" and world == 64:
+        names.insert(0, "no_fault.json")
     manifest["runs"] = [str(directory / name) for name in names]
     return manifest
+
+
+def checkpoint_spec(source):
+    """Keep the SOFT workload fingerprint and give the new producer its own config ID."""
+    spec = dict(source, method="ckpt_restart", runtime="resihp",
+                run_id=source["run_id"].replace("soft-", "ckpt_restart-", 1))
+    del spec["config_id"]
+    spec["config_id"] = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+    return spec
 
 
 def local_layout(spec):
     """Verify the run's frozen spec and every physical PP/TP placement."""
     world = spec["world_size"]
-    paths = [Path(p) for p in local_manifest(world)["runs"]]
+    paths = [Path(p) for p in local_manifest(world, spec.get("method"))["runs"]]
     path = next((p for p in paths if p.stem == spec["case_id"]), None)
-    if path is None or spec != json.loads(path.read_text(encoding="utf-8")):
+    source = json.loads(path.read_text(encoding="utf-8")) if path else None
+    if source and spec.get("method") == "ckpt_restart":
+        source = checkpoint_spec(source)
+    if spec != source:
         raise ValueError("run differs from the local 8b contract")
     layout = json.loads(path.with_name("layout.json").read_text(encoding="utf-8"))
     layout.pop("_source")

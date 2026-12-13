@@ -54,6 +54,7 @@ import time
 from pathlib import Path
 
 from . import membership, rendezvous
+from .ckpt_launch import attempt
 from .config import load_config
 from .launch import DEFAULT_TIMEOUT, cleanup_children, summarize, terminate
 from .membership import Supervisor
@@ -132,7 +133,7 @@ def agent(
     after the run. A killed rank simply stops writing, which is exactly the account its
     file should give.
     """
-    world_size = load_config(config_path, failures_path).train.world_size
+    world_size, _ = attempt(load_config(config_path, failures_path))
     ranks = node_ranks(node_id, ranks_per_node, world_size)
     if not ranks:
         raise SystemExit(
@@ -214,13 +215,13 @@ def controller(
     job at the first rendezvous with nothing to point at.
     """
     loaded = load_config(config_path, failures_path)
-    world_size = loaded.train.world_size
-    scheduled = sorted(r for event in loaded.failures for r in event.failed_ranks)
+    world_size, failures = attempt(loaded)
+    scheduled = sorted(r for event in failures for r in event.failed_ranks)
 
     clock = None
     if loaded.train.model_family == "qwen3":
         from .observe import ControllerClock
-        clock = ControllerClock(loaded.failures, loaded.train.iterations)
+        clock = ControllerClock(failures, loaded.train.iterations)
         clock.events.write("controller_start")
     try:
         supervisor = Supervisor(range(world_size), host=host, port=port)
@@ -238,7 +239,10 @@ def controller(
         if rendezvous_dir is not None:
             rendezvous.publish(rendezvous_dir, host, supervisor.port)
             print(f"TCPStore listening on {host}:{supervisor.port}", flush=True)
-        codes = supervisor.serve(timeout=timeout, clock=clock)
+        if os.environ.get("RESIHP_METHOD") == "ckpt_restart":
+            codes = supervisor.serve_checkpoint(timeout=timeout, clock=clock)
+        else:
+            codes = supervisor.serve(timeout=timeout, clock=clock)
         if clock:
             clock.events.write("exit_codes", codes=codes)
             return codes, clock.targets
@@ -300,7 +304,11 @@ def main(argv=None) -> int:
         timeout=args.timeout,
         rendezvous_dir=args.rendezvous_dir,
     )
-    record, ok = summarize(exit_codes, scheduled)
+    if os.environ.get("RESIHP_METHOD") == "ckpt_restart" and scheduled:
+        record, ok = summarize(exit_codes, list(exit_codes))
+        record.update(scheduled_kills=scheduled, terminated_after_failure=sorted(set(exit_codes) - set(scheduled)))
+    else:
+        record, ok = summarize(exit_codes, scheduled)
     print(json.dumps({"launch": record}, ensure_ascii=False), flush=True)
     return 0 if ok else 1
 

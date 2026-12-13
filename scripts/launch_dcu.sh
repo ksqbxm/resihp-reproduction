@@ -112,9 +112,23 @@ if [ "$PHASE" = "login" ]; then
     SCRIPT="$(readlink -f "$0")"
     RUN_DIR="${RUN_DIR:-$RUN_ROOT/${SCALE}card-${JOBID}-$(date +%Y%m%d-%H%M%S)}"
     mkdir -p "$RUN_DIR/logs"
+    RESIHP_ATTEMPT=0
+fi
+
+launch_step() {
     # Every launch, including an immediate checkpoint restart, has a private
     # endpoint. Never consume a previous controller's NFS publication.
-    RDZV=$(mktemp -d "$RUN_DIR/rdzv.XXXXXXXX")
+    local attempt_dir="$RUN_DIR/attempts/$RESIHP_ATTEMPT" order="$RUN_DIR/nodelist.txt"
+    if [[ ${RESIHP_METHOD:-} == ckpt_restart ]]; then
+        export RESIHP_ATTEMPT
+        RDZV="$attempt_dir/rdzv"
+        mkdir -p "$RUN_DIR/attempts"
+        mkdir "$attempt_dir" "$RDZV"
+        order="$attempt_dir/nodelist.txt"
+        PORT=0
+    else
+        RDZV=$(mktemp -d "$RUN_DIR/rdzv.XXXXXXXX")
+    fi
     echo "run directory: $RUN_DIR"
     echo "scale $SCALE = $NODES nodes x $RANKS_PER_NODE ranks, store endpoint $RDZV/endpoint.json"
 
@@ -123,7 +137,7 @@ if [ "$PHASE" = "login" ]; then
         STEP_ARGS=(--kill-on-bad-exit=1)
         if [[ "${MODE:-}" == atomic256 ]]; then
             export RESIHP_ATOMIC=1
-            tr ',' '\n' <<<"$NODELIST" > "$RUN_DIR/nodelist.txt"
+            tr ',' '\n' <<<"$NODELIST" > "$order"
         else
             scontrol show hostnames "$NODELIST" > "$RUN_DIR/nodelist.txt"
         fi
@@ -144,8 +158,8 @@ if [ "$PHASE" = "login" ]; then
         # failure and keep the original nonzero exit code for diagnosis.
         # Refresh directory entries before auditing receipts written over NFS.
         for ((retry=0; retry<4; retry++)); do
-            ls -a "$RDZV" "$RUN_DIR/attempts/0/nodes" >/dev/null 2>&1 || true
-            receipts=("$RUN_DIR"/attempts/0/nodes/*.cleanup)
+            ls -a "$RDZV" "$attempt_dir/nodes" >/dev/null 2>&1 || true
+            receipts=("$attempt_dir"/nodes/*.cleanup)
             if [[ -s "$RDZV/released.json" && ${#receipts[@]} == "$NODES" ]]; then break; fi
             sleep 1
         done
@@ -154,11 +168,31 @@ if [ "$PHASE" = "login" ]; then
             if (( STATUS == 0 )); then STATUS=1; fi
         fi
         for ((i=0; i<NODES; i++)); do
-            if ! grep -qxE 'absent|removed' "$RUN_DIR/attempts/0/nodes/$i.cleanup"; then
+            if ! grep -qxE 'absent|removed' "$attempt_dir/nodes/$i.cleanup"; then
                 echo "node $i: cleanup not confirmed" >&2
                 if (( STATUS == 0 )); then STATUS=1; fi
             fi
         done
+    fi
+}
+
+if [[ "$PHASE" == login ]]; then
+    launch_step
+    if [[ ${RESIHP_METHOD:-} == ckpt_restart && "$STATUS" == 0 ]]; then
+        # No next step until all old children, containers and the store have exited.
+        if ! NODELIST=$(python3 -m resihp.ckpt_launch "$RUN_DIR"); then
+            STATUS=1
+        elif [[ -n "$NODELIST" ]]; then
+            # Keep the protected head. Only the new store port needs discovery.
+            if [[ -z "$HEAD_IP" ]]; then read -r HEAD_IP < "$RDZV/head_ip"; fi
+            RESIHP_ATTEMPT=1
+            IFS=',' read -ra hosts <<<"$NODELIST"
+            NODES=${#hosts[@]}
+            SCALE=$((NODES * RANKS_PER_NODE))
+            launch_step
+        fi
+    fi
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         python3 -m resihp.eval_preflight --finish "$RUN_DIR" "$STATUS"
     fi
     echo "run directory: $RUN_DIR"
@@ -171,12 +205,15 @@ fi
 # Workers read the host's published IPv4 address once at startup, then use it to
 # connect to the controller's TCPStore (resihp/membership.py).
 
+ATTEMPT_DIR="$RUN_DIR/attempts/${RESIHP_ATTEMPT:-0}"
 if [ "$PHASE" = "node" ]; then
     RDZV="${RDZV:-$RUN_DIR}"
     NODE_ID="${SLURM_NODEID:-0}"
     if [[ ${RESIHP_ATOMIC:-0} == 1 ]]; then
         # Slurm's internal node indices need not follow the requested physical trace.
-        mapfile -t ordered < "$RUN_DIR/nodelist.txt"
+        order="$RUN_DIR/nodelist.txt"
+        if [[ ${RESIHP_METHOD:-} == ckpt_restart ]]; then order="$ATTEMPT_DIR/nodelist.txt"; fi
+        mapfile -t ordered < "$order"
         this_node=${SLURMD_NODENAME:-$(hostname -s)}
         NODE_ID=""
         for idx in "${!ordered[@]}"; do
@@ -213,7 +250,7 @@ if [ "$PHASE" = "node" ]; then
     # world group is Gloo, and every recovery all_gather_object rides it.
     EXTRA_ENV=()
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
-        NODE_LOG="$RUN_DIR/attempts/0/nodes"
+        NODE_LOG="$ATTEMPT_DIR/nodes"
         mkdir -p "$NODE_LOG" "$RUN_DIR/checkpoints"
         [[ -w "$RUN_DIR/checkpoints" && -x "$RUN_DIR/checkpoints" ]] || {
             echo "node $NODE_ID: host cannot write to $RUN_DIR/checkpoints" >&2; exit 1; }
@@ -247,6 +284,9 @@ if [ "$PHASE" = "node" ]; then
         }
         trap cleanup_node EXIT
         trap 'exit 143' TERM INT USR1
+        if [[ ${RESIHP_METHOD:-} == ckpt_restart && "$NODE_ID" == 0 ]]; then
+            python3 -c 'import time; print(time.monotonic_ns())' > "$NODE_LOG/launch_ns"
+        fi
         docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$IMAGE" > "$NODE_LOG/$NODE_ID.image"
     fi
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
@@ -255,6 +295,9 @@ if [ "$PHASE" = "node" ]; then
                    -e TOKENIZERS_PARALLELISM=false -e NU_RECOVERY_WAVE_MB="${NU_RECOVERY_WAVE_MB:-64}"
                    -e NU_RECOVERY_SYNC_WAVES="${NU_RECOVERY_SYNC_WAVES:-0}")
         EXTRA_ENV+=(-e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
+        if [[ ${RESIHP_METHOD:-} == ckpt_restart ]]; then
+            EXTRA_ENV+=(-e RESIHP_METHOD -e RESIHP_ATTEMPT)
+        fi
     fi
     run_container() { exec docker run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \
         --ulimit memlock=-1:-1 \
@@ -317,18 +360,21 @@ if [ "$PHASE" = "container" ]; then
     LOGS="$RUN_DIR/logs"
     CTRL="$RUN_DIR/controller.out"
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
-        LOGS="$RUN_DIR/attempts/0/ranks"
-        CTRL="$RUN_DIR/attempts/0/controller.log"
-        mkdir -p "$LOGS" "$RUN_DIR/attempts/0/nodes"
+        LOGS="$ATTEMPT_DIR/ranks"
+        CTRL="$ATTEMPT_DIR/controller.log"
+        mkdir -p "$LOGS" "$ATTEMPT_DIR/nodes"
         export RESIHP_CHECKPOINT_PATH="$RUN_DIR/checkpoints/index.json"
-        export TMPDIR="$RUN_DIR/attempts/0/nodes/tmp-$NODE_ID"
+        if [[ ${RESIHP_METHOD:-} == ckpt_restart ]]; then
+            export RESIHP_CHECKPOINT_PATH="$RUN_DIR/checkpoints/iter_0000002/index.json"
+        fi
+        export TMPDIR="$ATTEMPT_DIR/nodes/tmp-$NODE_ID"
         mkdir -p "$TMPDIR"
         export PYTHONDONTWRITEBYTECODE=1
         python3 -c 'import torch; assert torch.cuda.device_count() == 8 and torch.version.hip, "expected eight HIP devices"'
         [[ -r "$CONFIG" && -r "$FAILURES" && -w "$RUN_DIR" ]]
         python3 -c 'import sys,json,os; assert os.access(json.load(open(sys.argv[1]))["cache"],os.R_OK)' "$CONFIG"
         { hostname; python3 -c 'import torch; print(torch.__version__, torch.version.hip); print(torch.cuda.nccl.version())' || true;
-          cat /opt/dtk/version 2>/dev/null || true; ldconfig -p | grep -Ei "rccl|shca" || true; } > "$RUN_DIR/attempts/0/nodes/$NODE_ID.log"
+          cat /opt/dtk/version 2>/dev/null || true; ldconfig -p | grep -Ei "rccl|shca" || true; } > "$ATTEMPT_DIR/nodes/$NODE_ID.log"
     fi
     CONTROLLER_PID=""
     if [ "$NODE_ID" = "0" ]; then

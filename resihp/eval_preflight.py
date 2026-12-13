@@ -1,6 +1,7 @@
 """Check the serialized worker inputs even when launch_dcu.sh is invoked directly."""
 
 from dataclasses import asdict
+import os
 import sys
 
 from .eval import compare, external, prepare, read, write
@@ -11,6 +12,8 @@ def validate(run, train, faults, world):
     if (run / "attempts").exists():
         raise FileExistsError("existing attempt")
     config, contract, schedule, evidence = prepare(run, True)
+    compare("checkpoint restart method", read(run / "configs/soft-spec.json")["method"] == "ckpt_restart",
+            os.environ.get("RESIHP_METHOD") == "ckpt_restart")
     compare("world size", config.world_size, int(world))
     compare("worker config", asdict(config), read(train))
     compare("physical trace", schedule, read(faults))
