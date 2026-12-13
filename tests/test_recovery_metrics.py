@@ -6,6 +6,7 @@ import pytest
 
 from resihp.eval import ROOT, main, read
 from resihp.measurements import export
+from scripts.report_recovery import report
 from test_eval_atomic import shared_inputs
 from test_eval_contract import fake_commits
 
@@ -31,9 +32,9 @@ def test_recovery_clock_and_progress(tmp_path, world):
         schedule = result["optimizer_schedule"]
         assert schedule["lr_decay_iters"] == 18 and schedule["lr_decay_steps"] == 18 * world
         assert schedule["wd_incr_steps"] == result["progress_highwater"] * world
-        assert result["detector"]["heartbeat_interval_s"] is None
-        assert result["detector"]["agent_poll_s"] == result["detector"]["controller_poll_s"] == 0.02
-        assert result["detector"]["exit_confirmations"] == 1
+        assert result["membership"]["method"] == "os_process_exit"
+        assert result["membership"]["agent_poll_s"] == result["membership"]["controller_poll_s"] == 0.02
+        assert result["membership"]["exit_confirmations"] == 1
         assert not result["gradient_sync"]["overlap_backward"]
         stage = result["stages"][-1]
         assert stage["commit_over_compute"] == 1.1
@@ -73,3 +74,20 @@ def test_incomplete_recovery_evidence(tmp_path):
     next(e for e in rows if e["event"] == "recovery_return")["sources"]["checkpoint"] = 1
     path.write_text("\n".join(map(json.dumps, rows)))
     assert export(run)["status"] == "incomplete"
+
+
+def test_matrix_report_rejects_invalid_or_mixed_data(tmp_path, capsys):
+    list(matrix(tmp_path, 32))
+    run, result = next(matrix(tmp_path, 64))
+    capsys.readouterr()
+    report(tmp_path)
+    output = capsys.readouterr().out
+    assert "合成事件" in output and "不同运行时" in output
+    assert "111.71" in output and "4/4/4/2" in output and "16→16" in output
+    path = run / "measurements/measurements.json"
+    path.write_text(json.dumps(dict(result, resihp_commit="b" * 40)))
+    with pytest.raises(ValueError, match="mixed revisions"):
+        report(tmp_path)
+    path.write_text(json.dumps(dict(result, checkpoint_save_count=1)))
+    with pytest.raises(ValueError, match="unexpected checkpoint"):
+        report(tmp_path)

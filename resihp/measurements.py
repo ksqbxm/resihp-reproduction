@@ -618,9 +618,9 @@ def export(run):
             resihp_commit=info.get("commit"), dirty=info.get("dirty"),
             initial_layer_ranges=spec["initial_layer_ranges"], memory_budget_bytes=budget,
             timing_source="rank 0 monotonic clock, controller for return_wall_s and lifecycle",
-            detector=dict(heartbeat_interval_s=None, agent_poll_s=POLL_SECONDS,
-                          controller_poll_s=POLL_SECONDS, exit_confirmations=1,
-                          store_timeout_s=DEFAULT_TIMEOUT.total_seconds()),
+            membership=dict(method="os_process_exit", agent_poll_s=POLL_SECONDS,
+                            controller_poll_s=POLL_SECONDS, exit_confirmations=1,
+                            store_timeout_s=DEFAULT_TIMEOUT.total_seconds()),
             gradient_sync=dict(accumulation="fp32", method="blocking all_reduce by logical slice",
                                overlap_backward=False),
         )

@@ -6,6 +6,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "contracts" / "8b"
 SOFT_COMMIT = "fa70f2121fca946d99a55fdbb85ef320b0060de8"
+# Keep shell diagnostic overrides from deferring group setup to the resumed step.
+RUN_ENV = {"RESIHP_GROUP_WARMUP": "1", "RESIHP_PG_DEVICE_ID": "0", "RESIHP_SKIP_CONTAINER_CHECK": "0"}
 
 
 def local_manifest(world):

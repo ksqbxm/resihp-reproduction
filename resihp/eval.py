@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .atomic_traces import REFERENCE_MTBF, WORLDS, intervals, projection_traces, published_weak_trace
 from .config import TrainConfig, _parse_failures, _parse_train
-from .eval_contract import SOFT_COMMIT, local_layout, local_manifest, schedule
+from .eval_contract import RUN_ENV, SOFT_COMMIT, local_layout, local_manifest, schedule
 from .qwen_layout import weights
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -639,6 +639,8 @@ def launch(args):
         str(args.timeout),
     ]
     environment = {**spec["env"], "TORCH_COMPILE_DISABLE": "1"}
+    if spec.get("_source"):
+        environment.update(RUN_ENV)
     env = {**os.environ, **environment}
     if atomic:
         env.pop("SOFT_REPO", None)
@@ -706,7 +708,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     gen = commands.add_parser("generate")
     gen.add_argument("--world-size", type=int, choices=WORLDS, default=128)
-    gen.add_argument("--soft-manifest", help="Legacy manifest. Omit for the bundled 32/64-card 8B contract.")
+    gen.add_argument("--soft-manifest", help="External manifest. Omit for the bundled 32/64-card 8B contract.")
     gen.add_argument("--output-dir", required=True)
     gen.add_argument("--model", choices=MODELS)
     gen.add_argument("--case")

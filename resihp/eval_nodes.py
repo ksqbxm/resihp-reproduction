@@ -23,11 +23,16 @@ def select_nodes(required_nodes=32):
                 if job.isdecimal() and int(size) >= required_nodes]
     if not eligible:
         raise ValueError(f"no RUNNING allocation with at least {required_nodes} nodes")
-    size, job, hosts = max(eligible)
-    nodes = _output(["scontrol", "show", "hostnames", hosts]).split()
-    if len(nodes) != size or len(set(nodes)) != size:
-        raise ValueError("allocation node count differs from %D")
-    return _check_idle(job, hosts, nodes, required_nodes)
+    failures = []
+    for size, job, hosts in sorted(eligible, reverse=True):
+        try:
+            nodes = _output(["scontrol", "show", "hostnames", hosts]).split()
+            if len(nodes) != size or len(set(nodes)) != size:
+                raise ValueError("allocation node count differs from %D")
+            return _check_idle(job, hosts, nodes, required_nodes)
+        except (ValueError, subprocess.SubprocessError) as exc:
+            failures.append(f"job {job}: {exc}")
+    raise ValueError("; ".join(failures))
 
 
 def requested_nodes(job, hosts, required_nodes, *, dry_run=False):

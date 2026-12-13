@@ -9,6 +9,7 @@ from dataclasses import asdict
 import torch
 
 from .control import ConsistentStop, ControlPlane
+from .eval_contract import RUN_ENV
 from .memory import common_device_runtime, estimate_memory, qwen_memory_budget
 from .observe import Events
 from .plan import build_plan, InfeasiblePlan
@@ -70,6 +71,9 @@ def train(loaded, path, device):
             check_allocator(os.environ)
             for key, value in spec["env"].items():
                 compare(f"worker {key}", value, os.environ.get(key))
+            if spec.get("_source"):
+                for key, value in RUN_ENV.items():
+                    compare(f"worker {key}", value, os.environ.get(key))
             for key, leaf in (("TRITON_CACHE_DIR", "triton"), ("TORCHINDUCTOR_CACHE_DIR", "inductor")):
                 compare(key, f"/tmp/resihp-rank-{rank}/{leaf}", os.environ.get(key))
         if device.type == "cuda":

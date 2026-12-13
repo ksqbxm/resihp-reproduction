@@ -12,6 +12,7 @@ from test_eval_atomic import shared_inputs
 @pytest.mark.parametrize("world,cases", [(32, ["no_fault", "single_gpu"]), (64, ["single_gpu"])])
 def test_standalone_dry_run(tmp_path, capsys, monkeypatch, world, cases):
     monkeypatch.delenv("SOFT_REPO", raising=False)
+    monkeypatch.setenv("RESIHP_GROUP_WARMUP", "0")
     monkeypatch.setattr("resihp.eval.published_weak_trace", lambda *_: pytest.fail("external trace"))
     spec = read(local_manifest(world)["runs"][0])
     cache, out = tmp_path / "cache", tmp_path / "output"
@@ -27,6 +28,7 @@ def test_standalone_dry_run(tmp_path, capsys, monkeypatch, world, cases):
         preview = json.loads(capsys.readouterr().out)
         assert "soft_repo" not in preview
         assert preview["environment"]["TORCH_COMPILE_DISABLE"] == "1"
+        assert preview["environment"]["RESIHP_GROUP_WARMUP"] == "1"
         assert preview["checkpoint_interval"] == 20
         train = read(run / "configs/train.json")
         assert train["initial_layer_ranges"] == [[0, 10], [10, 20], [20, 30], [30, 36]]

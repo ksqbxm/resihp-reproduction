@@ -239,6 +239,22 @@ def test_discover_allocation(monkeypatch):
         eval_nodes.select_nodes()
 
 
+def test_discovery_keeps_nodes_in_one_measured_allocation(monkeypatch):
+    def probe(argv):
+        if argv[0] == "squeue":
+            return "10 3 large\n11 2 small"
+        if argv[0] == "scontrol":
+            return "a b c" if argv[-1] == "large" else "d e"
+        if "--jobid=10" in argv:
+            return "a TRUE_IDLE\nb BUSY\nc BUSY"
+        assert "--jobid=11" in argv
+        return "d TRUE_IDLE\ne TRUE_IDLE"
+
+    monkeypatch.setattr(eval_nodes, "_output", probe)
+    job, nodes, _ = eval_nodes.select_nodes(2)
+    assert job == "11" and nodes == ["d", "e"]
+
+
 def test_atomic_explicit_allocation(tmp_path, monkeypatch):
     monkeypatch.setenv("TORCH_COMPILE_DISABLE", "0")
     run = tmp_path/"run"
