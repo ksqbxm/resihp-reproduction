@@ -1,12 +1,13 @@
 """Replay the bundled matrix with synthetic events, including invalid timing evidence."""
 
+import hashlib
 import json
 
 import pytest
 
 from resihp.eval import ROOT, main, read
 from resihp.measurements import export
-from scripts.report_recovery import report
+from scripts.report_recovery import ACCEPTED_32, measurement, report
 from test_eval_atomic import shared_inputs
 from test_eval_contract import fake_commits
 
@@ -17,7 +18,7 @@ def matrix(tmp_path, world):
     shared_inputs(shared / f"{world}g/8b", spec)
     main(["generate", "--world-size", str(world), "--shared-cache-root", str(shared),
           "--output-dir", str(out)])
-    for case in (["no_fault", "single_gpu"] if world == 32 else ["single_gpu"]):
+    for case in ("no_fault", "single_gpu"):
         run = out / f"resihp-8b-{case}-r0"
         fake_commits(run, read(run / "configs/soft-spec.json"), prepared=True)
         yield run, export(run)
@@ -38,7 +39,7 @@ def test_recovery_clock_and_progress(tmp_path, world):
         assert not result["gradient_sync"]["overlap_backward"]
         stage = result["stages"][-1]
         assert stage["commit_over_compute"] == 1.1
-        assert result["t_iter_0_s"] == (5.5 if world == 32 else None)
+        assert result["t_iter_0_s"] == 5.5
         if result["case_id"] == "no_fault":
             assert stage["window_iterations"] == [3, 4, 5]
             continue
@@ -78,16 +79,31 @@ def test_incomplete_recovery_evidence(tmp_path):
 
 def test_matrix_report_rejects_invalid_or_mixed_data(tmp_path, capsys):
     list(matrix(tmp_path, 32))
-    run, result = next(matrix(tmp_path, 64))
+    run, result = list(matrix(tmp_path, 64))[-1]
     capsys.readouterr()
     report(tmp_path)
     output = capsys.readouterr().out
     assert "合成事件" in output and "不同运行时" in output
     assert "111.71" in output and "4/4/4/2" in output and "16→16" in output
+    assert "| 无故障稳态 | 5.5000 | 5.5000 | 2.10 |" in output
     path = run / "measurements/measurements.json"
     path.write_text(json.dumps(dict(result, resihp_commit="b" * 40)))
     with pytest.raises(ValueError, match="mixed revisions"):
         report(tmp_path)
     path.write_text(json.dumps(dict(result, checkpoint_save_count=1)))
     with pytest.raises(ValueError, match="unexpected checkpoint"):
+        report(tmp_path)
+
+
+def test_report_keeps_reviewed_32_revision_only_for_exact_files(tmp_path, monkeypatch, capsys):
+    list(matrix(tmp_path, 32))
+    list(matrix(tmp_path, 64))
+    for case in ("no_fault", "single_gpu"):
+        path = measurement(tmp_path, 32, case)
+        path.write_text(json.dumps(dict(read(path), resihp_commit="a" * 40)), encoding="utf-8")
+        monkeypatch.setitem(ACCEPTED_32, case, hashlib.sha256(path.read_bytes()).hexdigest())
+    report(tmp_path)
+    assert "32 卡 `" + "a" * 40 + "`，64 卡" in capsys.readouterr().out
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="mixed revisions"):
         report(tmp_path)

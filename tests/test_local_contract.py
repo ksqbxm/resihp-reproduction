@@ -19,6 +19,7 @@ from resihp.eval_contract import local_layout, local_manifest, schedule
 @pytest.mark.parametrize("world,case,lr_steps,wd_steps,workload_id", [
     (32, "no_fault", 576, 160, "5f52f34a3db7cc5ef4fe02fc4fce74dc8e95914e3e0a213e277762514d468540"),
     (32, "single_gpu", 576, 224, "a1eca50788b53237a9953c06012b1f222e109593152c16be76f0a50bddf2068d"),
+    (64, "no_fault", 1152, 320, "47e4f205e794ea01a31f57bd95cba4f4e8236f658e957761ad1dfe2eec960633"),
     (64, "single_gpu", 1152, 448, "d06a44af51b57d7137aecad0589c3d87aa5b339920e7e4b4165bf6ef65efac62"),
 ])
 def test_frozen_contract(monkeypatch, world, case, lr_steps, wd_steps, workload_id):
@@ -57,7 +58,7 @@ def test_out_of_scope_or_modified_spec():
         local_manifest(128)
     spec = read(local_manifest(64)["runs"][0])
     with pytest.raises(ValueError, match="local 8b contract"):
-        local_layout(dict(spec, case_id="no_fault"))
+        local_layout(dict(spec, case_id="single_gpu"))
     spec["contract"]["lr_decay_iters"] = 576
     with pytest.raises(ValueError, match="local 8b contract"):
         local_layout(spec)

@@ -18,7 +18,7 @@ def local_manifest(world):
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("soft_commit") != SOFT_COMMIT:
         raise ValueError("unexpected SOFT contract revision")
-    names = ["no_fault.json", "single_gpu.json"] if world == 32 else ["single_gpu.json"]
+    names = ["no_fault.json", "single_gpu.json"]
     if manifest["world_size"] != world or manifest["runs"] != names:
         raise ValueError("unexpected local 8b matrix")
     manifest["runs"] = [str(directory / name) for name in names]

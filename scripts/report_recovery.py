@@ -1,12 +1,25 @@
-"""Print a Markdown handoff from the three verified runs without changing their files."""
+"""Print a Markdown handoff from the four verified runs without changing their files."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
 
+# Only these two unchanged measurements from 8a7397d have been reviewed for
+# reuse alongside a later 64-card run. Keep the original recorded revisions.
+ACCEPTED_32 = {
+    "no_fault": "ddb2c6c2dc9801f35213c2650fbf204af246751655a9def3fc987b673010c2a3",
+    "single_gpu": "791f56db2507ede539b30bb1f27261fe3add8ca5a0a77c8fa4c8e97ab1acb2e7",
+}
+
+
+def measurement(root, world, case):
+    return root / f"{world}g/resihp-8b-{case}-r0/measurements/measurements.json"
+
+
 def load(root, world, case):
-    path = root / f"{world}g/resihp-8b-{case}-r0/measurements/measurements.json"
+    path = measurement(root, world, case)
     result = json.loads(path.read_text(encoding="utf-8"))
     window = [3, 4, 5] if case == "no_fault" else [5, 6, 7]
     if (result["status"] != "ok" or result["world_size"] != world or result["case_id"] != case
@@ -23,27 +36,36 @@ def load(root, world, case):
 
 
 def report(root):
-    base = load(root, 32, "no_fault")
+    base, base64 = [load(root, world, "no_fault") for world in (32, 64)]
     faults = [load(root, world, "single_gpu") for world in (32, 64)]
-    runs = [base, *faults]
+    runs = [base, base64, *faults]
     synthetic = [bool(r["launch_status"].get("synthetic")) for r in runs]
     if any(synthetic) and not all(synthetic):
         raise ValueError("mixed synthetic and cluster records")
     if any(r["dirty"] for r in runs) and not all(synthetic):
         raise ValueError("dirty cluster checkout")
-    if len({(r["resihp_commit"], r["soft_commit"]) for r in runs}) != 1:
+    if len({r["soft_commit"] for r in runs}) != 1 or any(
+        normal["resihp_commit"] != fault["resihp_commit"]
+        for normal, fault in zip((base, base64), faults)
+    ):
+        raise ValueError("mixed revisions")
+    if base["resihp_commit"] != base64["resihp_commit"] and not all(
+        hashlib.sha256(measurement(root, 32, case).read_bytes()).hexdigest() == expected
+        for case, expected in ACCEPTED_32.items()
+    ):
         raise ValueError("mixed revisions")
     if all(synthetic):
         print("**合成事件，仅用于测试，不能作为集群结果。**\n")
-    print(f"ResiHP `{base['resihp_commit']}`，SOFT 合同 `{base['soft_commit']}`。")
-    print("\n各项耗时以秒计。三项实验写 checkpoint 均为 0 次，两项单卡恢复读 checkpoint 均为 0 次。")
-    normal = base["stages"][0]
+    print(f"ResiHP 32 卡 `{base['resihp_commit']}`，64 卡 `{base64['resihp_commit']}`，"
+          f"SOFT 合同 `{base['soft_commit']}`。")
+    print("\n各项耗时以秒计。四项实验写 checkpoint 均为 0 次，两项单卡恢复读 checkpoint 均为 0 次。")
+    normal, normal64 = base["stages"][0], base64["stages"][0]
     first, second = [r["recoveries"][0] for r in faults]
     print("\n| 指标 | ResiHP 32 卡 | ResiHP 64 卡 | Megatron ckpt 32 卡（不同运行时） |")
     print("|---|---:|---:|---:|")
     for label, key in (("无故障提交", "commit_interval_s"), ("纯计算", "compute_only_s"),
                        ("无故障稳态", "t_s"), ("提交 / 计算", "commit_over_compute")):
-        print(f"| {label} | {normal[key]:.4f} | — | {'2.10' if key == 't_s' else '—'} |")
+        print(f"| {label} | {normal[key]:.4f} | {normal64[key]:.4f} | {'2.10' if key == 't_s' else '—'} |")
     for key, historical in (
         ("return_wall_s", "111.71（重启恢复墙钟）"), ("wall_s", "—"), ("net_s", "—"),
         ("detection_s", "—"), ("decision_s", "—"), ("comm_abort_s", "—"), ("comm_init_s", "—"),

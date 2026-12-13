@@ -1,6 +1,7 @@
-"""Validate and launch the three bundled 8B runs or one specified case."""
+"""Launch the four bundled 8B runs, one case, or the ordered 64-card pair."""
 
 import argparse
+from contextlib import nullcontext
 from functools import partial
 import getpass
 import json
@@ -21,8 +22,10 @@ from resihp.eval import digest, prepare
 from resihp.sample_cache import file_hash
 
 
-MATRIX = {32: ("no_fault", "single_gpu"), 64: ("single_gpu",)}
-CASES = {"nofault32": (32, "no_fault"), "single32": (32, "single_gpu"), "single64": (64, "single_gpu")}
+MATRIX = {32: ("no_fault", "single_gpu"), 64: ("no_fault", "single_gpu")}
+CASES = {"nofault32": (32, "no_fault"), "single32": (32, "single_gpu"),
+         "nofault64": (64, "no_fault"), "single64": (64, "single_gpu")}
+PAIR = "nofault64,single64"
 # ws4-20261211-v2 shared_cache, input hashes + first eight samples + effective model.
 CACHE_SIGNATURES = {
     32: "13677d9a376910255654dfa1068060e72dfc289320d91f612f2dbc58bcd4ced6",
@@ -89,18 +92,21 @@ def allocation(job, hosts, count):
     return ["--jobid", job, "--nodelist", ",".join(nodes)]
 
 
-def archive(out, name, ok):
+def archive(out, name, ok, log_path):
     def include(item):
         leaf = Path(item.name).name
         if item.issym() or leaf.startswith(("checkpoints", "tmp-")) or "authkey" in leaf:
             return None
         return item
 
+    world, case = CASES[name]
+    directory = out / f"{world}g"
     path = out / (name + (".tar.gz" if ok else "-FAILED.tar.gz"))
     with tarfile.open(path, "x:gz") as tar:
-        for item in (out / "launcher.log", out / f"{CASES[name][0]}g"):
+        tar.add(log_path, arcname=log_path.name, filter=include)
+        for item in (directory / "manifest.json", directory / f"resihp-8b-{case}-r0"):
             if item.exists():
-                tar.add(item, arcname=item.name, filter=include)
+                tar.add(item, arcname=item.relative_to(out).as_posix(), filter=include)
     checksum = file_hash(path)
     with Path(str(path) + ".sha256").open("x", encoding="utf-8") as fp:
         print(f"{checksum}  {path.name}", file=fp)
@@ -113,16 +119,14 @@ def main(argv=None):
     parser.add_argument("--output-root", type=Path, required=True, help="new directory outside this checkout")
     parser.add_argument("--expected-commit", required=True, help="full ResiHP Git SHA")
     parser.add_argument("--dry-run", action="store_true", help="generate and verify offline only")
-    parser.add_argument("--only", choices=[*CASES, "nofault64"], help="one case (nofault64 reserved)")
-    parser.add_argument("--jobid", help="your RUNNING Slurm job for a single case")
-    parser.add_argument("--nodes", help="exact Slurm hostlist for a single case (4 or 8 nodes)")
+    parser.add_argument("--only", choices=[*CASES, PAIR], help="one case or nofault64,single64 in that order")
+    parser.add_argument("--jobid", help="your RUNNING Slurm job for --only")
+    parser.add_argument("--nodes", help="exact Slurm hostlist for --only (4 or 8 nodes)")
     args = parser.parse_args(argv)
-    if args.only == "nofault64":
-        parser.error("nofault64 is reserved and has no bundled workload")
     if not args.only and (args.jobid or args.nodes):
         parser.error("--jobid and --nodes are only available with --only")
     if args.only and not args.dry_run and not (args.jobid and args.jobid.isdecimal() and args.nodes):
-        parser.error("single-case submission requires --jobid and --nodes")
+        parser.error("submission with --only requires --jobid and --nodes")
     expected = args.expected_commit.lower()
     if not re.fullmatch("[0-9a-f]{40}", expected):
         parser.error("--expected-commit must be a full 40-character SHA")
@@ -131,43 +135,16 @@ def main(argv=None):
         parser.error("--output-root must be a new directory outside the repository")
     check_checkout(expected)
     out.mkdir(parents=True, mode=0o700 if args.only else 0o777)
-    if args.dry_run or not args.only:
-        return execute(args, out, expected)
-
-    ok = False
-    try:
-        print("Login PID", os.getpid(), flush=True)
-        print("Launcher log", out / "launcher.log", flush=True)
-        with (out / "launcher.log").open("x", encoding="utf-8") as log:
-            try:
-                if shutil.disk_usage(out).free < 200 * 10**9:
-                    raise SystemExit("need at least 200 GB free")
-                execute(args, out, expected, log)
-                check_checkout(expected)
-                ok = True
-            except (Exception, SystemExit, KeyboardInterrupt) as exc:
-                print("FAILED", repr(exc), file=log)
-                raise
-    finally:
-        archive(out, args.only, ok)
-
-
-def execute(args, out, expected, log=None):
-    launch = partial(evaluate, log=log) if log else evaluate
-    matrix, case_args = MATRIX, []
     if args.only:
-        world, case = CASES[args.only]
-        require_cache(args.shared_cache_root.resolve() / f"{world}g/8b")
-        matrix, case_args = {world: (case,)}, ["--case", case]
+        return selected(args, out, expected)
+
     runs = []
-    for world, cases in matrix.items():
+    for world, cases in MATRIX.items():
         directory = out / f"{world}g"
-        launch("generate", "--model", "8b", "--world-size", str(world),
-               "--shared-cache-root", str(args.shared_cache_root.resolve()), "--output-dir", str(directory),
-               *case_args)
+        generate(evaluate, args, directory, world)
         runs.extend(directory / f"resihp-8b-{case}-r0" for case in cases)
     for run in runs:
-        launch("run", "--run-dir", str(run), "--dry-run")
+        evaluate("run", "--run-dir", str(run), "--dry-run")
     if args.dry_run:
         return
 
@@ -175,21 +152,69 @@ def execute(args, out, expected, log=None):
         if index:
             time.sleep(15)
         check_checkout(expected)
-        selection = []
-        if args.only:
-            config, _, _, evidence = prepare(run, True)
-            signature = digest({k: evidence[k] for k in ("input_sha256", "sample_anchors", "effective_model")})
-            if (signature != CACHE_SIGNATURES[world] or config.lr_decay_iters != 18
-                    or config.checkpoint_interval != 20):
-                raise SystemExit(f"wrong cache signature or schedule for {world}g: {signature}")
-            selection = allocation(args.jobid, args.nodes, world // 8)
-            print("Cache verified", args.only, signature, *selection, file=log, flush=True)
-        launch("run", "--run-dir", str(run), *selection)
-        path = run / "measurements/measurements.json"
-        result = json.loads(path.read_text(encoding="utf-8"))
-        if (result.get("status") != "ok" or result.get("resihp_commit") != expected
-                or result.get("dirty") is not False):
-            raise SystemExit(f"invalid measurement status or checkout identity in {path}")
+        submit(evaluate, run, expected)
+
+
+def generate(launch, args, directory, world, case=None):
+    launch("generate", "--model", "8b", "--world-size", str(world),
+           "--shared-cache-root", str(args.shared_cache_root.resolve()), "--output-dir", str(directory),
+           *(["--case", case] if case else []))
+
+
+def submit(launch, run, expected, selection=()):
+    launch("run", "--run-dir", str(run), *selection)
+    path = run / "measurements/measurements.json"
+    result = json.loads(path.read_text(encoding="utf-8"))
+    if (result.get("status") != "ok" or result.get("resihp_commit") != expected
+            or result.get("dirty") is not False):
+        raise SystemExit(f"invalid measurement status or checkout identity in {path}")
+
+
+def selected(args, out, expected):
+    paired = args.only == PAIR
+    previous = None
+    if not args.dry_run:
+        print("Login PID", os.getpid(), flush=True)
+    for index, name in enumerate(args.only.split(",")):
+        world, case = CASES[name]
+        directory = out / f"{world}g"
+        run = directory / f"resihp-8b-{case}-r0"
+        log_path = out / (f"{name}.launcher.log" if paired else "launcher.log")
+        if not args.dry_run:
+            if index:
+                time.sleep(15)
+            print("Launcher log", log_path, flush=True)
+        with nullcontext() if args.dry_run else log_path.open("x", encoding="utf-8") as log:
+            launch = partial(evaluate, log=log) if log else evaluate
+            try:
+                if not args.dry_run and shutil.disk_usage(out).free < 200 * 10**9:
+                    raise SystemExit("need at least 200 GB free")
+                require_cache(args.shared_cache_root.resolve() / f"{world}g/8b")
+                # Generate siblings once so single_gpu sees its verified no_fault baseline.
+                if not index:
+                    generate(launch, args, directory, world, None if paired else case)
+                launch("run", "--run-dir", str(run), "--dry-run")
+                if args.dry_run:
+                    continue
+                check_checkout(expected)
+                config, _, _, evidence = prepare(run, True)
+                signature = digest({k: evidence[k] for k in ("input_sha256", "sample_anchors", "effective_model")})
+                if (signature != CACHE_SIGNATURES[world] or config.lr_decay_iters != 18
+                        or config.checkpoint_interval != 20):
+                    raise SystemExit(f"wrong cache signature or schedule for {world}g: {signature}")
+                selection = allocation(args.jobid, args.nodes, world // 8)
+                if index and selection != previous:
+                    raise SystemExit("selected nodes changed between 64-card cases")
+                previous = selection
+                print("Cache verified", name, signature, *selection, file=log, flush=True)
+                submit(launch, run, expected, selection)
+                check_checkout(expected)
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
+                if log:
+                    print("FAILED", repr(exc), file=log, flush=True)
+                    archive(out, name, False, log_path)
+                raise
+        archive(out, name, True, log_path)
 
 
 if __name__ == "__main__":

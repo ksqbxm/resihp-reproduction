@@ -5,6 +5,7 @@
   "mode": "atomic256",
   "world_size": 64,
   "runs": [
+    "no_fault.json",
     "single_gpu.json"
   ],
   "weak_scaling_trace": [

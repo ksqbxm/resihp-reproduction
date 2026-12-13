@@ -2115,3 +2115,110 @@ Windows CPU 环境下，启动、清理、单项矩阵、测量及控制面回�
 8 进程 Gloo 测试完成两次真实进程故障。另起进程令 controller 在首个边界超时，随即以新目录启动
 controller 和 agent，单 rank CPU/Gloo 完成两步并以 0 退出，主机重绑探测成功，释放回执与端点文件逐字节相同。
 Slurm、容器、DCU 和共享文件系统仍需由集群补跑验证。
+
+## 2026-12-13 · 正式四项矩阵与 32 卡结果复核
+
+**`nofault32`、`single32` 在 `8a7397d` 上的结果作为正式结果继续有效。** 不重跑这两项。
+本节取代前文关于 64 卡仅跑故障项、预留 `nofault64` 和不同版本不能合表的安排。
+原始数据仍标注实跑版本 `8a7397d1583abcb722267670c6ec9b43b4e4b0aa`。
+
+### 版本边界和原始证据
+
+从 `8a7397d` 到 `52f868be95d775ba2cedfa4b5a39bd67795e99fc` 仅一个提交。
+`git diff --name-status 8a7397d..52f868b` 的全部 13 个文件如下。
+
+| 状态 | 文件 | 实际变更 |
+|---|---|---|
+| M | `docs/PROGRESS.md` | 集群结果、逐组耗时和端口修复说明 |
+| M | `docs/QWEN3_E2E.md` | 单项启动与交接 |
+| M | `resihp/cluster.py` | controller 发布端口、agent 读取地址、退出时回收子进程 |
+| M | `resihp/eval.py` | 启动端口默认值和登录端停止信号处理 |
+| M | `resihp/launch.py` | 单机启动器清理已启动的进程并释放 store |
+| M | `resihp/membership.py` | TCPStore 绑定与关闭、异常退出时跳过未注册进程 |
+| A | `resihp/rendezvous.py` | 端点发布、读取和释放检查 |
+| M | `scripts/launch_dcu.sh` | 启动隔离、容器与 step 退出检查 |
+| M | `scripts/run_recovery_matrix.py` | 单项选择、缓存与作业预检、归档 |
+| A | `tests/test_child_cleanup.py` | 子进程退出测试 |
+| M | `tests/test_eval_atomic.py` | 脚本和清理回执测试 |
+| M | `tests/test_run_recovery_matrix.py` | 单项运行与归档测试 |
+| A | `tests/test_store_restart.py` | TCPStore 隔离、退出和即时重启测试 |
+
+复核到函数级。控制面改动集中在启动、退出及异常清理。故障注入、正常成员轮询与判定、
+训练及优化器、重切与恢复、GPU 状态迁移、采样与计时边界、测量导出和两份 32 卡合同均未改变。
+新端点发布位于 `controller_start` 之后，可能影响初始化、端到端 elapsed 和生命周期 ETTR。
+保留原值，不推断两个版本启动耗时相同。释放复查位于退出码记录之后。
+
+再次核对两个归档的 SHA-256、干净提交、SOFT 合同和训练配置。12 次提交的样本均通过校验。
+两包逐进程原始事件各 452、884 条，与导出事件一致。重算稳态为 2.838959、3.419015 s/步，
+故障返回、wall、net 分别为 15.678766、19.312739、15.893724 s，与原报告一致。
+[四项汇总](../scripts/report_recovery.py)保留各规模提交号，要求同一规模的两个场景同版本、四项 SOFT 来源一致。
+跨版本汇总仅接受下面两份原始 `measurements.json`，按文件字节核对，摘要与外层压缩包的 SHA-256 分开管理。
+
+| 场景 | 原始 measurements.json 的 SHA-256 |
+|---|---|
+| nofault32 | `ddb2c6c2dc9801f35213c2650fbf204af246751655a9def3fc987b673010c2a3` |
+| single32 | `791f56db2507ede539b30bb1f27261fe3add8ca5a0a77c8fa4c8e97ab1acb2e7` |
+
+### GPU 状态迁移分包审计
+
+本轮只报告。按正式 8B 配置、36 GiB 规划预算、第 2 步提交后 rank 13 故障，
+用 [流量测试](../tests/test_qwen_transfer.py) 的 `build_plan`、`rank_work` 和 `packets` 枚举完整收发计划，
+并用 meta 张量回放 `restore` 到 `_exchange` 的调用。字节数为 PyTorch P2P 的有效载荷，
+不含协议头、建组、训练通信、本地复制和磁盘。32 卡由实跑布局复算，64 卡为离线推演，均未做网卡抓包。
+
+| 恢复场景 | 最大单条消息 | 单 rank 单次 batch_isend_irecv 收发合计最大值 | 单向消息数 | 单向载荷总字节 |
+|---|---:|---:|---:|---:|
+| single32 | 33,554,432 B（32 MiB） | 33,554,432 B（32 MiB） | 938 | 30,331,728,896 |
+| single64 | 33,554,432 B（32 MiB） | 33,554,432 B（32 MiB） | 938 | 30,331,728,896 |
+
+每个场景有 26 个有向 rank 对，8,904 个远端状态字段，628 个满包，最小包 118,272 B。
+每包对应发送端、接收端各一次调用，共 1,876 次端点调用，流量只计发送端一次。
+64 卡多出的 rank 32–63 在这次故障计划中没有远端状态收发。
+
+1. [逻辑切片](../resihp/qwen_layout.py)沿 TP 轴按兼容分区切片，本模型分片权重每片至多 2²⁰ 个元素。
+   无 TP 轴的归一化向量整段保留。每片依次列出 BF16 参数、FP32 主权重、Adam 一阶矩和二阶矩。
+2. [分包器](../resihp/qwen_transfer.py)按供体、目标分别维护有序字段列表。整字段贪心装包，
+   加入下一字段会超过 `PACKET_BYTES = 32 << 20` 时先发出当前包，恰好相等允许装满。
+   字段本身超限直接报错。不同逻辑片可共用一个包，同一逻辑片的四个字段可以跨包。
+3. [设备传输](../resihp/qwen_state.py)按有序 rank 对和包序复用 GPU uint8 缓冲区。
+   每次 `batch_isend_irecv([op])` 只有一个 `isend` 或 `irecv`，等待请求后再复用缓冲区，
+   因此单 rank 单次调用的收发总量与单包相同。合同中的 `NU_RECOVERY_WAVE_MB=64` 不控制这里的分包。
+   例如 rank 4 → 0 的第 4 包来自 `layers.10.attn.out_proj.weight` 的 4096 × 256 切片，
+   含 2 个 BF16 字段和 7 个 FP32 字段，共 2 × 2 MiB + 7 × 4 MiB = 32 MiB。
+
+**异常处理约定**　正式运行中如遇 P2P 卡住或超时，立即停止本次 step，保留日志、端点及失败包并报告。
+之后再实现单一 64 MiB（67,108,864 B）上限，约束每个 rank 每次 P2P 调用中全部发送和接收的字节之和，
+不按方向、消息或 peer 各给一份限额。本轮没有修改分包或传输代码，也没有新增超时阈值。
+
+### 64 卡补跑与配置确认
+
+- 四系统统一矩阵加入 64 卡 8B `no_fault`。ResiHP 按 SOFT
+  `fa70f2121fca946d99a55fdbb85ef320b0060de8` 的 `config.generate` 重新生成并逐字段核对四份规格和两档布局。
+  原三份规格未变。新增 [64 卡无故障合同](../contracts/8b/64g/no_fault.json) 的
+  `workload_id` 为 `47e4f205e794ea01a31f57bd95cba4f4e8236f658e957761ad1dfe2eec960633`。
+  TP/PP/DP 为 4/4/4，GBS 64，无注入，5 次更新，稳态第 3–5 步。LR 按 18 次更新余弦衰减，
+  无 warmup，WD 恒为 0.01。对应调度器 LR/WD 样本数为 1152/320，故障项为 1152/448。
+- 本次使用 `--only nofault64,single64`。同一分配、同一批 8 个节点，先归档无故障项，等待 15 秒，
+  重新验签、检查分配和空闲情况后再跑故障项。两项分别归档和校验。详见[运行说明](QWEN3_E2E.md)。
+  两项新实测均待实验负责人执行。
+- 四系统正式对比采用 **DP 梯度同步不与反向重叠**。ResiHP 反向时本地累加 FP32 梯度，
+  反向完成后 [QwenUpdate.step](../resihp/qwen.py) 按逻辑分片执行阻塞 `all_reduce`。
+  两份 32 卡实测的 `gradient_sync.overlap_backward=false`。SOFT 的旧规格来源 `fa70f21`
+  当时在运行时默认开启重叠，后续 `268371c` 的正式入口明确关闭并核验该选项。
+  此处区分冻结工作负载来源与正式同步设置，ResiHP 无需调整。
+- 显存预算沿用 **36 GiB（38,654,705,664 B）**。SOFT `fa70f21` 的 `config.py` 设置
+  `NU_PREALLOC_VRAM_GB=36`，`nonuniform_recovery_engine._recovery_hbm_bytes_per_gpu` 取物理容量
+  70% 与 36 GiB 的较小值。ResiHP 的 [预算函数](../resihp/memory.py)用各卡最小实测容量对齐。
+  两次 32 卡运行的物理容量均为 68,702,699,520 B，预算均命中上限，没有重复扣除预分配容量。
+
+### 跨系统同步范围和验证
+
+本次只改 ResiHP。SOFT 的 `atomic_case` 已包含 64 卡两种 8B 场景。只读检查时 Chameleon
+`35e716e` 的 `src/chameleon/eval_config.py` 和 `scripts/recovery_matrix.py` 仍只列 64 卡故障项，
+需同步增加无故障规格、选择入口和汇总列。复用本启动器的同运行时 ckpt 也应按四项矩阵核对。
+四系统对齐时统一检查无故障第 3–5 步窗口、关闭梯度重叠和 36 GiB 预算，分别保留实际版本。
+
+本地运行 `test_local_contract.py`、`test_standalone.py`、`test_recovery_metrics.py`、
+`test_run_recovery_matrix.py` 和 `test_qwen_transfer.py` 共 50 项通过。
+另用 Draft 2020-12 校验全部四份 v4 spec，并用原始 32 卡包核对汇总脚本中的两份文件摘要与场景检查。
+双项顺序、间隔和归档在本地模拟，未提交 Slurm step。

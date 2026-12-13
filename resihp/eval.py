@@ -398,7 +398,6 @@ def generate(args):
                     ("no_fault", "single_gpu", "same_node_double", "cross_node_double", "node_failure", "continuous4")
                     if (model == "14b" or case in ("no_fault", "single_gpu"))
                     and (args.world_size == 256 or model == "8b")
-                    and not (standalone and args.world_size == 64 and case == "no_fault")
                     and (not args.model or model == args.model) and (not args.case or case == args.case)]
         compare("atomic matrix", sorted(expected), sorted((s["model_name"], s["case_id"]) for _, s in selected))
         reference = next((s for _, s in selected if s["model_name"] == "8b"), None)
