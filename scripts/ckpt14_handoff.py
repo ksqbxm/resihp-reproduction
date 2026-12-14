@@ -70,7 +70,7 @@ def main(stage, soft_t0_s=None):
         if stage == "pack":
             from scripts.validate_ckpt_components import verify
 
-            check_disk()
+            check_disk(stage)
             check_routes(read(measurement(root, "m5")), sha)
             verify(root, publish=True)
             print(json.dumps(verify(root)))

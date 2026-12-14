@@ -63,8 +63,8 @@ def events_for(c, spec, generation, data, clock):
         start = now + 1
         now += SECOND * (10 if i-initial <= 3 else 4)
         if save:
-            emit(0, "disk_space", iteration=i, df_h="mock", available_bytes=500*SECOND,
-                 required_bytes=TENSORS+15934464, remaining_bytes=500*SECOND-TENSORS-15934464,
+            emit(0, "disk_space", iteration=i, df_h="mock", available_bytes=406_863_985_664,
+                 minimum_free_bytes=406_863_985_664, required_bytes=TENSORS+15934464, remaining_bytes=200*SECOND,
                  tensor_bytes=TENSORS)
             if i < 6:
                 emit(0, "checkpoint_cleanup", step=i, start_ns=now, end_ns=now+1,
@@ -127,7 +127,7 @@ def measured(root, stage, shared, monkeypatch, commit=SHA):
     export(run)
 
 
-def test_full_component_packet_and_corruption(tmp_path, monkeypatch):
+def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
     from scripts import ckpt14_handoff as cli
 
     shared = cache(tmp_path/"cache")
@@ -135,16 +135,19 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch):
     write(component_run.measurement(root, "m5"), dict(stage="m5", commit=SHA, **cc.routes()))
     for stage in cc.STAGES:
         measured(root, stage, shared, monkeypatch)
+    output = capsys.readouterr().out
+    for i in (4, 5, 6):
+        assert f"[m2 step={i}] minimum_free_bytes=406863985664 available_bytes=406863985664" in output
     monkeypatch.setattr(cli, "RUNS", tmp_path)
     monkeypatch.setattr(cli, "PIN", file_hash(shared / "cache.json"))
     monkeypatch.setenv("CK14_ROOT", root.name)
     monkeypatch.setenv("CK14_SHA", SHA)
     monkeypatch.setattr(cli, "verify_checkout", lambda sha: None)
     calls = []
-    monkeypatch.setattr(cli, "check_disk", lambda: calls.append("df"))
+    monkeypatch.setattr(cli, "check_disk", lambda stage: calls.append(stage))
     monkeypatch.setattr(cli.subprocess, "run", lambda argv, **kw: calls.append(argv[0]))
     assert cli.main("pack")["status"] == "pending"
-    assert calls == ["df", "sha256sum"]
+    assert calls == ["pack", "sha256sum"]
     assert (root/"ckpt_components.tar.gz.sha256").read_text().split()[0] == file_hash(root/"ckpt_components.tar.gz")
     proof = verify(root)
     assert proof["status"] == "ok" and proof["events"] == 114

@@ -26,7 +26,7 @@ def test_14b_space_gate(monkeypatch):
     c = TrainConfig(5120, 40, 40, 1024, 1, 1234, 4, 8, 8, 20, ffn=17408, groups=8, kv=128,
                     vocab=152576, dtype="bfloat16")
     assert ckpt_io.checkpoint_size(c) == (206_848_051_200, 206_863_985_664)
-    available = 410_000_000_000
+    available = 406_863_985_664
     calls = []
 
     def df(cmd, **kwargs):
@@ -35,12 +35,38 @@ def test_14b_space_gate(monkeypatch):
         return "Disk report" if cmd[1] == "-h" else f"Avail\n{available}"
 
     monkeypatch.setattr(subprocess, "check_output", df)
-    info = ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.COMPONENT_MIN_FREE)
-    assert info["remaining_bytes"] == 203_136_014_336
+    info = ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.M2_MIN_FREE)
+    assert info["minimum_free_bytes"] == available
+    assert info["remaining_bytes"] == 200_000_000_000
     available -= 1
     with pytest.raises(OSError, match="shortfall=1 bytes"):
-        ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.COMPONENT_MIN_FREE)
+        ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.M2_MIN_FREE)
     assert calls == ["-h", "-B1", "-h", "-B1"]
+
+
+@pytest.mark.parametrize("stage,minimum", [
+    ("m5", 410_000_000_000), ("m1", 410_000_000_000), ("m2", 406_863_985_664),
+    *((s, 200_000_000_000) for s in ("m3a", "m3b", "m4dp4", "m4dp2", "m4dp1", "pack")),
+])
+def test_stage_disk_thresholds(stage, minimum, monkeypatch, capsys):
+    from resihp.component_run import check_disk
+
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd[1]))
+
+    def df(cmd, **kwargs):
+        calls.append(cmd[1])
+        return f"Avail\n{free}"
+
+    monkeypatch.setattr(subprocess, "check_output", df)
+    free = minimum
+    check_disk(stage)
+    free -= 1
+    with pytest.raises(OSError, match="shortfall=1 bytes"):
+        check_disk(stage)
+    assert calls == ["-h", "-B1", "-h", "-B1"]
+    assert capsys.readouterr().out.splitlines() == [
+        f"[{stage}] minimum_free_bytes={minimum} available_bytes={n}" for n in (minimum, minimum-1)]
 
 
 @pytest.mark.parametrize("cursor", [768, 6144])
@@ -96,7 +122,12 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
     c = _model(workspace)
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("RESIHP_METHOD", "ckpt_restart")
-    monkeypatch.setattr(ckpt_io, "check_space", lambda c, minimum_free_bytes: dict(limit=minimum_free_bytes))
+    def check_rotated(c, minimum_free_bytes):
+        assert minimum_free_bytes == 406_863_985_664
+        assert not list((workspace / "checkpoints").glob("iter_*"))
+        return dict(minimum_free_bytes=minimum_free_bytes, available_bytes=minimum_free_bytes)
+
+    monkeypatch.setattr(ckpt_io, "check_space", check_rotated)
     marks = []
     monkeypatch.setattr(component_clock, "mark", lambda log, key, *args: marks.append(key))
 
@@ -123,6 +154,7 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
         return events
 
     saved = launch("m2", 0, 6)
+    assert [e["iteration"] for e in saved["disk_space"]] == [4, 5, 6]
     assert [e["step"] for e in saved["checkpoint_save"]] == [4, 5, 6]
     assert [e["step"] for e in saved["checkpoint_cleanup"]] == [4, 5]
     meta = dict(saves=[dict(ranks=saved["checkpoint_save"][-1:])], steps=saved["commit"])

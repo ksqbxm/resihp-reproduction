@@ -30,13 +30,16 @@ def measurement(root, stage):
     return root / stage / "measurements/measurements.json"
 
 
-def check_disk():
+def check_disk(stage):
+    minimum = {"m5": 410_000_000_000, "m1": 410_000_000_000,
+               "m2": ckpt_io.M2_MIN_FREE}.get(stage, ckpt_io.RESERVE_BYTES)
     home = ckpt_io.HOME
     subprocess.run(["df", "-h", home], check=True, stdin=subprocess.DEVNULL)
     free = int(subprocess.check_output(["df", "-B1", "--output=avail", home],
                                        stdin=subprocess.DEVNULL, text=True).splitlines()[-1])
-    if free < ckpt_io.COMPONENT_MIN_FREE:
-        raise OSError(f"insufficient free space: {free} bytes, need {ckpt_io.COMPONENT_MIN_FREE}")
+    print(f"[{stage}] minimum_free_bytes={minimum} available_bytes={free}", flush=True)
+    if free < minimum:
+        raise OSError(f"{stage} insufficient free space: shortfall={minimum-free} bytes")
 
 
 def previous(root, name, sha, config_id):
@@ -125,7 +128,7 @@ def run_stage(root, stage, args):
     sha = args.expected_commit
     verify_checkout(sha)
     if not args.dry_run:
-        check_disk()
+        check_disk(stage)
     if stage == "m5":
         data = component_contract.routes()
         if not args.dry_run:
@@ -145,7 +148,9 @@ def run_stage(root, stage, args):
     write(run / "configs/train.json", asdict(c))
     write(run / "configs/faults.json", faults)
     if stage == "m2":
-        print(ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.COMPONENT_MIN_FREE), flush=True)
+        space = ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.M2_MIN_FREE)
+        print(f"[m2 prelaunch] minimum_free_bytes={space['minimum_free_bytes']} "
+              f"available_bytes={space['available_bytes']}", flush=True)
     # The gap applies to independent trials only, never between restart attempts.
     last = max((p.stat().st_mtime for p in root.glob("*/status.json")), default=0)
     if last:

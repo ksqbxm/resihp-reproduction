@@ -5,7 +5,7 @@ import re
 from statistics import mean, median, pstdev
 
 from . import component_contract as cc
-from .ckpt_io import COMPONENT_MIN_FREE, RESERVE_BYTES
+from .ckpt_io import M2_CHECKPOINT_BYTES, M2_MIN_FREE, RESERVE_BYTES
 from .ckpt_measurements import io_summary
 from .component_clock import PHASES
 from .component_layout import layout_fields
@@ -131,8 +131,8 @@ def saves(raw):
     attempt = raw["attempts"][0]
     results = []
     for step, space in zip(expected, store["disk"]):
-        require(space["available_bytes"] >= COMPONENT_MIN_FREE and space["df_h"]
-                and space["required_bytes"] == 206_863_985_664
+        require(space["available_bytes"] >= M2_MIN_FREE and space["df_h"]
+                and space["required_bytes"] == M2_CHECKPOINT_BYTES
                 and space["available_bytes"] - space["required_bytes"] == space["remaining_bytes"]
                 and space["remaining_bytes"] >= RESERVE_BYTES, "disk reserve violated")
         group = [e for e in store["saves"] if e["step"] == step]
@@ -277,6 +277,10 @@ def audit(raw):
 def export(run):
     from .component_measurements import collect
     raw = collect(run)
+    # Show the writer's actual pre-save checks after the step drains, outside training.
+    for space in raw["storage"]["disk"]:
+        print(f"[m2 step={space['iteration']}] minimum_free_bytes={space['minimum_free_bytes']} "
+              f"available_bytes={space['available_bytes']}", flush=True)
     audit(raw)
     # Metadata only. Never include model shards or raw launcher logs in a result.
     write(run / "measurements/measurements.json", raw)

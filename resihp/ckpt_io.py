@@ -13,7 +13,8 @@ from .qwen_layout import tiles, weights
 
 HOME = "/public/home/qianyj1"
 RESERVE_BYTES = 200_000_000_000
-COMPONENT_MIN_FREE = 410_000_000_000
+M2_CHECKPOINT_BYTES = 206_863_985_664  # TP4 × PP8, including the index and file block allowance
+M2_MIN_FREE = M2_CHECKPOINT_BYTES + RESERVE_BYTES
 
 
 def checkpoint_size(config):
