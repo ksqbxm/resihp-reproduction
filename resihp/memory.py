@@ -7,6 +7,7 @@ purpose -- a silent ``1`` would under-count the activation peak of every stage t
 schedule warms up; callers derive it from :func:`resihp.planner.pp.peak_in_flight`.
 """
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from .config import TrainConfig
@@ -14,6 +15,8 @@ from .validate import positive_int
 
 
 _BYTES_PER_FP32 = 4
+STEADY_LIMIT_BYTES = 306 * (1 << 30) // 10
+RECOVERY_LIMIT_BYTES = 6298 * (1 << 30) // 100
 
 
 def qwen_memory_budget(capacity_bytes: int, prealloc_gib: int, ceiling: int | None = None) -> int:
@@ -55,15 +58,72 @@ class MemoryBreakdown:
     recovery: int = 0
 
     @property
+    def state_bytes(self) -> int:
+        """Live weights, master and Adam moments after the optimizer clears gradients."""
+        return (self.sharded_parameters + self.boundary_parameters + self.master
+                + self.adam_exp_avg + self.adam_exp_avg_sq)
+
+    @property
     def total(self) -> int:
-        return (
-            self.sharded_parameters
-            + self.boundary_parameters
-            + self.gradients
-            + self.adam_exp_avg
-            + self.adam_exp_avg_sq
-            + self.activation + self.master + self.communication + self.recovery
-        )
+        return self.state_bytes + self.gradients + self.activation + self.communication + self.recovery
+
+
+@dataclass(frozen=True)
+class RankMemory:
+    steady_bytes: int
+    old_state_bytes: int
+    new_state_bytes: int
+    scratch_bytes: int
+    recovery_bytes: int
+
+
+def _layout_memory(plan) -> dict[int, MemoryBreakdown]:
+    from .planner.pp import peak_in_flight
+
+    c = plan.config
+    counts = Counter((p.replica_id, p.stage_id) for p in plan.placements)
+    pipelines = defaultdict(list)
+    for stage in plan.stages:
+        pipelines[stage.replica_id].append(stage)
+    result = {}
+    for replica, pipeline in pipelines.items():
+        for index, stage in enumerate(sorted(pipeline, key=lambda s: s.stage_id)):
+            count = counts[replica, stage.stage_id]
+            estimate = estimate_memory(
+                c, tp_degree=stage.tp_degree, stage_layers=stage.stage_layers,
+                micro_batches=count, sequence_length=c.seq, vocab_size=c.vocab,
+                in_flight_micro_batches=peak_in_flight(
+                    count, stage_index=index, num_stages=len(pipeline)
+                ),
+                first=index == 0, last=index == len(pipeline) - 1,
+            )
+            for rank in stage.tp_members:
+                result[rank] = estimate
+    return result
+
+
+def plan_memory(plan, previous=None) -> dict[int, RankMemory]:
+    """Per-survivor tensor budget for training and peer recovery.
+
+    Qwen builds a complete replacement even on unchanged stages. During copying
+    both generations coexist with one packet and at most two 4 MiB tile copies
+    (contiguous source and alignment fix). Idle ranks own no state for that
+    generation. Allocator fragmentation and RCCL workspaces require device checks.
+    """
+    from .qwen_transfer import PACKET_BYTES
+
+    restoring = previous is not None and previous is not plan
+    old = _layout_memory(previous) if restoring else {}
+    new = _layout_memory(plan)
+    result = {}
+    for rank in plan.live_ranks:
+        steady = new[rank].total if rank in new else 0
+        before = old[rank].state_bytes if rank in old else 0
+        after = new[rank].state_bytes if rank in new else 0
+        scratch = PACKET_BYTES + (8 << 20) if restoring and (before or after) else 0
+        recovery = before + after + scratch if restoring else 0
+        result[rank] = RankMemory(steady, before, after, scratch, recovery)
+    return result
 
 
 def estimate_memory(

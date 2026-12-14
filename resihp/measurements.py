@@ -747,7 +747,7 @@ def continuous_policies(run, spec, result, runtime, traces):
                                            previous=plan, failed_ranks=failed, **args)
                 except InfeasiblePlan:
                     break
-                if not set(next_plan.active_ranks) <= set(plan.active_ranks) - hits:
+                if not set(next_plan.active_ranks) <= set(plan.live_ranks) - failed:
                     break
                 plan = next_plan
             after.append(list(plan.active_ranks))

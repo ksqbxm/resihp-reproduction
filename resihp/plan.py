@@ -17,6 +17,7 @@ import json
 from typing import Iterable
 
 from .config import TrainConfig
+from .memory import RECOVERY_LIMIT_BYTES, STEADY_LIMIT_BYTES, plan_memory
 from .planner.dp import DPPlacement, DPStage, DPTopology, InfeasibleDP, assign
 from .planner.pp import (
     InfeasiblePP,
@@ -315,9 +316,9 @@ def build_plan(
 ) -> ExecutionPlan:
     """Chain TP, PP, and DP planning into one immutable, verified plan.
 
-    Each stage's surviving ranks fix its TP degree/members via ``choose_tp``
-    (memory-gated when a budget is given, so an oversized degree is rejected at
-    the TP stage rather than masked as a DP failure). ``repartition_pp`` then
+    Each stage's surviving ranks fix its TP degree/members via ``choose_tp``.
+    Chains check memory after repartition and actual microbatch allocation.
+    Other workloads retain the historical TP and DP gates. ``repartition_pp`` then
     redistributes contiguous layers for the new degrees relative to the previous
     layout -- a fully dead stage becomes zero layers and its layers move to the
     replica's survivors, so a single dead stage never discards a whole replica.
@@ -342,12 +343,20 @@ def build_plan(
     if failed and failed[-1] >= config.world_size:
         raise ValueError(f"failed_ranks contains an out-of-range rank: {failed[-1]}")
     failed_set = set(failed)
+    if config.chain:
+        if previous is not None and not set(previous.failed_ranks) <= failed_set:
+            raise PlanInvariantError("failed ranks must grow monotonically")
+        # A TP1 stage may shed layers after reconfiguration. Its old layer
+        # count cannot be used to reject the new TP degree before PP runs.
+        steady_limit = min(n for n in (STEADY_LIMIT_BYTES, config.memory_budget_bytes,
+                                       memory_budget) if n is not None)
+        memory_budget = None
+        sequence_length, vocab_size = config.seq, config.vocab
     micro_batches = config.batch_size // config.micro_batch_size
     domains = _stage_domains(config)
     old_layout = _old_layout(config, previous)
 
     stages: list[StagePlan] = []
-    dp_stages: list[DPStage] = []
     state_routes: list[StateRoute] = []
     wiped_out: list[tuple[list[int], list[int], list[int]]] = []
     for replica in range(config.dp):
@@ -396,6 +405,10 @@ def build_plan(
             new_tp[stage] = choice.degree
 
         if not any(new_tp):
+            if config.chain:
+                raise InfeasiblePlan(PlanInfeasibleReason(
+                    "no_executable_pp", f"replica {replica} has no surviving TP pool"
+                ))
             # Every stage of this replica lost all its ranks. Other replicas may still
             # carry the run, so remember the input rather than deciding here -- but
             # only from a replica that still had a pipeline, since one emptied by an
@@ -412,7 +425,6 @@ def build_plan(
                 continue
             members = new_members[stage]
             stages.append(StagePlan(replica, stage, new_tp[stage], members, layer_range))
-            dp_stages.append(DPStage(replica, stage, members, layer_range[1] - layer_range[0], new_tp[stage]))
 
         new_stage_layout = {
             stage: (new_members[stage], pp_plan.layer_ranges[stage])
@@ -439,7 +451,7 @@ def build_plan(
                     )
                 )
 
-    if not dp_stages:
+    if not stages:
         # No replica survived, so there is no pipeline left to lay out. That is the PP
         # planner's own condition, so ask it rather than inventing a second name: with
         # every stage at zero capacity it always raises ``no_executable_pp``. There is
@@ -447,15 +459,19 @@ def build_plan(
         # replica with a pipeline and it either survives here or was just recorded.
         _repartition(*wiped_out[0])
 
-    # ``choose_tp`` gates memory with each stage's *old* layer count -- it has to, the
-    # repartition needs the new degrees first -- so ``repartition_pp`` can hand a stage
-    # more layers than were ever checked. The DP planner is the first point that sees
-    # the final layout, which is why plan 3.5 puts a ``MemoryFeasible`` gate here, on
-    # the same calculator: a replica whose stages no longer fit stops being a target,
-    # and when none is left the plan is infeasible.
+    # The DP allocator takes the minimum stage capacity in each pipeline.
+    # For chains, every stage carries the same measured-model replica weight.
+    capacities = {}
+    if config.chain:
+        from .chain_capacity import replica_capacities
+        capacities = replica_capacities(stages)
     topology = DPTopology(
         config=config,
-        stages=tuple(dp_stages),
+        stages=tuple(
+            DPStage(s.replica_id, s.stage_id, s.tp_members, s.stage_layers,
+                    s.tp_degree, capacities.get(s.replica_id))
+            for s in stages
+        ),
         micro_batches=micro_batches,
         sequence_length=sequence_length,
         vocab_size=1 if vocab_size is None else vocab_size,
@@ -467,6 +483,10 @@ def build_plan(
         raise InfeasiblePlan(
             PlanInfeasibleReason(error.reason.code, error.reason.message)
         ) from error
+    if config.chain and len(assignment.micro_batches_per_replica) != config.dp:
+        raise InfeasiblePlan(PlanInfeasibleReason(
+            "no_feasible_dp_target", "every chain replica must receive microbatches"
+        ))
 
     active_ranks = tuple(sorted({rank for stage in stages for rank in stage.tp_members}))
     plan = ExecutionPlan(
@@ -481,6 +501,17 @@ def build_plan(
         if config.model_family == "qwen3" else tuple(state_routes),
     )
     assert_invariants(plan, previous=previous)
+    if config.chain:
+        for rank, usage in plan_memory(plan, previous).items():
+            for phase, required, limit in (
+                ("steady", usage.steady_bytes, steady_limit),
+                ("recovery", usage.recovery_bytes, RECOVERY_LIMIT_BYTES),
+            ):
+                if required > limit:
+                    raise InfeasiblePlan(PlanInfeasibleReason(
+                        "no_feasible_dp_target",
+                        f"rank {rank} {phase} memory {required} exceeds {limit} bytes",
+                    ))
     return plan
 
 
@@ -527,6 +558,15 @@ def assert_invariants(plan: ExecutionPlan, previous: ExecutionPlan | None = None
             raise PlanInvariantError(f"replica {replica} layers do not cover the model")
 
     members_by_key = {(s.replica_id, s.stage_id): s.tp_members for s in plan.stages}
+    if config.chain:
+        # Standbys may enter only their original physical TP pool. A failed
+        # stage has no capacity; its layers move to the other live stages.
+        for replica, domains in _stage_domains(config).items():
+            for stage, domain in domains.items():
+                pool = tuple(r for r in domain if r not in failed)
+                degree = 1 << (len(pool).bit_length() - 1) if pool else 0
+                if members_by_key.get((replica, stage), ()) != pool[:degree]:
+                    raise PlanInvariantError("stage membership differs from original TP pool")
     placements_by_mb: dict[int, list[DPPlacement]] = {}
     for placement in plan.placements:
         if members_by_key.get((placement.replica_id, placement.stage_id)) != placement.executor_ranks:
