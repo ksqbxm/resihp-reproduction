@@ -24,14 +24,17 @@ def witness(batch, row):
     return [int(batch["sample_ids"][row]), int(batch["loss_mask"][row].sum()), h.hexdigest()]
 
 
-def committed_batch(rows, step, gbs, seq):
+def committed_batch(rows, step, gbs, seq, cycle_size=None):
     """Every logical sample must have exactly one input-stage witness."""
-    rows = sorted(rows)
+    # Fixed checkpoint replicas report contiguous slices in rank order. At the
+    # wrap boundary, sorting by cache ID would move the tail behind the prefix.
+    if cycle_size is None:
+        rows = sorted(rows)
     start = (step - 1) * gbs
     if len(rows) != gbs or any(
         len(row) != 3
         or type(row[0]) is not int
-        or row[0] != i
+        or row[0] != (i if cycle_size is None else i % cycle_size)
         or type(row[1]) is not int
         or not 0 <= row[1] <= seq
         or not isinstance(row[2], str)
@@ -40,6 +43,18 @@ def committed_batch(rows, step, gbs, seq):
     ):
         raise ValueError(f"invalid consumed batch at step {step}")
     return rows
+
+
+def verify_source_batches(rows, step, hashes):
+    """Check a committed 1024-row batch against eight original 128-row digests."""
+    from .eval import digest
+
+    if len(rows) != 1024 or not hashes:
+        raise ValueError("missing 14B sample witnesses or source batch hashes")
+    for j in range(8):
+        source = (8 * (step - 1) + j) % len(hashes)
+        if digest(rows[j * 128:(j + 1) * 128]) != hashes[source]:
+            raise ValueError(f"source batch hash mismatch at step {step}, block {source}")
 
 
 class Samples:
@@ -65,11 +80,16 @@ class Samples:
                 raise ValueError(f"sample cache shape mismatch: {key}")
             if key != "loss_mask" and a.dtype.kind not in "iu":
                 raise ValueError(f"expected integer array: {key}")
-        if n < config.batch_size * config.iterations:
+        window = config.batch_size * config.iterations
+        if config.sample_cycle_size is not None:
+            if n != config.sample_cycle_size or n < config.batch_size:
+                raise ValueError("sample cache cycle size mismatch")
+            window = n
+        elif n < window:
             raise ValueError("sample cache does not cover training window")
         if verify:
-            for start in range(0, config.iterations * config.batch_size, 4096):
-                stop = min(start + 4096, config.iterations * config.batch_size)
+            for start in range(0, window, 4096):
+                stop = min(start + 4096, window)
                 if not np.array_equal(
                     self.arrays["sample_ids"][start:stop], np.arange(start, stop)
                 ):
@@ -80,8 +100,18 @@ class Samples:
         import torch
 
         c = self.config
-        sl = slice(cursor * c.batch_size, (cursor + 1) * c.batch_size)
-        rows = {k: v[sl] for k, v in self.arrays.items()}
+        start = cursor * c.batch_size
+        if c.sample_cycle_size is not None:
+            start %= c.sample_cycle_size
+        stop = start + c.batch_size
+        if stop > len(self.arrays["sample_ids"]):
+            if c.sample_cycle_size is None:
+                raise ValueError("sample cache does not cover training window")
+            # Advanced indexing already copies the wrapped batch off the mmap.
+            indices = np.arange(start, stop) % c.sample_cycle_size
+            rows = {k: v[indices] for k, v in self.arrays.items()}
+        else:
+            rows = {k: v[start:stop].copy() for k, v in self.arrays.items()}
         for key in ("labels", "tokens"):
             if ((rows[key] < 0) | (rows[key] >= c.vocab)).any():
                 raise ValueError(f"{key} outside padded vocabulary")
@@ -90,4 +120,4 @@ class Samples:
             raise ValueError("invalid loss mask")
         if not (rows["position_ids"] == np.arange(c.seq)).all():
             raise ValueError("unsupported reset position IDs")
-        return {k: torch.from_numpy(np.array(v, copy=True)) for k, v in rows.items()}
+        return {k: torch.from_numpy(v) for k, v in rows.items()}

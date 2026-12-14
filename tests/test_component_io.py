@@ -23,7 +23,7 @@ from test_qwen_rollback import group
 
 
 def test_14b_space_gate(monkeypatch):
-    c = TrainConfig(5120, 40, 40, 128, 1, 1234, 8, 4, 8, 20, ffn=17408, groups=8, kv=128,
+    c = TrainConfig(5120, 40, 40, 1024, 1, 1234, 4, 8, 8, 20, ffn=17408, groups=8, kv=128,
                     vocab=152576, dtype="bfloat16")
     assert ckpt_io.checkpoint_size(c) == (206_848_051_200, 206_863_985_664)
     available = 410_000_000_000
@@ -41,6 +41,25 @@ def test_14b_space_gate(monkeypatch):
     with pytest.raises(OSError, match="shortfall=1 bytes"):
         ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.COMPONENT_MIN_FREE)
     assert calls == ["-h", "-B1", "-h", "-B1"]
+
+
+@pytest.mark.parametrize("cursor", [768, 6144])
+def test_m2_published_snapshot_cursor(tmp_path, cursor):
+    from resihp.component_run import snapshot
+    from resihp.eval import write
+
+    index = tmp_path / "m2/checkpoints/iter_0000006/index.json"
+    write(index, dict(version=4, step=6, cursor=cursor, config_id="v2", effective_tokens=123))
+    ranks = []
+    for rank in range(32):
+        (index.parent / f"step-6-rank-{rank}.bin").write_bytes(b"data")
+        ranks.append(dict(rank=rank, writer_active=True, tensor_bytes=4, index_bytes=index.stat().st_size))
+    source = dict(saves=[dict(index_sha256=file_hash(index), ranks=ranks)], steps=[dict(effective_tokens=123)])
+    if cursor == 6144:
+        assert snapshot(tmp_path, source, "v2") == str(index)
+    else:
+        with pytest.raises(ValueError, match="invalid M2"):
+            snapshot(tmp_path, source, "v2")
 
 
 def _model(root, dp=1):
@@ -109,7 +128,7 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
     meta = dict(saves=[dict(ranks=saved["checkpoint_save"][-1:])], steps=saved["commit"])
     path = workspace / "checkpoints/iter_0000006/index.json"
     with pytest.raises(ValueError, match="invalid M2"):
-        snapshot(workspace.parent, meta, c.config_id)  # toy cursor 6, production cursor 768
+        snapshot(workspace.parent, meta, c.config_id)  # toy cursor 6, production cursor 6144
     resumed = launch("m3b", 1, 14, checkpoint_path=str(path))
     assert [e["optimizer_step"] for e in resumed["commit"]] == list(range(7, 15))
     assert resumed["commit"][0]["samples"][0][0] == 6
@@ -228,4 +247,5 @@ def _restore_dp(rank, c, root):
 @pytest.mark.skipif(os.environ.get("RESIHP_TEST_DP8") != "1",
                     reason="set RESIHP_TEST_DP8=1 on a host with memory for eight PyTorch processes")
 def test_dp8_checkpoint_restores_dp8_and_dp4(tmp_path):
-    torch.multiprocessing.spawn(_restore_dp, args=(_model(tmp_path, 8), tmp_path), nprocs=8)
+    c = replace(_model(tmp_path, 8), sample_cycle_size=20)
+    torch.multiprocessing.spawn(_restore_dp, args=(c, tmp_path), nprocs=8)

@@ -52,11 +52,18 @@ ENV = dict(
 )
 
 
+COMPONENT_ENV = dict(ENV, TORCH_COMPILE_DISABLE="1", NU_RECOVERY_WAVE_MB="64",
+                     NU_RECOVERY_SYNC_WAVES="0", NU_PREALLOC_VRAM_GB="36",
+                     NCCL_DEBUG="WARN", RCCL_DELAY_UNLINK_SHM="1")
+
+
 def check_environment(spec):
     env = spec["env"]
     for key, value in ENV.items():
         compare(key, value, env.get(key))
-    if spec.get("_source"):
+    if spec.get("mode") == "ckpt_components":
+        compare("14B component environment", COMPONENT_ENV, env)
+    elif spec.get("_source"):
         compare("local atomic environment", {**ENV, **ATOMIC_ENV, "TORCH_COMPILE_DISABLE": "1",
                 "NU_RECOVERY_WAVE_MB": "64", "NU_RECOVERY_SYNC_WAVES": "0"}, env)
     elif spec["mode"] == ATOMIC:

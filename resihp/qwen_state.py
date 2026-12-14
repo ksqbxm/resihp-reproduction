@@ -116,7 +116,7 @@ def commit_progress(run, plan, group):
         raise CheckpointError("optimizer step does not match data cursor")
     batch = committed_batch(
         [row for _, rows in records for row in rows],
-        cursor, plan.config.batch_size, plan.config.seq,
+        cursor, plan.config.batch_size, plan.config.seq, cycle_size=getattr(plan.config, "sample_cycle_size", None),
     )
     if run:
         run.effective_tokens = tokens + sum(row[1] for row in batch)

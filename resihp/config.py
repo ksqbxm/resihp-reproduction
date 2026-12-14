@@ -43,6 +43,7 @@ class TrainConfig:
     lr_decay_iters: int | None = None
     initial_layer_ranges: list[list[int]] | None = None
     checkpoint_interval: int = 1
+    sample_cycle_size: int | None = None
 
     @property
     def world_size(self) -> int:
@@ -120,7 +121,7 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
         raise ConfigError(f"missing Qwen3 fields: {sorted(extra - raw.keys())}")
     unknown = raw.keys() - _TRAIN_FIELDS - _OPTIONAL_TRAIN_FIELDS - extra
     if qwen:
-        unknown.difference_update(("lr_decay_iters", "initial_layer_ranges", "checkpoint_interval"))
+        unknown.difference_update(("lr_decay_iters", "initial_layer_ranges", "checkpoint_interval", "sample_cycle_size"))
     if unknown:
         raise ConfigError(f"训练配置包含未知字段: {sorted(unknown)}")
     values = {field: _positive_int(raw, field, "训练配置") for field in _TRAIN_FIELDS}
@@ -129,6 +130,7 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
     )
     if qwen:
         values["lr_decay_iters"] = _optional_positive_int(raw, "lr_decay_iters", "Qwen3")
+        values["sample_cycle_size"] = _optional_positive_int(raw, "sample_cycle_size", "Qwen3")
         if "checkpoint_interval" in raw:
             values["checkpoint_interval"] = _positive_int(raw, "checkpoint_interval", "Qwen3")
         ranges = raw.get("initial_layer_ranges")

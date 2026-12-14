@@ -17,7 +17,7 @@ from resihp.observe import ControllerClock
 
 @pytest.mark.parametrize("stage,size", [("m3a", 256), ("m3b", 128)])
 def test_frozen_component_attempts(tmp_path, monkeypatch, stage, size):
-    c = TrainConfig(5120, 40, 40, 128, 1, 1234, 8, 4, 8, 14,
+    c = TrainConfig(5120, 40, 40, 1024, 1, 1234, 4, 8, 8, 14,
                     model_family="qwen3", ffn=17408, groups=8, kv=128, vocab=152576)
     loaded = LoadedConfig(c, (FailureEvent(6, 34),))
     monkeypatch.setenv("RESIHP_METHOD", "ckpt_restart")

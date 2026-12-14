@@ -16,13 +16,8 @@ from .sample_cache import file_hash
 from scripts.run_ckpt_matrix import RUNS, verify_checkout
 
 
-PRE_NFS_COMMIT = "63addc050aaddbcb2ac5e4242ee6899d68949176"
-
-
 def check_source_commit(stage, expected, actual):
-    """Allow the already launched M5/M1 only. M2 and its consumers stay on one SHA."""
-    if stage in ("m5", "m1") and actual == PRE_NFS_COMMIT:
-        return
+    """All measurements, including the CPU routes, must come from one checkout."""
     compare(f"{stage} source commit", expected, actual)
 
 
@@ -62,7 +57,7 @@ def snapshot(root, source, config_id):
         raise ValueError("checkpoint path contains a symbolic link")
     meta = read(path)
     last = source["saves"][-1]
-    if (meta["version"] != 4 or meta["step"] != 6 or meta["cursor"] != 768
+    if (meta["version"] != 4 or meta["step"] != 6 or meta["cursor"] != 6 * component_contract.GBS
             or meta["config_id"] != config_id or meta["effective_tokens"] != source["steps"][-1]["effective_tokens"]
             or file_hash(path) != last["index_sha256"]
             or path.stat().st_size != last["ranks"][0]["index_bytes"]):
@@ -164,7 +159,7 @@ def run_stage(root, stage, args):
     env = {**os.environ, **spec["env"], **RUN_ENV, "RESIHP_METHOD": "ckpt_restart",
            "REPO_DIR": str(ROOT), "RESIHP_IMAGE": spec["image"], "RESIHP_IFACE": "eno1",
            "PYTHONDONTWRITEBYTECODE": "1"}
-    for key in ("RESIHP_ATTEMPT", "SOFT_REPO", "RESIHP_VERIFY_CHECKPOINT"):
+    for key in ("RESIHP_ATTEMPT", "SOFT_REPO", "RESIHP_VERIFY_CHECKPOINT", "NCCL_DEBUG_SUBSYS"):
         env.pop(key, None)
     write(run / "launch.json", dict(stage=stage, commit=sha, argv=cmd, ordered_nodes=nodes, jobid=job,
           preflight_argv=probe, evidence_identity=evidence, cache_dir=str(cache), cache_sha256=args.cache_sha256))

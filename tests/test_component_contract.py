@@ -8,12 +8,17 @@ import pytest
 
 from resihp import component_contract as cc
 from resihp.config import TrainConfig
-from resihp.eval import DATA, effective_model, read, write
+from resihp.eval import DATA, digest, effective_model, read, write
 from resihp.sample_cache import file_hash, witness
 
 
+@pytest.fixture(autouse=True)
+def small_cycle(monkeypatch):
+    monkeypatch.setattr(cc, "SAMPLE_COUNT", 2560)
+
+
 def cache(root):
-    """Five arrays with a full component horizon and synthetic source hashes."""
+    """A short GBS128 export ending halfway through a new global batch."""
     root.mkdir(parents=True, exist_ok=True)
     n = 2560
     arrays = dict(sample_ids=np.arange(n), tokens=np.zeros((n, 2048), dtype=np.uint8),
@@ -31,7 +36,7 @@ def cache(root):
               sample_anchors={str(i): witness(arrays, i)[2] for i in range(8)})
     write(root / "samples.json", dict(
         schema_version=1, seq_length=2048, seed=1234, split="98,1,1", eod_mask_loss=False,
-        generator_version="synthetic", input_sha256=sources,
+        generator_version=cc.GENERATOR, input_sha256=sources,
         arrays={k: dict(file=k+".npy", sha256=v) for k, v in files.items()}))
     write(root / "effective.json", dict(
         sample_arrays_sha256=files, main_grads_dtype="fp32", main_params_dtype="fp32",
@@ -41,7 +46,9 @@ def cache(root):
         clip_grad=1, init_method_std=.02, reset_position_ids=False, reset_attention_mask=False,
         calculate_per_token_loss=False, scaled_init=True, eod_mask_loss=False))
     write(root / "cache.json", dict(
-        reference_contract=cc.contract(), count=n, files=files, seq=2048,
+        reference_contract=dict(cc.contract(), gbs=128, tp=8, pp=4, dataset_iters=n//128),
+        count=n, files=files, seq=2048, source_commit=cc.GENERATOR,
+        batch_sha256=[digest([witness(arrays, i) for i in range(start, start+128)]) for start in range(0,n,128)],
         generator_argv=["fixture", "--eval-iters", "0", "--eval-interval", "100000"],
         optimizer=dict(optimizer="adam", use_distributed_optimizer=False),
         metadata_sha256={f: file_hash(root / f) for f in ("samples.json", "effective.json")},
@@ -57,9 +64,14 @@ def test_shared_training_and_checkpoint_identity(tmp_path):
         c, spec, evidence = cc.build(stage, root, verify_sources=False)
         ids.add(c.config_id)
         assert c.config_id == cc.identity(spec["contract"], evidence)
-        assert (c.tp, c.pp, c.dp, c.world_size, c.iterations) == (8, 4, dp, dp*32, steps)
-        assert c.recompute and c.vocab == 152576 and c.batch_size == 128 and c.lr_decay_iters == 18
-        assert c.initial_layer_ranges == [[0, 10], [10, 20], [20, 30], [30, 40]]
+        assert (c.tp, c.pp, c.dp, c.world_size, c.iterations) == (4, 8, dp, dp*32, steps)
+        assert c.recompute and c.vocab == 152576 and c.batch_size == 1024 and c.lr_decay_iters == 18
+        assert c.initial_layer_ranges == [[p*5, p*5+5] for p in range(8)]
+        assert spec["contract"]["make_vocab_size_divisible_by"] == 256
+        assert evidence["export_effective_model"]["global_batch_size"] == "128"
+        assert evidence["effective_model"]["global_batch_size"] == "1024"
+        assert c.sample_cycle_size == 2560 and len(evidence["batch_sha256"]) == 20
+        assert spec["env"]["NCCL_DEBUG"] == "WARN" and "NCCL_DEBUG_SUBSYS" not in spec["env"]
         assert spec["env"]["TORCH_COMPILE_DISABLE"] == "1"
         if stage in ("m3a", "m3b"):
             assert spec["fault_rank"] == 34 and spec["offset"] == 0.20239074186485384
@@ -78,7 +90,11 @@ def test_cache_rejects_wrong_inputs(tmp_path):
             cc.build("m2", root, verify_sources=False)
 
     write(path, dict(original, count=2304))
-    reject("at least 2560")
+    reject("exactly 2560")
+    write(path, dict(original, batch_sha256=original["batch_sha256"][:-1]))
+    reject("batch digests")
+    write(path, dict(original, reference_contract=dict(original["reference_contract"], gbs=1024)))
+    reject("shared cache gbs")
     write(path, dict(original, optimizer=dict(use_distributed_optimizer=True)))
     reject("use_distributed_optimizer")
     original["evidence_identity"]["effective_model"]["padded_vocab_size"] = "152064"
@@ -95,6 +111,7 @@ def test_cache_rejects_wrong_inputs(tmp_path):
 
 def test_routes_retain_physical_ids_and_idle_hits():
     result = cc.routes()
+    assert result["topology"] == dict(tp=4, pp=8, dp=8, nodes_per_replica=4, gbs=1024)
     assert len(result["sha256"]) == 7
     assert result["sha256"]["A-11.json"] == "85cfaa0fc6391c7920617654ee622b657624a300e36fa38712138ce6b0c7b347"
     paths = result["paths"]
@@ -105,7 +122,7 @@ def test_routes_retain_physical_ids_and_idle_hits():
         assert rows[0]["dp"] == 4 and rows[-1]["intact_nodes"] == intact
         assert next((r["fault_index"] for r in rows if r["dp"] == 2), None) == first_dp2
         for r in rows:
-            assert 128 % r["dp"] == 0 and len(r["active_nodes"]) * 8 == r["active_gpus"] == r["dp"]*32
+            assert 1024 % r["dp"] == 0 and len(r["active_nodes"]) * 8 == r["active_gpus"] == r["dp"]*32
             assert not set(r["active_nodes"]).intersection(r["damaged_nodes"])
     assert paths["A-11"][1]["repeated_node_hit"] and paths["A-11"][1]["idle_hit"]
     assert paths["A-11"][7]["failed_ranks"] == [7]

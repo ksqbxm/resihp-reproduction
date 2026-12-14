@@ -21,7 +21,12 @@ from test_component_contract import cache
 SHA = "1"*40
 SECOND = 10**9
 TENSORS = 206848051200
-READ_COPY = 206889697280
+READ_COPY = 206865899520
+
+
+@pytest.fixture(autouse=True)
+def small_cycle(monkeypatch):
+    monkeypatch.setattr(cc, "SAMPLE_COUNT", 2560)
 
 
 def events_for(c, spec, generation, data, clock):
@@ -45,7 +50,7 @@ def events_for(c, spec, generation, data, clock):
         emit(rank, "placement", active=list(range(size)), layout_hash=layout)
         emit(rank, "runtime", local_rank=rank%8, runtime=rt, reference_runtime=rt, memory_budget_bytes=36<<30)
         if m3:
-            emit(rank, "restored", iteration=6, rollback_steps=0, effective_tokens=768*2048)
+            emit(rank, "restored", iteration=6, rollback_steps=0, effective_tokens=6144*2048)
             emit(rank, "checkpoint_load", step=6, duration_s=3., fields=5, bytes=READ_COPY//32+10,
                  tensor_bytes=READ_COPY//32, index_bytes=10, start_ns=SECOND, end_ns=4*SECOND, start_unix_ns=100*SECOND)
         if not stopped:
@@ -66,9 +71,10 @@ def events_for(c, spec, generation, data, clock):
                      duration_s=1e-9, bytes=TENSORS+10, files=33)
         for r in range(size):
             emit(r, "step_start", iteration=i, monotonic_ns=start)
-            count = 4096//size
-            offset = 128*(i-1) + (r//32)*count
-            samples = [witness(data.arrays, j) for j in range(offset, offset+count)] if r%32 == 0 else []
+            count = 1024 // (size // 32)
+            offset = 1024*(i-1) + (r//32)*count
+            samples = [witness(data.arrays, j % c.sample_cycle_size)
+                       for j in range(offset, offset+count)] if r%32 == 0 else []
             if save:
                 tensor = TENSORS//32 if r < 32 else 0
                 index = 10 if not r else 0
@@ -77,8 +83,8 @@ def events_for(c, spec, generation, data, clock):
                      start_ns=now-2*SECOND-1, shard_end_ns=now-SECOND if tensor else None,
                      published_ns=now-2 if not r else None, published_unix_ns=now if not r else None,
                      end_ns=now-1)
-            emit(r, "commit", iteration=i, monotonic_ns=now, samples=samples, effective_tokens=i*128*2048,
-                 optimizer_step=i, consumed_samples=i*128, loss=1/(size//32) if r%32>=24 else None,
+            emit(r, "commit", iteration=i, monotonic_ns=now, samples=samples, effective_tokens=i*1024*2048,
+                 optimizer_step=i, consumed_samples=i*1024, loss=1/(size//32) if r%32>=28 else None,
                  role_active=True, compute_only_s=1., save_s=2. if save else 0.,
                  checkpoint_saved=save, peak_bytes=1000+r, lr=1e-6+4.5e-6*(1+math.cos(math.pi*min(i-1,18)/18)))
     return events
@@ -122,21 +128,54 @@ def measured(root, stage, shared, monkeypatch, commit=SHA):
 
 
 def test_full_component_packet_and_corruption(tmp_path, monkeypatch):
+    from scripts import ckpt14_handoff as cli
+
     shared = cache(tmp_path/"cache")
     root = tmp_path/"trial"
     write(component_run.measurement(root, "m5"), dict(stage="m5", commit=SHA, **cc.routes()))
     for stage in cc.STAGES:
         measured(root, stage, shared, monkeypatch)
-    assert verify(root, publish=True)["events"] == 114
-    assert verify(root)["status"] == "ok"
+    monkeypatch.setattr(cli, "RUNS", tmp_path)
+    monkeypatch.setattr(cli, "PIN", file_hash(shared / "cache.json"))
+    monkeypatch.setenv("CK14_ROOT", root.name)
+    monkeypatch.setenv("CK14_SHA", SHA)
+    monkeypatch.setattr(cli, "verify_checkout", lambda sha: None)
+    calls = []
+    monkeypatch.setattr(cli, "check_disk", lambda: calls.append("df"))
+    monkeypatch.setattr(cli.subprocess, "run", lambda argv, **kw: calls.append(argv[0]))
+    assert cli.main("pack")["status"] == "pending"
+    assert calls == ["df", "sha256sum"]
+    assert (root/"ckpt_components.tar.gz.sha256").read_text().split()[0] == file_hash(root/"ckpt_components.tar.gz")
+    proof = verify(root)
+    assert proof["status"] == "ok" and proof["events"] == 114
     result = read(root/"ckpt_components.json")
+    assert result["schema_version"] == 2
+    base = result["baseline"]
+    assert base["consumed_samples"] == 20480 and base["steps"][0]["loss"] == 1.
+    assert result["checkpoint_training"][-1]["consumed_samples"] == 6144
+    assert result["checkpoint_attempt"]["rank_map"] == result["training_contract"]["rank_map"]
+    second = base["windows"]["from_2"]
+    assert second["iterations"] == list(range(2, 21)) and second["n"] == 19
+    assert second["samples_per_s"] == 1024/4
+    assert second["window_samples_per_s"] == pytest.approx(1024*19/(2*10 + 17*4))
     assert result["baseline"]["windows"]["steady"]["median_s"] == 4.
     assert result["baseline"]["windows"]["all_20"]["cv"] > 0
     assert result["baseline"]["windows"]["steady"]["cv"] == 0
-    assert result["scaled_training"]["m4dp1"]["new_samples"] == 2560
+    for dp in (4, 2, 1):
+        scaled = result["scaled_training"][f"m4dp{dp}"]
+        assert scaled["new_samples"] == scaled["consumed_samples"] == 8192
+        assert scaled["attempts"][0]["microbatches"] == 1024//dp
+        assert scaled["windows"]["all_8"]["n"] == 8
+        assert scaled["windows"]["steady"]["iterations"] == list(range(4, 9))
+        assert scaled["windows"]["steady"]["cv"] == 0
+        assert "all_20" not in scaled["windows"]
     assert [s["retained"] for s in result["checkpoint_saves"]] == [False, False, True]
     for stage, size in (("m3a",256), ("m3b",128)):
         s = result["restarts"][stage]
+        assert s["consumed_samples"] == 14336 and s["new_samples"] == 8192
+        assert s["attempts"][1]["microbatches"] == 1024//(size//32)
+        assert s["attempts"][1]["rank_map"][32] == [1, 0, 0]
+        assert s["attempts"][1]["physical_ranks"][32] == (32 if stage == "m3a" else 40)
         assert len(s["load"]["ranks"]) == size
         assert s["load"]["by_writer_node"]["writer"]["count"] == 32
         assert s["load"]["bytes_per_s"] == size*(READ_COPY//32+10)/3
@@ -160,6 +199,15 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch):
             audit(raw)
         worker[key] = orig
     workers = raw["steps"][0]["workers"]
+    workers[24]["loss"] = 1.
+    with pytest.raises(ValueError, match="before final stage"):
+        audit(raw)
+    workers[24]["loss"] = None
+    original = workers[0]["samples"][0][2]
+    workers[0]["samples"][0][2] = "0"*64
+    with pytest.raises(ValueError, match="source batch hash"):
+        audit(raw)
+    workers[0]["samples"][0][2] = original
     missing = workers.pop()
     with pytest.raises(ValueError, match="logical workers"):
         audit(raw)
@@ -179,56 +227,40 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch):
         audit(raw)
 
 
-def test_continue_after_nfs_fix(tmp_path, monkeypatch):
+def test_reject_pre_upgrade_receipts(tmp_path, monkeypatch):
     shared = cache(tmp_path/"cache")
     root = tmp_path/"trial"
     old = "63addc050aaddbcb2ac5e4242ee6899d68949176"
     receipt = dict(stage="m5", commit=old, **cc.routes())
     write(component_run.measurement(root, "m5"), receipt)
-    component_run.check_routes(receipt, SHA)
+    with pytest.raises(ValueError, match="source commit"):
+        component_run.check_routes(receipt, SHA)
     with pytest.raises(ValueError, match="M5"):
-        component_run.check_routes(dict(receipt, paths={}), SHA)
+        component_run.check_routes(dict(receipt, commit=SHA, paths={}), SHA)
     measured(root, "m1", shared, monkeypatch, old)
     path = component_run.measurement(root, "m1")
     legacy = read(path)
+    with pytest.raises(ValueError, match="source commit"):
+        component_run.previous(root, "m1", SHA, legacy["config_id"])
+    with pytest.raises(ValueError, match="provenance"):
+        audit(dict(legacy, schema_version=1))
     legacy["attempts"][0]["endpoint"] = dict(host="host0", port=4000, pid=3)
-    write(path, legacy)
     with pytest.raises(ValueError, match="TCP bootstrap"):
-        audit(dict(legacy, commit=SHA))
-    for stage in cc.STAGES:
-        if stage != "m1":
-            measured(root, stage, shared, monkeypatch)
-    config_id = read(component_run.measurement(root, "m1"))["config_id"]
-    assert component_run.previous(root, "m1", SHA, config_id)["new_samples"] == 2560
-    with pytest.raises(ValueError, match="training identity"):
-        component_run.previous(root, "m1", SHA, "wrong")
-    before = {s: file_hash(component_run.measurement(root, s)) for s in ("m1", "m5")}
-    assert verify(root, publish=True)["commit"] == SHA
-    assert verify(root)["commit"] == SHA
-    sources = read(root/"ckpt_components.json")["provenance"]["sources"]
-    for stage, item in sources.items():
-        assert item["commit"] == (old if stage in before else SHA)
-        if stage in before:
-            assert item["sha256"] == before[stage] == file_hash(component_run.measurement(root, stage))
+        audit(legacy)
     for stage in ("m5", *cc.STAGES):
         with pytest.raises(ValueError, match="source commit"):
-            component_run.check_source_commit(stage, SHA, "2"*40)
-        if stage not in before:
-            with pytest.raises(ValueError, match="source commit"):
-                component_run.check_source_commit(stage, SHA, old)
+            component_run.check_source_commit(stage, SHA, old)
 
 
-def test_published_handoff_rechecks_old_m1_before_m2(tmp_path, monkeypatch):
+def test_published_handoff_optional_m1_reference(tmp_path, monkeypatch):
     from scripts import ckpt14_handoff as cli
 
     shared = cache(tmp_path / "shared")
     root = tmp_path / "experiment"
-    old = component_run.PRE_NFS_COMMIT
-    write(component_run.measurement(root, "m5"), dict(stage="m5", commit=old, **cc.routes()))
-    measured(root, "m1", shared, monkeypatch, old)
+    write(component_run.measurement(root, "m5"), dict(stage="m5", commit=SHA, **cc.routes()))
+    measured(root, "m1", shared, monkeypatch)
     path = component_run.measurement(root, "m1")
     raw = read(path)
-    hashes = [s["samples_sha256"] for s in audit(raw)["steps"]]
     monkeypatch.setattr(cli, "RUNS", tmp_path)
     monkeypatch.setattr(cli, "CACHE", shared)
     monkeypatch.setattr(cli, "PIN", raw["evidence"]["cache_sha256"])
@@ -238,23 +270,31 @@ def test_published_handoff_rechecks_old_m1_before_m2(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "file_hash", lambda p: cli.SUMS if p.name == "SHA256SUMS" else cli.PIN)
     write(tmp_path / "shared_build_r3/ckpt_handoff.json",
           dict(cache_dir=str(shared), cache_sha256=cli.PIN, generator=cli.GENERATOR, sample_count=192000))
-    write(shared / "cache.json", dict(batch_sha256=hashes))
-    write(shared / "t0_diff.json", dict(status="compared", checked=2560))
     calls = []
     monkeypatch.setattr(cli.subprocess, "run", lambda argv, **kwargs: calls.append(argv[0]))
     monkeypatch.setattr(cli, "run", lambda args: calls.append(args.stage))
-    for ns in (2412999999, 2667000001, 2413000000, 2667000000):
+    before = file_hash(path)
+    assert cli.main("check-m1")["status"] == "pending"
+    assert cli.main("check-m1", 4.)["status"] == "pass"
+    assert file_hash(path) == before and not calls
+    for invalid in ("0", "-1", "nan", "inf", "bad"):
+        with pytest.raises(SystemExit, match="positive"):
+            cli.main("check-m1", invalid)
+    cli.main("m2")
+    assert calls == ["sha256sum", "m2"]
+    for ns in (3799999999, 4200000001, 3800000000, 4200000000):
+        calls.clear()
         now = raw["steps"][0]["workers"][0]["end_ns"]
         for step in raw["steps"][1:]:
             step["workers"][0].update(start_ns=now+1, end_ns=now+ns)
             now += ns
         write(path, raw)
-        if abs(ns-2540000000) > 127000000:
+        if abs(ns-4*SECOND) > 200000000:
             with pytest.raises(SystemExit, match="5%"):
-                cli.main("m2")
+                cli.main("m2", "4.0")
             assert not calls
         else:
-            cli.main("m2")
+            cli.main("m2", "4.0")
             assert calls[-2:] == ["sha256sum", "m2"]
 
 

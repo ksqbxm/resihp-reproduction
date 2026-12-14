@@ -3,6 +3,7 @@
 from .ckpt_launch import survivors
 from .ckpt_measurements import one
 from .ckpt_training import fixed_plan
+from .component_layout import check_plan_layout
 from .config import load_config
 from .eval import compare, read
 from .measurements import events_by_kind
@@ -28,6 +29,7 @@ def _attempt(run, spec, config, attempt, physical, hosts, data, issues):
         raise ValueError(f"invalid generation or log: {issues}")
     codes = one(events, "exit_codes", attempt)["codes"]
     plan = fixed_plan(config, len(ranks), initial)
+    check_plan_layout(plan, physical)
     layout_hash = plan.digest
     for kind in ("placement", "runtime", "train_ready"):
         compare(kind, ranks, sorted(e["rank"] for e in events[kind]))
@@ -101,7 +103,7 @@ def collect(run):
         attempts.append(attempt)
     if spec["stage"] == "m2":
         storage["index_sha256"] = file_hash(run / "checkpoints/iter_0000006/index.json")
-    result = dict(schema_version=1, stage=spec["stage"], commit=info["commit"], config_id=config.config_id,
+    result = dict(schema_version=2, stage=spec["stage"], commit=info["commit"], config_id=config.config_id,
                   source_run=str(run), contract=spec["contract"], evidence=info["evidence_identity"],
                   attempts=attempts, steps=steps, storage=storage, jobid=info["jobid"])
     if len(attempts) == 2:
