@@ -30,7 +30,7 @@ def fixed_plan(config, world_size, step):
     return plan
 
 
-def start_run(ctl, plan, device, path, log, restart):
+def start_run(ctl, plan, device, path, log, restart, *, components=False):
     from . import ckpt_io
     from .qwen_state import Run, commit_progress
     import torch
@@ -40,7 +40,14 @@ def start_run(ctl, plan, device, path, log, restart):
                     device, gradient_groups=ctl.gradient_groups, initialize=not restart)
     if restart:
         log.write("load_start")
+        if components:
+            from .component_clock import mark
+            mark(log, "load_start")
         io = ckpt_io.load(run, path, plan, ctl.world_group, device)
+        if components:
+            mark(log, "load_done")
+            if run.cursor != plan.step:
+                raise RuntimeError("component measurements require the M2 step-6 checkpoint")
         log.write("checkpoint_load", **io)
         # Replay never advances the verified high-water mark or re-arms the fault.
         first = run.cursor

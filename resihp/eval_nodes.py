@@ -35,16 +35,20 @@ def select_nodes(required_nodes=32):
     raise ValueError("; ".join(failures))
 
 
-def checkpoint_nodes(job, required_nodes):
-    """Probe all eight allocated nodes before picking a complete 32/64-card step."""
+def checkpoint_nodes(job, required_nodes, *, components=False):
+    """Probe the entire allocation before selecting a full step of idle nodes."""
     queue = _output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING", "-o", "%i %D %N"])
     rows = [row for row in map(str.split, queue.splitlines()) if row and row[0] == job]
-    if len(rows) != 1 or rows[0][1] != "8" or not job.isdecimal():
-        raise ValueError("ckpt_restart requires the specified running eight-node allocation")
+    if len(rows) != 1 or not job.isdecimal():
+        raise ValueError("ckpt_restart requires the specified running allocation")
+    count = int(rows[0][1])
+    if (not components and count != 8) or count < required_nodes:
+        raise ValueError("ckpt_restart requires the specified running eight-node allocation"
+                         if not components else "insufficient nodes for component measurement")
     hosts = rows[0][2]
     nodes = _output(["scontrol", "show", "hostnames", hosts]).split()
-    if len(nodes) != 8 or len(set(nodes)) != 8:
-        raise ValueError("invalid eight-node allocation")
+    if len(nodes) != count or len(set(nodes)) != count:
+        raise ValueError("invalid eight-node allocation" if not components else "invalid allocation")
     return _check_idle(job, hosts, nodes, required_nodes)
 
 

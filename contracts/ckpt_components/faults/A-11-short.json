@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "sequence_id": "A-11-short",
+  "seed": 11,
+  "rng": "PCG64",
+  "world_size": 256,
+  "gpus_per_node": 8,
+  "repair": false,
+  "events": [
+    {
+      "fault_index": 1,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        34
+      ],
+      "positions": [
+        {
+          "node_index": 4,
+          "local_gpu": 2
+        }
+      ],
+      "offset": 0.20239074186485384,
+      "cumulative_lost": 1,
+      "lost_fraction": 0.00390625
+    },
+    {
+      "fault_index": 2,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        32
+      ],
+      "positions": [
+        {
+          "node_index": 4,
+          "local_gpu": 0
+        }
+      ],
+      "offset": 0.9221975633951501,
+      "cumulative_lost": 2,
+      "lost_fraction": 0.0078125
+    },
+    {
+      "fault_index": 3,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        204
+      ],
+      "positions": [
+        {
+          "node_index": 25,
+          "local_gpu": 4
+        }
+      ],
+      "offset": 0.9211200268174166,
+      "cumulative_lost": 3,
+      "lost_fraction": 0.01171875
+    },
+    {
+      "fault_index": 4,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        128
+      ],
+      "positions": [
+        {
+          "node_index": 16,
+          "local_gpu": 0
+        }
+      ],
+      "offset": 0.6193605429160878,
+      "cumulative_lost": 4,
+      "lost_fraction": 0.015625
+    }
+  ]
+}

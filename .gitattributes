@@ -1,1 +1,2 @@
 scripts/launch_dcu.sh text eol=lf
+contracts/ckpt_components/faults/* -text

@@ -53,7 +53,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import membership, rendezvous
+from . import component_clock, membership, rendezvous
 from .ckpt_launch import attempt
 from .config import load_config
 from .launch import DEFAULT_TIMEOUT, cleanup_children, summarize, terminate
@@ -133,7 +133,7 @@ def agent(
     after the run. A killed rank simply stops writing, which is exactly the account its
     file should give.
     """
-    world_size, _ = attempt(load_config(config_path, failures_path))
+    world_size, failures = attempt(load_config(config_path, failures_path))
     ranks = node_ranks(node_id, ranks_per_node, world_size)
     if not ranks:
         raise SystemExit(
@@ -176,22 +176,57 @@ def agent(
                     stderr=subprocess.STDOUT,
                 )
 
-        running = dict(children)
-        while running:
-            for rank, child in list(running.items()):
-                code = child.poll()
-                if code is not None:
-                    if os.environ.get("RESIHP_RUN_DIR"):
-                        with (log_dir / f"exit-{rank}.json").open("w") as f:
-                            json.dump(dict(rank=rank, pid=child.pid, code=code), f)
-                    store.set(EXIT_KEY.format(rank=rank), str(int(code)))
-                    del running[rank]
-                elif store.check([KILL_KEY.format(rank=rank)]):
-                    child.kill()
-            time.sleep(membership.POLL_SECONDS)
+        victim, delay_ns = None, 0
+        if failures and os.environ.get("RESIHP_COMPONENT_STAGE") in ("m3a", "m3b"):
+            victim = failures[0].failed_rank
+            if victim in children:
+                spec = json.loads((config_path.parent / "soft-spec.json").read_text())
+                delay_ns = round(spec["reference_step_s"] * spec["offset"] * 1e9)
+        monitor(children, store, log_dir, victim, delay_ns)
     finally:
         cleanup_children(children.values())
     return {rank: int(child.returncode) for rank, child in children.items()}
+
+
+def monitor(children, store, log_dir, victim=None, delay_ns=0):
+    """Poll real child exit. Only the targeted child's own agent can inject."""
+    running, requested = dict(children), set()
+    target_start = injected = None
+    while running:
+        if victim in running and injected is None:
+            if target_start is None and store.check([component_clock.START]):
+                target_start = int(store.get(component_clock.START))
+            if target_start is not None and time.monotonic_ns() >= target_start + delay_ns:
+                if children[victim].poll() is not None:
+                    raise RuntimeError("victim exited before injection")
+                injected = time.monotonic_ns()
+                children[victim].kill()
+        for rank, child in list(running.items()):
+            code = child.poll()
+            if code is not None:
+                detected = time.monotonic_ns()
+                evidence = {}
+                if victim is not None:
+                    if rank == victim and injected is not None and code == -9:
+                        evidence = dict(target_start=target_start, injected=injected, detected=detected,
+                                        clock_id=component_clock.clock_id(), exit_code=code, fault_rank=rank)
+                        store.set(component_clock.DEATH, json.dumps(evidence))
+                    elif not store.check([component_clock.DEATH]):
+                        store.set(component_clock.EARLY, str(rank))
+                    evidence["requested_kill"] = rank in requested
+                # Publish before any NFS log write. The receipt still precedes agent exit.
+                store.set(EXIT_KEY.format(rank=rank), str(int(code)))
+                if os.environ.get("RESIHP_RUN_DIR"):
+                    with (log_dir / f"exit-{rank}.json").open("w") as f:
+                        json.dump(dict(rank=rank, pid=child.pid, code=code, **evidence), f)
+                del running[rank]
+            elif rank not in requested and store.check([KILL_KEY.format(rank=rank)]):
+                requested.add(rank)
+                child.kill()
+        interval = membership.POLL_SECONDS
+        if target_start is not None and injected is None:
+            interval = min(interval, max(0, (target_start + delay_ns - time.monotonic_ns()) / 1e9))
+        time.sleep(interval)
 
 
 # --- the controller -----------------------------------------------------------------
@@ -240,7 +275,8 @@ def controller(
             rendezvous.publish(rendezvous_dir, host, supervisor.port)
             print(f"TCPStore listening on {host}:{supervisor.port}", flush=True)
         if os.environ.get("RESIHP_METHOD") == "ckpt_restart":
-            codes = supervisor.serve_checkpoint(timeout=timeout, clock=clock)
+            codes = supervisor.serve_checkpoint(timeout=timeout, clock=clock,
+                                                mid_step=os.environ.get("RESIHP_COMPONENT_STAGE") in ("m3a", "m3b"))
         else:
             codes = supervisor.serve(timeout=timeout, clock=clock)
         if clock:
@@ -306,6 +342,8 @@ def main(argv=None) -> int:
     )
     if os.environ.get("RESIHP_METHOD") == "ckpt_restart" and scheduled:
         record, ok = summarize(exit_codes, list(exit_codes))
+        if os.environ.get("RESIHP_COMPONENT_STAGE") in ("m3a", "m3b"):
+            ok = all(exit_codes.values()) and all(exit_codes[r] == -9 for r in scheduled)
         record.update(scheduled_kills=scheduled, terminated_after_failure=sorted(set(exit_codes) - set(scheduled)))
     else:
         record, ok = summarize(exit_codes, scheduled)

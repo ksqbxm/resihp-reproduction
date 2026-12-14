@@ -1,0 +1,191 @@
+"""Prepare the frozen 14B component trials, independently of the 8B v4 matrix."""
+
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from . import ckpt_io, component_contract
+from .eval import ROOT, check_allocator, check_environment, compare, external, read, write
+from .eval_contract import RUN_ENV
+from .eval_nodes import checkpoint_nodes
+from .sample_cache import file_hash
+from scripts.run_ckpt_matrix import RUNS, verify_checkout
+
+
+def measurement(root, stage):
+    return root / stage / "measurements/measurements.json"
+
+
+def check_disk():
+    home = ckpt_io.HOME
+    subprocess.run(["df", "-h", home], check=True, stdin=subprocess.DEVNULL)
+    free = int(subprocess.check_output(["df", "-B1", "--output=avail", home],
+                                       stdin=subprocess.DEVNULL, text=True).splitlines()[-1])
+    if free < ckpt_io.COMPONENT_MIN_FREE:
+        raise OSError(f"insufficient free space: {free} bytes, need {ckpt_io.COMPONENT_MIN_FREE}")
+
+
+def previous(root, name, sha, config_id):
+    from .component_results import audit
+    path = measurement(root, name)
+    data = read(path)
+    compare("source stage", name, data["stage"])
+    compare("source commit", sha, data["commit"])
+    compare("source training identity", config_id, data["config_id"])
+    return audit(data)
+
+
+def snapshot(root, source, config_id):
+    # Check only the published index and file lengths, without pre-reading tensor data.
+    folder = root / "m2/checkpoints/iter_0000006"
+    path = folder / "index.json"
+    if path.resolve() != path:
+        raise ValueError("checkpoint path contains a symbolic link")
+    meta = read(path)
+    last = source["saves"][-1]
+    if (meta["version"] != 4 or meta["step"] != 6 or meta["cursor"] != 768
+            or meta["config_id"] != config_id or meta["effective_tokens"] != source["steps"][-1]["effective_tokens"]
+            or file_hash(path) != last["index_sha256"]
+            or path.stat().st_size != last["ranks"][0]["index_bytes"]):
+        raise ValueError("invalid M2 step-6 snapshot")
+    for r in last["ranks"]:
+        if r["writer_active"]:
+            shard = folder / f"step-6-rank-{r['rank']}.bin"
+            if shard.is_symlink() or not shard.is_file() or shard.stat().st_size != r["tensor_bytes"]:
+                raise ValueError(f"missing or truncated M2 shard: {shard}")
+    return str(path)
+
+
+def inputs(root, stage, cache, expected_cache, sha, *, dry_run=False):
+    c, spec, evidence = component_contract.build(stage, cache, verify_sources=not dry_run)
+    check_environment(spec)
+    check_allocator(os.environ)
+    compare("trusted shared cache.json SHA-256", expected_cache, evidence["cache_sha256"])
+    faults = []
+    if stage in ("m3a", "m3b"):
+        faults = [dict(event_id=0, after_iteration=6, failed_ranks=[spec["fault_rank"]])]
+        if not dry_run:
+            m1 = previous(root, "m1", sha, c.config_id)
+            m2 = previous(root, "m2", sha, c.config_id)
+            spec.update(checkpoint_path=snapshot(root, m2, c.config_id),
+                        reference_step_s=m1["windows"]["steady"]["median_s"],
+                        sources={s: file_hash(measurement(root, s)) for s in ("m1", "m2")})
+    return c, spec, evidence, {"events": faults}
+
+
+def validate_inputs(run, train, faults, world):
+    """Revalidate the submitted documents inside launch_dcu before the first srun."""
+    info = read(run / "launch.json")
+    stage = run.name
+    if (not run.is_relative_to(RUNS.resolve()) or info["stage"] != stage
+            or os.environ.get("RESIHP_METHOD") != "ckpt_restart"):
+        raise ValueError("invalid component launch")
+    verify_checkout(info["commit"])
+    c, spec, evidence, events = inputs(run.parent, stage, Path(info["cache_dir"]),
+                                      info["cache_sha256"], info["commit"])
+    compare("world", world, c.world_size)
+    compare("worker contract", spec, read(run / "configs/soft-spec.json"))
+    compare("worker configuration", asdict(c), read(train))
+    compare("faults", events, read(faults))
+    compare("shared input evidence", evidence, info["evidence_identity"])
+
+
+def failure_excerpt(run):
+    """Surface a rank error (especially a final disk recheck) without shipping logs."""
+    for attempt in sorted((run / "attempts").glob("[01]"), reverse=True):
+        for path in sorted((attempt / "events").glob("rank-*.jsonl")):
+            with path.open(encoding="utf-8", errors="replace") as events:
+                for line in events:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get("event") == "error":
+                        log = attempt / f"ranks/rank_{row['rank']}.out"
+                        return f"{log} ({row['phase']}): {row['error'][:2000]}"
+    return f"inspect {run / 'launcher.log'} and attempts/*/ranks"
+
+
+def run_stage(root, stage, args):
+    from .component_results import export
+    sha = args.expected_commit
+    verify_checkout(sha)
+    if not args.dry_run:
+        check_disk()
+    if stage == "m5":
+        data = component_contract.routes()
+        if not args.dry_run:
+            root.mkdir(mode=0o700, parents=True)
+            write(measurement(root, stage), dict(stage=stage, commit=sha, **data))
+        print("Verified frozen events:", sum(map(len, data["paths"].values())), flush=True)
+        return
+    cache = args.shared_cache_dir.resolve(strict=True)
+    c, spec, evidence, faults = inputs(root, stage, cache, args.cache_sha256, sha, dry_run=args.dry_run)
+    if args.dry_run:
+        print(stage, "world", c.world_size, "steps", c.iterations, "training identity", c.config_id)
+        return
+    compare("M5 sequence receipt", dict(stage="m5", commit=sha, **component_contract.routes()),
+            read(measurement(root, "m5")))
+    run = root / stage
+    run.mkdir(mode=0o700)
+    write(run / "configs/soft-spec.json", spec)
+    write(run / "configs/train.json", asdict(c))
+    write(run / "configs/faults.json", faults)
+    if stage == "m2":
+        print(ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.COMPONENT_MIN_FREE), flush=True)
+    # The gap applies to independent trials only, never between restart attempts.
+    last = max((p.stat().st_mtime for p in root.glob("*/status.json")), default=0)
+    if last:
+        time.sleep(max(0, min(15, 15 - (time.time() - last))))
+    job, nodes, probe = checkpoint_nodes(args.jobid, c.world_size // 8, components=True)
+    print(stage, "job", job, "nodes", nodes, "output", run, flush=True)
+    cmd = ["bash", str(ROOT / "scripts/launch_dcu.sh"), "--world-size", str(c.world_size),
+           "--config", str(run / "configs/train.json"), "--faults", str(run / "configs/faults.json"),
+           "--output-dir", str(run), "--jobid", job, "--nodelist", ",".join(nodes),
+           "--port", "0", "--timeout", "1800"]
+    env = {**os.environ, **spec["env"], **RUN_ENV, "RESIHP_METHOD": "ckpt_restart",
+           "REPO_DIR": str(ROOT), "RESIHP_IMAGE": spec["image"], "RESIHP_IFACE": "eno1",
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    for key in ("RESIHP_ATTEMPT", "SOFT_REPO", "RESIHP_VERIFY_CHECKPOINT"):
+        env.pop(key, None)
+    write(run / "launch.json", dict(stage=stage, commit=sha, argv=cmd, ordered_nodes=nodes, jobid=job,
+          preflight_argv=probe, evidence_identity=evidence, cache_dir=str(cache), cache_sha256=args.cache_sha256))
+    with (run / "launcher.log").open("x", encoding="utf-8") as log:
+        with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, env=env, stdout=log,
+                              stderr=subprocess.STDOUT, start_new_session=True) as child:
+            try:
+                code = child.wait()
+            except KeyboardInterrupt:
+                import signal
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGUSR1)
+                child.wait()
+                raise
+    if code:
+        raise RuntimeError(f"{stage} failed ({code}), {failure_excerpt(run)}")
+    verify_checkout(sha)
+    export(run)
+    print("Verified", measurement(root, stage), flush=True)
+
+
+def run(args):
+    root = external(args.output_root)
+    if not re.fullmatch("[0-9a-f]{40}", args.expected_commit):
+        raise ValueError("a lowercase published SHA-40 is required")
+    if not args.dry_run and (root.parent != RUNS.resolve() or root.name in
+                             ("atomic256-20261211-114034", "iter_0000002", "measurements")
+                             or root != args.output_root.absolute()):
+        raise ValueError("use a new direct subdirectory of e2e_runs without symlinks")
+    if args.stage != "m5":
+        if (not args.shared_cache_dir or not re.fullmatch("[0-9a-f]{64}", args.cache_sha256 or "")
+                or not args.dry_run and not (args.jobid or "").isdecimal()):
+            raise ValueError("provide --shared-cache-dir, --cache-sha256 and a running --jobid")
+        if root.is_relative_to(args.shared_cache_dir.resolve()) or args.shared_cache_dir.resolve().is_relative_to(root):
+            raise ValueError("the shared cache must be independent of the experiment root")
+    stages = ("m4dp4", "m4dp2", "m4dp1") if args.stage == "m4" else (args.stage,)
+    for stage in stages:
+        run_stage(root, stage, args)

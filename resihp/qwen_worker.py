@@ -66,15 +66,21 @@ def train(loaded, path, device):
         spec_path = root() / "configs/soft-spec.json"
         spec = read(spec_path) if spec_path.exists() else {}
         ckpt = spec.get("method") == "ckpt_restart"
+        components = spec.get("mode") == "ckpt_components"
+        m3 = components and spec["stage"] in ("m3a", "m3b")
         restart = ckpt and log.generation == 1
+        if m3:
+            from pathlib import Path
+            from .component_clock import mark
+            path = Path(spec["checkpoint_path"])
         if ckpt:
             from . import ckpt_io, ckpt_training
             compare("checkpoint launch", "ckpt_restart", os.environ.get("RESIHP_METHOD"))
-            if restart:
+            if restart or m3:
                 step = loaded.failures[0].after_iteration
                 if device.type == "cuda":
                     torch.cuda.reset_peak_memory_stats(device)
-        atomic = spec.get("mode") == ATOMIC
+        atomic = spec.get("mode") == ATOMIC or components
         if atomic:
             phase = "runtime_validation"
             check_allocator(os.environ)
@@ -101,11 +107,15 @@ def train(loaded, path, device):
         else:
             actual = None
         budget = c.memory_budget_bytes
+        if m3:
+            mark(log, "worker_ready")
         if ckpt:
             log.write("comm_start")
         ctl = ControlPlane.initialize(
             vocab_size=c.vocab, sequence_length=c.seq, memory_budget=budget
         )
+        if m3:
+            mark(log, "world_ready")
         ctl.phase_observer = lambda name, duration: log.write(
             "recovery_phase", phase=name, duration_s=duration, iteration=step
         )
@@ -145,8 +155,10 @@ def train(loaded, path, device):
                             list(stage.layer_range))
             compare("initial active ranks", list(range(c.world_size)), list(plan.active_ranks))
         ctl.build_training_groups(plan)
+        if m3:
+            mark(log, "groups_ready")
         ctl.attach_run(
-            ckpt_training.start_run(ctl, plan, device, path, log, restart) if ckpt else initial_run(
+            ckpt_training.start_run(ctl, plan, device, path, log, restart or m3, components=m3) if ckpt else initial_run(
                 plan,
                 rank=rank,
                 vocab_size=c.vocab,
@@ -161,17 +173,22 @@ def train(loaded, path, device):
             device=device,
         )
         placement(log, plan, ctl.training_run)
-        schedule = {} if restart else {e.after_iteration: e for e in loaded.failures}
+        schedule = {} if restart or components else {e.after_iteration: e for e in loaded.failures}
         failed = ()
         log.write("train_ready", iteration=step)
         if rank == 0:
             ctl.store.set("experiment/train_ready", "1")
+        if m3 and not restart:
+            # Finish all preload evidence before starting the injection clock.
+            torch.distributed.barrier(group=ctl.world_group)
         for step in range(step + 1, c.iterations + 1):
             phase = "training"
             run = ctl.training_run
             if device.type == "cuda" and not (restart and step == plan.step + 1):
                 torch.cuda.reset_peak_memory_stats(device)
             log.write("step_start", iteration=step)
+            if m3:
+                mark(log, "step_start", step, ctl.store)
             compute_start = time.monotonic_ns()
             loss = ctl.training_step()
             if loss is not None and not math.isfinite(loss):
@@ -185,9 +202,17 @@ def train(loaded, path, device):
             # Short ckpt trials measure C only at the injection boundary. The
             # contract's nominal interval is not the projected Young–Daly p.
             checkpoint_saved = step in schedule if ckpt else step % c.checkpoint_interval == 0
+            slot = None
+            if components:
+                checkpoint_saved = spec["stage"] == "m2" and step in (4, 5, 6)
             if ckpt and checkpoint_saved and rank == 0:
                 phase = "disk_space"
-                log.write("disk_space", iteration=step, **ckpt_io.check_space(c))
+                if components:
+                    space = ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.COMPONENT_MIN_FREE)
+                    slot = ckpt_io.reserve_slot(root(), step)
+                else:
+                    space = ckpt_io.check_space(c)
+                log.write("disk_space", iteration=step, **space)
             cursor = commit_progress(run, plan, ctl.world_group)
             if cursor != step:
                 raise RuntimeError("committed cursor differs from training step")
@@ -196,8 +221,9 @@ def train(loaded, path, device):
                 phase = "checkpoint"
                 log.write("checkpoint_start", iteration=step)
                 if ckpt:
-                    destination = path.parent.parent / f"iter_{cursor:07d}" / "index.json"
-                    io = ckpt_io.save(run, destination, plan, ctl.world_group, rank == 0)
+                    directory = root() / "checkpoints" if components else path.parent.parent
+                    destination = directory / f"iter_{cursor:07d}" / "index.json"
+                    io = ckpt_io.save(run, destination, plan, ctl.world_group, rank == 0, slot=slot)
                     save_s = io["duration_s"]
                     log.write("checkpoint_save", **io)
                     if spec.get("diagnostic") and os.environ.get("RESIHP_VERIFY_CHECKPOINT") == "1":
@@ -211,6 +237,8 @@ def train(loaded, path, device):
                 iteration=step,
                 compute_only_s=compute_only_s,
                 checkpoint_saved=checkpoint_saved,
+                **(dict(lr=run.runtime.optimizer.adam.param_groups[0]["lr"],
+                        optimizer_step=run.runtime.optimizer.completed) if components else {}),
                 save_s=save_s,
                 role_active=run is not None,
                 loss=loss,
@@ -221,6 +249,13 @@ def train(loaded, path, device):
                     torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
                 ),
             )
+            if m3:
+                if not restart:
+                    raise RuntimeError("fault missed the requested training step")
+                mark(log, "commit", step)
+            if slot is not None and step in (4, 5):
+                phase = "checkpoint_cleanup"
+                log.write("checkpoint_cleanup", **slot.retire())
             event = schedule.get(step)
             if step == c.iterations and rank == 0:
                 ctl.store.set("experiment/last_commit", "1")

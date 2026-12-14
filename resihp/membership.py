@@ -187,8 +187,10 @@ class Supervisor:
                 )
             time.sleep(POLL_SECONDS)
 
-    def serve_checkpoint(self, *, timeout, clock):
+    def serve_checkpoint(self, *, timeout, clock, mid_step=False):
         """Detect an injected exit once and reap the whole job, without boundaries."""
+        from . import component_clock
+
         deadline = time.monotonic() + timeout
         stopping = False
         try:
@@ -198,19 +200,37 @@ class Supervisor:
                 if clock.schedule and not stopping and self.exit_codes:
                     event, = clock.schedule
                     targets = list(event.failed_ranks)
-                    if clock.targets != targets or self.exit_codes != {r: -9 for r in targets}:
+                    if mid_step:
+                        if (self.store.check([component_clock.EARLY])
+                                or not self.store.check([component_clock.DEATH])):
+                            raise RuntimeError(f"unexpected pre-injection worker exit: {self.exit_codes}")
+                        evidence = json.loads(self.store.get(component_clock.DEATH))
+                        if [evidence["fault_rank"]] != targets or evidence["exit_code"] != -9:
+                            raise RuntimeError("invalid agent exit report")
+                        component_clock.send("supervisor", agent=evidence)
+                        clock.targets.extend(targets)
+                        clock.events.write("injection", event_id=event.event_id,
+                                           iteration=event.after_iteration, failed_ranks=targets, targets=targets)
+                    elif clock.targets != targets or self.exit_codes != {r: -9 for r in targets}:
                         raise RuntimeError(f"unexpected worker exit: {self.exit_codes}")
                     clock.events.write("failure_detected", event_id=event.event_id,
                                        iteration=event.after_iteration, targets=targets)
                     stopping = True
                     self.kill_all()
-                if any(code != (-9 if stopping else 0) for code in self.exit_codes.values()):
+                if mid_step and stopping:
+                    bad = any(code == 0 or (rank in clock.targets and code != -9)
+                              for rank, code in self.exit_codes.items())
+                else:
+                    bad = any(code != (-9 if stopping else 0) for code in self.exit_codes.values())
+                if bad:
                     raise RuntimeError(f"worker failed: {self.exit_codes}")
                 if not self.alive:
                     break
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"workers did not exit: {self.alive}")
                 time.sleep(POLL_SECONDS)
+            if mid_step and stopping and self.store.check([component_clock.EARLY]):
+                raise RuntimeError("peer process exited before agent detection")
             if not stopping:
                 # Rank 0 can signal its last commit between poll() and _reap().
                 clock.poll(self.store)

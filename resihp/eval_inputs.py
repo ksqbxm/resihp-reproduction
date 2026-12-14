@@ -1,4 +1,4 @@
-"""Read the standalone 8B shared cache without a reference training run.
+"""Read the shared cache without a reference training run.
 
 SOFT fa70f21: experiments/e2e_eval/{config,entrypoint}.py,
 Megatron-LM/megatron/core/transformer/transformer_config.py,
@@ -16,7 +16,7 @@ LAYERNORM_EPSILON = 1e-5
 TRAINING_FLAGS = dict(calculate_per_token_loss=False, scaled_init=True, eod_mask_loss=False)
 
 
-def shared_inputs(spec, cache):
+def shared_inputs(spec, cache, *, padded_vocab=PADDED_VOCAB_SIZE):
     """Return model/data evidence and effective options. Workers report the runtime."""
     from .eval import compare, effective_model, read
 
@@ -67,7 +67,7 @@ def shared_inputs(spec, cache):
     m = contract["model"]
     model = effective_model(SimpleNamespace(
         num_layers=m["layers"], model_dim=m["hidden"], ffn=m["ffn"], num_heads=m["heads"],
-        groups=m["groups"], kv=m["kv"], recompute=spec["recompute"], vocab=PADDED_VOCAB_SIZE,
+        groups=m["groups"], kv=m["kv"], recompute=spec["recompute"], vocab=padded_vocab,
         rms_eps=LAYERNORM_EPSILON, dropout=contract["optimizer"]["hidden_dropout"],
         batch_size=contract["gbs"], seed=contract["seed"],
     ), effective["eod_mask_loss"])

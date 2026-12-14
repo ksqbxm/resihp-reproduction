@@ -74,12 +74,19 @@ FAILURES="${RESIHP_FAULTS:-$REPO_DIR/configs/failures_dcu_${SCALE}.json}"
 
 if [ "$PHASE" = "login" ]; then
     [ -n "$SCALE" ] && [ -n "$JOBID" ] && [ -n "$NODELIST" ] && [ -n "$NODES" ] || usage
+    unset RESIHP_COMPONENT_STAGE RESIHP_FAULT_RANK RESIHP_CLOCK
     if [[ ${E2E:-0} == 1 ]]; then
         [[ -n ${RESIHP_CONFIG:-} && -n ${RESIHP_FAULTS:-} && ${RESIHP_RUN_DIR:-} == /* ]] || usage
         RUN_DIR=$(realpath -m "$RESIHP_RUN_DIR")
         REPO_REAL=$(realpath "$REPO_DIR")
         [[ "$RUN_DIR" != "$REPO_REAL" && "$RUN_DIR" != "$REPO_REAL/"* ]] || usage
         MODE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$RUN_DIR/configs/soft-spec.json")
+        if [[ "$MODE" == ckpt_components ]]; then
+            RESIHP_COMPONENT_STAGE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "$RUN_DIR/configs/soft-spec.json")
+            export RESIHP_COMPONENT_STAGE
+            # Reuse ordered node selection and local preflight. No SOFT dependency.
+            MODE=atomic256
+        fi
         if [[ "$MODE" != atomic256 ]]; then
             probe=("${PYTHON:-python3}" "${SOFT_REPO:-/public/home/qianyj1/harry/lxh/SOFT}/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
         fi
@@ -142,6 +149,9 @@ launch_step() {
             scontrol show hostnames "$NODELIST" > "$RUN_DIR/nodelist.txt"
         fi
     fi
+    if [[ -n ${RESIHP_CLOCK:-} && "$RESIHP_ATTEMPT" == 1 ]]; then
+        python3 -B -m resihp.component_clock restart
+    fi
     set +e
     trap ':' USR1
     srun "${STEP_ARGS[@]}" --jobid="$JOBID" --overlap --export=ALL \
@@ -177,6 +187,21 @@ launch_step() {
 }
 
 if [[ "$PHASE" == login ]]; then
+    if [[ ${RESIHP_COMPONENT_STAGE:-} == m3[ab] ]]; then
+        # The observer has no GPU and survives both generations. Place it
+        # beside the old target so kill/poll and receipts use one host clock.
+        RESIHP_FAULT_RANK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fault_rank"])' "$RUN_DIR/configs/soft-spec.json")
+        [[ "$RESIHP_FAULT_RANK" == 34 ]] || exit 2
+        export RESIHP_FAULT_RANK
+        IFS=',' read -ra hosts <<<"$NODELIST"
+        srun --jobid="$JOBID" --overlap --gres=none --export=ALL --ntasks=1 -N 1 \
+             -w "${hosts[RESIHP_FAULT_RANK / 8]}" python3 -B -m resihp.component_clock observe "$IFACE" "$TIMEOUT" \
+             < /dev/null > "$RUN_DIR/observer.log" 2>&1 &
+        CLOCK_PID=$!
+        trap 'kill "$CLOCK_PID" 2>/dev/null || true; wait "$CLOCK_PID" || true' EXIT
+        RESIHP_CLOCK=$(python3 -B -m resihp.component_clock endpoint)
+        export RESIHP_CLOCK
+    fi
     launch_step
     if [[ ${RESIHP_METHOD:-} == ckpt_restart && "$STATUS" == 0 ]]; then
         # No next step until all old children, containers and the store have exited.
@@ -191,6 +216,10 @@ if [[ "$PHASE" == login ]]; then
             SCALE=$((NODES * RANKS_PER_NODE))
             launch_step
         fi
+    fi
+    if [[ -n ${RESIHP_CLOCK:-} && "$STATUS" == 0 ]]; then
+        wait "$CLOCK_PID" || STATUS=1
+        trap - EXIT
     fi
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         python3 -m resihp.eval_preflight --finish "$RUN_DIR" "$STATUS"
@@ -297,6 +326,9 @@ if [ "$PHASE" = "node" ]; then
         EXTRA_ENV+=(-e RCCL_DELAY_UNLINK_SHM=1 -e NCCL_DEBUG -e NCCL_DEBUG_SUBSYS -e NU_PREALLOC_VRAM_GB)
         if [[ ${RESIHP_METHOD:-} == ckpt_restart ]]; then
             EXTRA_ENV+=(-e RESIHP_METHOD -e RESIHP_ATTEMPT)
+            if [[ -n ${RESIHP_COMPONENT_STAGE:-} ]]; then
+                EXTRA_ENV+=(-e RESIHP_COMPONENT_STAGE -e RESIHP_FAULT_RANK -e RESIHP_CLOCK)
+            fi
         fi
     fi
     run_container() { exec docker run --rm --init "${EXTRA_ENV[@]}" --shm-size=64G --ipc=host --network=host \

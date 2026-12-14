@@ -11,6 +11,9 @@ def validate(run, train, faults, world):
     run = external(run)
     if (run / "attempts").exists():
         raise FileExistsError("existing attempt")
+    if read(run / "configs/soft-spec.json").get("mode") == "ckpt_components":
+        from .component_run import validate_inputs
+        return validate_inputs(run, train, faults, int(world))
     config, contract, schedule, evidence = prepare(run, True)
     compare("checkpoint restart method", read(run / "configs/soft-spec.json")["method"] == "ckpt_restart",
             os.environ.get("RESIHP_METHOD") == "ckpt_restart")

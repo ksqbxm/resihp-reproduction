@@ -2254,3 +2254,12 @@ Slurm、容器、DCU 和共享文件系统仍需由集群补跑验证。
 - 合并后 Git Bash 语法检查通过。18 个测试文件的 CPU/Gloo、合同、启动器、故障与导出回归共 162 项通过，2 项因需要双 HIP 设备及 Linux procfs 跳过。起初沙箱内 Git Bash 无法启动，改在本机运行模拟启动测试后通过。另补充第 2 步磁盘复查失败的报告测试，连同 worker 和矩阵测试重跑 10 项通过，计数与前组有重叠。
 - 两种 DP 缩容验证下一步样本、loss 和权重，另测非零回滚。合成四项事件通过 v4 spec、measurement schema 和固定版 SOFT validate_import 校验，保存次数依次为 0、1、0、1。两个规模各 6 个 D，未取整复算与原版预览在测试容差内一致。原始文件配对前后 SHA-256 相同。
 - 未访问集群 GPU。Slurm、容器权限、DCU、共享存储实效和正式计时仍待集群验证。合成数据不可用于性能结论。
+
+## 2026-12-14 · 14B checkpoint 分量实验
+
+- 独立工作树继续 codex/ckpt-restart-v1，C1 固定 aab2667506498562c0cae83e16112265ad03cc38。远端 ResiHP 仍为 0c9dd09ef8b1bfd4a037c106431e47a7fff1bc2f，已核对共用底座及 TCPStore 动态端口修复 52f868be95d775ba2cedfa4b5a39bd67795e99fc 均在历史中。C1 固定历史副本的本机建库、抓取和旧入口校验通过。
+- [运行交接](CKPT_COMPONENTS.md) 和 [合同、schema、验收边界](CKPT_COMPONENTS_SCHEMA.md)。新增 14B 静态 TP8×PP4、DP8/4/2/1；M2 同步写 3 次，M3 两个单次故障变体均复用第 6 步快照。未运行链、投影或 32B。新近写入和故障前预读可能让加载偏快。只在本次新建目录按文件归属清理第 4、5 步快照。
+- SOFT 75c136c733e0a659442d044837e0457e4e921e1e 的 7 份 JSON 与 SHA256SUMS 经 git cat-file 逐字节核对。M5 共 114 个事件，四序列均在第一次进入 DP4。A-11、A-22、A-33 分别在第 21、20、24 次转 DP2，末尾完好节点为 9、8、11。B-11 最终 19 个完好节点，保持 DP4。
+- **跨仓问题**。SOFT rank 0 没有 loader 导致静默空跑的修复为 54ffab8。ResiHP、ckpt 直接从 mmap 取 batch，Chameleon 40ee10c 也无相同 do_train 广播。这里仍对每个 rank 和全局样本取证。另外，原 ResiHP 的 cosine 在超过 18 步后可能反弹，本分支已对衰减进度截顶。ResiHP 0c9dd09 若扩展到 20 步仍有同风险。SOFT 的 optimizer_param_scheduler 和 Chameleon mixed_precision 已限制下界。共享缓存不足 2560 条也会影响使用同一导出的其他系统。仅只读排查，没有修改其他仓库。
+- CPU 回归两组分别 65 通过、58 通过并跳过 2 项。八进程 DP8→DP8/4 在单独的 CPU/Gloo 测试中已跑通，留作 RESIHP_TEST_DP8=1 选择项。Linux procfs 检查未在 Windows 运行。最初 Windows 沙箱内 Git Bash 无法初始化，已在本机重跑。测试曾遇到同进程缓存路径改写和节点 0 的 rank 7 注入后等待同伴退出超时，调整测试的分代环境与 Windows 子进程终止、避免重复请求终止后，两个用例在整组和单独复测都通过。合成分项、样本校验、CPU 重算、命令语法及模拟 Slurm 检查通过。
+- 未连接集群。C1 对照及 M1–M4 均待实跑。正式启动还需可信共享缓存的路径和 cache.json SHA-256，标准 18 步导出不够。M3 依赖同主机单调时钟、CPU 观察 step 以及到 eno1 的 TCP 连通性。

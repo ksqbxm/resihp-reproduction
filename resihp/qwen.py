@@ -237,7 +237,8 @@ class QwenUpdate:
         for p in self.master.values():
             p.grad.mul_(scale)
         decay_iters = c.lr_decay_iters or c.iterations
-        lr = 1e-6 + 0.5 * 9e-6 * (1 + math.cos(math.radians(180 * self.completed / decay_iters)))
+        progress = min(self.completed, decay_iters)
+        lr = 1e-6 + 0.5 * 9e-6 * (1 + math.cos(math.radians(180 * progress / decay_iters)))
         for group in self.adam.param_groups:
             group["lr"] = lr
         self.adam.step()

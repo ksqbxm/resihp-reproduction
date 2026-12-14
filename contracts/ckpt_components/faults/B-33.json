@@ -1,0 +1,369 @@
+{
+  "schema_version": 1,
+  "sequence_id": "B-33",
+  "seed": 33,
+  "rng": "PCG64",
+  "world_size": 256,
+  "gpus_per_node": 8,
+  "repair": false,
+  "events": [
+    {
+      "fault_index": 1,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        225
+      ],
+      "positions": [
+        {
+          "node_index": 28,
+          "local_gpu": 1
+        }
+      ],
+      "offset": 0.010934867946951088,
+      "cumulative_lost": 1,
+      "lost_fraction": 0.00390625
+    },
+    {
+      "fault_index": 2,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        113
+      ],
+      "positions": [
+        {
+          "node_index": 14,
+          "local_gpu": 1
+        }
+      ],
+      "offset": 0.5095994253516087,
+      "cumulative_lost": 2,
+      "lost_fraction": 0.0078125
+    },
+    {
+      "fault_index": 3,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        96
+      ],
+      "positions": [
+        {
+          "node_index": 12,
+          "local_gpu": 0
+        }
+      ],
+      "offset": 0.2098991572921235,
+      "cumulative_lost": 3,
+      "lost_fraction": 0.01171875
+    },
+    {
+      "fault_index": 4,
+      "kind": "node_failure",
+      "failed_ranks": [
+        144,
+        145,
+        146,
+        147,
+        148,
+        149,
+        150,
+        151
+      ],
+      "positions": [
+        {
+          "node_index": 18,
+          "local_gpu": 0
+        },
+        {
+          "node_index": 18,
+          "local_gpu": 1
+        },
+        {
+          "node_index": 18,
+          "local_gpu": 2
+        },
+        {
+          "node_index": 18,
+          "local_gpu": 3
+        },
+        {
+          "node_index": 18,
+          "local_gpu": 4
+        },
+        {
+          "node_index": 18,
+          "local_gpu": 5
+        },
+        {
+          "node_index": 18,
+          "local_gpu": 6
+        },
+        {
+          "node_index": 18,
+          "local_gpu": 7
+        }
+      ],
+      "offset": 0.722169751066512,
+      "cumulative_lost": 11,
+      "lost_fraction": 0.04296875
+    },
+    {
+      "fault_index": 5,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        213
+      ],
+      "positions": [
+        {
+          "node_index": 26,
+          "local_gpu": 5
+        }
+      ],
+      "offset": 0.7394480254175464,
+      "cumulative_lost": 12,
+      "lost_fraction": 0.046875
+    },
+    {
+      "fault_index": 6,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        233
+      ],
+      "positions": [
+        {
+          "node_index": 29,
+          "local_gpu": 1
+        }
+      ],
+      "offset": 0.1980380161083105,
+      "cumulative_lost": 13,
+      "lost_fraction": 0.05078125
+    },
+    {
+      "fault_index": 7,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        72
+      ],
+      "positions": [
+        {
+          "node_index": 9,
+          "local_gpu": 0
+        }
+      ],
+      "offset": 0.1423969727004848,
+      "cumulative_lost": 14,
+      "lost_fraction": 0.0546875
+    },
+    {
+      "fault_index": 8,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        61
+      ],
+      "positions": [
+        {
+          "node_index": 7,
+          "local_gpu": 5
+        }
+      ],
+      "offset": 0.04954869593329614,
+      "cumulative_lost": 15,
+      "lost_fraction": 0.05859375
+    },
+    {
+      "fault_index": 9,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        131
+      ],
+      "positions": [
+        {
+          "node_index": 16,
+          "local_gpu": 3
+        }
+      ],
+      "offset": 0.4663093608881449,
+      "cumulative_lost": 16,
+      "lost_fraction": 0.0625
+    },
+    {
+      "fault_index": 10,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        154
+      ],
+      "positions": [
+        {
+          "node_index": 19,
+          "local_gpu": 2
+        }
+      ],
+      "offset": 0.9403369862363807,
+      "cumulative_lost": 17,
+      "lost_fraction": 0.06640625
+    },
+    {
+      "fault_index": 11,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        60
+      ],
+      "positions": [
+        {
+          "node_index": 7,
+          "local_gpu": 4
+        }
+      ],
+      "offset": 0.8118940866902865,
+      "cumulative_lost": 18,
+      "lost_fraction": 0.0703125
+    },
+    {
+      "fault_index": 12,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        88
+      ],
+      "positions": [
+        {
+          "node_index": 11,
+          "local_gpu": 0
+        }
+      ],
+      "offset": 0.5511199459748546,
+      "cumulative_lost": 19,
+      "lost_fraction": 0.07421875
+    },
+    {
+      "fault_index": 13,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        238
+      ],
+      "positions": [
+        {
+          "node_index": 29,
+          "local_gpu": 6
+        }
+      ],
+      "offset": 0.07678131798185717,
+      "cumulative_lost": 20,
+      "lost_fraction": 0.078125
+    },
+    {
+      "fault_index": 14,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        194
+      ],
+      "positions": [
+        {
+          "node_index": 24,
+          "local_gpu": 2
+        }
+      ],
+      "offset": 0.41755303850648373,
+      "cumulative_lost": 21,
+      "lost_fraction": 0.08203125
+    },
+    {
+      "fault_index": 15,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        218
+      ],
+      "positions": [
+        {
+          "node_index": 27,
+          "local_gpu": 2
+        }
+      ],
+      "offset": 0.9496326212453282,
+      "cumulative_lost": 22,
+      "lost_fraction": 0.0859375
+    },
+    {
+      "fault_index": 16,
+      "kind": "node_failure",
+      "failed_ranks": [
+        120,
+        121,
+        122,
+        123,
+        124,
+        125,
+        126,
+        127
+      ],
+      "positions": [
+        {
+          "node_index": 15,
+          "local_gpu": 0
+        },
+        {
+          "node_index": 15,
+          "local_gpu": 1
+        },
+        {
+          "node_index": 15,
+          "local_gpu": 2
+        },
+        {
+          "node_index": 15,
+          "local_gpu": 3
+        },
+        {
+          "node_index": 15,
+          "local_gpu": 4
+        },
+        {
+          "node_index": 15,
+          "local_gpu": 5
+        },
+        {
+          "node_index": 15,
+          "local_gpu": 6
+        },
+        {
+          "node_index": 15,
+          "local_gpu": 7
+        }
+      ],
+      "offset": 0.3650965376595263,
+      "cumulative_lost": 30,
+      "lost_fraction": 0.1171875
+    },
+    {
+      "fault_index": 17,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        89
+      ],
+      "positions": [
+        {
+          "node_index": 11,
+          "local_gpu": 1
+        }
+      ],
+      "offset": 0.9307744822936075,
+      "cumulative_lost": 31,
+      "lost_fraction": 0.12109375
+    },
+    {
+      "fault_index": 18,
+      "kind": "single_gpu",
+      "failed_ranks": [
+        45
+      ],
+      "positions": [
+        {
+          "node_index": 5,
+          "local_gpu": 5
+        }
+      ],
+      "offset": 0.8568917498755815,
+      "cumulative_lost": 32,
+      "lost_fraction": 0.125
+    }
+  ]
+}

@@ -22,6 +22,17 @@ def survivors(config, failed=(13,)):
 def attempt(loaded):
     if os.environ.get("RESIHP_METHOD") != "ckpt_restart":
         return loaded.train.world_size, loaded.failures
+    component = os.environ.get("RESIHP_COMPONENT_STAGE")
+    if component in ("m3a", "m3b"):
+        if (len(loaded.failures) != 1 or loaded.failures[0].failed_ranks != (34,)
+                or loaded.failures[0].after_iteration != 6):
+            raise ValueError("invalid component restart fault")
+        index = int(os.environ.get("RESIHP_ATTEMPT", 0))
+        if index == 0:
+            return loaded.train.world_size, loaded.failures
+        if index != 1:
+            raise ValueError("invalid component restart attempt")
+        return len(restart_ranks(loaded, component)), ()
     if loaded.failures and (
         len(loaded.failures) != 1 or loaded.failures[0].failed_ranks != (13,)
         or loaded.failures[0].after_iteration != 2
@@ -35,6 +46,12 @@ def attempt(loaded):
     return len(survivors(loaded.train)), ()
 
 
+def restart_ranks(loaded, component):
+    if component == "m3a":
+        return list(range(loaded.train.world_size))
+    return survivors(loaded.train, loaded.failures[0].failed_ranks)
+
+
 def restart_nodes(run):
     """After the first srun drains, accept only the planned whole-job stop."""
     loaded = load_config(run / "configs/train.json", run / "configs/faults.json")
@@ -43,11 +60,15 @@ def restart_nodes(run):
     old = run / "attempts/0"
     nodes = (old / "nodelist.txt").read_text().splitlines()
     events = [json.loads(line) for line in (old / "events/rank-controller.jsonl").read_text().splitlines()]
-    if (not events or events[-1]["event"] != "exit_codes"
-            or events[-1]["codes"] != {str(r): -9 for r in range(loaded.train.world_size)}
-            or [e["targets"] for e in events if e["event"] == "failure_detected"] != [[13]]):
+    component = os.environ.get("RESIHP_COMPONENT_STAGE")
+    targets = list(loaded.failures[0].failed_ranks)
+    codes = events[-1]["codes"] if events and events[-1]["event"] == "exit_codes" else {}
+    if (set(codes) != {str(r) for r in range(loaded.train.world_size)}
+            or any(codes[str(r)] != -9 for r in targets)
+            or any(not code or (not component and code != -9) for code in codes.values())
+            or [e["targets"] for e in events if e["event"] == "failure_detected"] != [targets]):
         raise RuntimeError("previous generation has no verified full stop")
-    return [nodes[r // 8] for r in survivors(loaded.train)[::8]]
+    return [nodes[r // 8] for r in restart_ranks(loaded, component)[::8]]
 
 
 if __name__ == "__main__":
