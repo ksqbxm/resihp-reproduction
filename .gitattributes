@@ -1,1 +1,2 @@
 scripts/launch_dcu.sh text eol=lf
+contracts/resihp_chain/faults/* text eol=lf

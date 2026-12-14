@@ -4,7 +4,20 @@ import hashlib
 import json
 from pathlib import Path
 
-import numpy as np
+
+def verify_batch(rows, step, gbs, hashes):
+    """Verify SOFT's ordered 128-row witnesses, including a mid-batch cycle wrap."""
+    from .chain_contract import digest
+
+    if step < 1 or not hashes or gbs <= 0 or gbs % 128 or len(rows) != gbs:
+        raise ValueError("invalid shared batch dimensions")
+    for offset in range(0, gbs, 128):
+        block = ((step - 1) * gbs + offset) // 128 % len(hashes)
+        group = rows[offset:offset+128]
+        if ([r[0] for r in group] != list(range(128 * block, 128 * (block + 1)))
+                or digest(group) != hashes[block]):
+            raise ValueError(f"shared sample mismatch at step {step}, block {block}")
+    return digest(rows)
 
 
 def file_hash(path):
@@ -44,6 +57,8 @@ def committed_batch(rows, step, gbs, seq):
 
 class Samples:
     def __init__(self, config, *, verify=False):
+        import numpy as np
+
         root = Path(config.cache).parent
         self.manifest = m = json.loads(Path(config.cache).read_text(encoding="utf-8"))
         if (m["schema_version"], m["seq_length"], m["seed"], m["split"]) != (
@@ -65,11 +80,16 @@ class Samples:
                 raise ValueError(f"sample cache shape mismatch: {key}")
             if key != "loss_mask" and a.dtype.kind not in "iu":
                 raise ValueError(f"expected integer array: {key}")
-        if n < config.batch_size * config.iterations:
+        window = config.batch_size * config.iterations
+        if config.chain:
+            window = n
+            if n < config.batch_size or n % 128:
+                raise ValueError("invalid shared sample cycle")
+        if n < window:
             raise ValueError("sample cache does not cover training window")
         if verify:
-            for start in range(0, config.iterations * config.batch_size, 4096):
-                stop = min(start + 4096, config.iterations * config.batch_size)
+            for start in range(0, window, 4096):
+                stop = min(start + 4096, window)
                 if not np.array_equal(
                     self.arrays["sample_ids"][start:stop], np.arange(start, stop)
                 ):
@@ -77,10 +97,16 @@ class Samples:
         self.config = config
 
     def batch(self, cursor):
+        import numpy as np
         import torch
 
         c = self.config
-        sl = slice(cursor * c.batch_size, (cursor + 1) * c.batch_size)
+        n = len(self.arrays["sample_ids"])
+        start = cursor * c.batch_size
+        if c.chain:
+            start %= n
+        stop = start + c.batch_size
+        sl = np.arange(start, stop) % n if c.chain and stop > n else slice(start, stop)
         rows = {k: v[sl] for k, v in self.arrays.items()}
         for key in ("labels", "tokens"):
             if ((rows[key] < 0) | (rows[key] >= c.vocab)).any():

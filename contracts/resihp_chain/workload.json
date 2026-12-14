@@ -1,0 +1,54 @@
+{
+  "model": {
+    "layers": 40,
+    "hidden": 5120,
+    "ffn": 17408,
+    "heads": 40,
+    "groups": 8,
+    "kv": 128
+  },
+  "model_name": "14b",
+  "mbs": 1,
+  "seq_length": 2048,
+  "dtype": "bf16",
+  "seed": 1234,
+  "tokenizer": "/public/home/qianyj1/yuhui/models/Qwen3-8B",
+  "data_path": "/public/home/qianyj1/yuhui/data/qwen-alpaca/alpaca_text_document",
+  "split": "98,1,1",
+  "recompute": {
+    "granularity": "full",
+    "method": "uniform",
+    "num_layers": 1
+  },
+  "architecture": {
+    "position": "rope",
+    "rotary_base": 1000000,
+    "attention": "GQA",
+    "activation": "swiglu",
+    "normalization": "RMSNorm",
+    "qk_layernorm": true,
+    "bias_linear": false,
+    "tied_embeddings": false,
+    "attention_softmax_in_fp32": true
+  },
+  "optimizer": {
+    "name": "adam",
+    "lr": 1e-05,
+    "min_lr": 1e-06,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "eps": 1e-08,
+    "weight_decay": 0.01,
+    "clip_grad": 1,
+    "decay": "cosine",
+    "warmup_iters": 0,
+    "init_std": 0.02,
+    "hidden_dropout": 0.1,
+    "attention_dropout": 0.1
+  },
+  "measurement_semantics": "soft-chain-v2",
+  "padded_vocab_size": 152576,
+  "sample_cycle": 192000
+}
