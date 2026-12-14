@@ -28,7 +28,7 @@
 | 字段 | 含义与约束 |
 |---|---|
 | schema_version、method、runtime | 1、ckpt_restart、resihp |
-| provenance | commit 为本仓 SHA-40，soft_commit 为冻结合同来源。sources 按分项记录原始运行目录、相对文件和 SHA-256。faults_sha256 含七份 JSON。evidence 保留输入和有效模型身份。|
+| provenance | commit 为 M2 及后续 GPU 分项的 SHA-40，soft_commit 为冻结合同来源。sources 按分项记录实际 commit、原始运行目录、相对文件和 SHA-256。仅允许修复前 63addc0 的 M5 和 M1 跨版本沿用。faults_sha256 含七份 JSON。evidence 保留输入和有效模型身份。|
 | training_contract、training_fingerprint | 初始公共训练合同及其与输入哈希、有效模型、样本锚点的联合 SHA-256。实际 DP、节点、物理映射和 microbatch 数见 attempts。|
 | baseline、scaled_training.m4dp4 / m4dp2 / m4dp1 | 各 20 步，累计 2560 样本。windows.all_20 是 SOFT 全部 20 步口径，windows.steady 为第 4–20 步。各含 iterations、median_s、mean_s、std_s、cv 和 samples_per_s。t0_all_20_s 和 t0_s 分别为两窗口中位数。|
 | steps、checkpoint_training | 第一步从 rank 0 的 step_start 至 commit，此后 duration_s 从上次 commit 至本次 commit，含步间间隙。interval_start_ns、start_ns、end_ns 和 train_step_s 同时给出。另有 lr、loss、consumed_samples、effective_tokens、samples_sha256、128/duration_s 和按逻辑 rank 排列的峰值显存 peak_bytes_by_rank。显存取 torch.cuda.max_memory_allocated。M2 训练步含保存，不能代替 t0。|
@@ -39,6 +39,8 @@
 | validation | 状态、8 个分项和 114 个路径事件。独立 validation.json 另有提交、训练指纹、总表文件哈希。|
 
 ## 保存、加载和重启计时
+
+NFSv3 修复后的 attempts[].endpoint 额外包含 transport=tcp、agents、bootstrap_port 和 exchange_s。控制器收到全部节点确认后才发布审计回执。exchange_s 是地址交换耗时，包含在进程启动中，不重复加入分段总和。旧版 M1 保留原有端口回执。
 
 - ranks 数组含 physical rank（rank）、logical_rank、node、start_ns、end_ns、duration_s、bytes、index_bytes、tensor_bytes、bytes_per_s。I/O 汇总含 min_s、p50_s、p95_s、max_s、slowest_rank、bytes、bytes_per_s、effective_gb_s 及 effective_gib_s。
 - 保存从发起到所有分片 fsync、原子重命名、rank 0 发布索引并通知完成。同步路径下 save_s、total_write_s 和 blocking_s 均为跨卡最大阻塞时间。rank 0 的 publish_from_start_s 单列至原子发布的本地时间。writer_active 只在物理 0–31 为真。移除前核对本次新建目录、文件白名单、inode、链接数和大小。永不递归删除。

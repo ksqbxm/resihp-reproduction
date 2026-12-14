@@ -16,6 +16,21 @@ from .sample_cache import file_hash
 from scripts.run_ckpt_matrix import RUNS, verify_checkout
 
 
+PRE_NFS_COMMIT = "63addc050aaddbcb2ac5e4242ee6899d68949176"
+
+
+def check_source_commit(stage, expected, actual):
+    """Allow the already launched M5/M1 only. M2 and its consumers stay on one SHA."""
+    if stage in ("m5", "m1") and actual == PRE_NFS_COMMIT:
+        return
+    compare(f"{stage} source commit", expected, actual)
+
+
+def check_routes(receipt, sha):
+    check_source_commit("m5", sha, receipt["commit"])
+    compare("M5 sequence receipt", dict(stage="m5", commit=receipt["commit"], **component_contract.routes()), receipt)
+
+
 def measurement(root, stage):
     return root / stage / "measurements/measurements.json"
 
@@ -34,7 +49,7 @@ def previous(root, name, sha, config_id):
     path = measurement(root, name)
     data = read(path)
     compare("source stage", name, data["stage"])
-    compare("source commit", sha, data["commit"])
+    check_source_commit(name, sha, data["commit"])
     compare("source training identity", config_id, data["config_id"])
     return audit(data)
 
@@ -128,8 +143,7 @@ def run_stage(root, stage, args):
     if args.dry_run:
         print(stage, "world", c.world_size, "steps", c.iterations, "training identity", c.config_id)
         return
-    compare("M5 sequence receipt", dict(stage="m5", commit=sha, **component_contract.routes()),
-            read(measurement(root, "m5")))
+    check_routes(read(measurement(root, "m5")), sha)
     run = root / stage
     run.mkdir(mode=0o700)
     write(run / "configs/soft-spec.json", spec)

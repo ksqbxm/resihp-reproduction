@@ -2263,3 +2263,19 @@ Slurm、容器、DCU 和共享文件系统仍需由集群补跑验证。
 - **跨仓问题**。SOFT rank 0 没有 loader 导致静默空跑的修复为 54ffab8。ResiHP、ckpt 直接从 mmap 取 batch，Chameleon 40ee10c 也无相同 do_train 广播。这里仍对每个 rank 和全局样本取证。另外，原 ResiHP 的 cosine 在超过 18 步后可能反弹，本分支已对衰减进度截顶。ResiHP 0c9dd09 若扩展到 20 步仍有同风险。SOFT 的 optimizer_param_scheduler 和 Chameleon mixed_precision 已限制下界。共享缓存不足 2560 条也会影响使用同一导出的其他系统。仅只读排查，没有修改其他仓库。
 - CPU 回归两组分别 65 通过、58 通过并跳过 2 项。八进程 DP8→DP8/4 在单独的 CPU/Gloo 测试中已跑通，留作 RESIHP_TEST_DP8=1 选择项。Linux procfs 检查未在 Windows 运行。最初 Windows 沙箱内 Git Bash 无法初始化，已在本机重跑。测试曾遇到同进程缓存路径改写和节点 0 的 rank 7 注入后等待同伴退出超时，调整测试的分代环境与 Windows 子进程终止、避免重复请求终止后，两个用例在整组和单独复测都通过。合成分项、样本校验、CPU 重算、命令语法及模拟 Slurm 检查通过。
 - 未连接集群。C1 对照及 M1–M4 均待实跑。正式启动还需可信共享缓存的路径和 cache.json SHA-256，标准 18 步导出不够。M3 依赖同主机单调时钟、CPU 观察 step 以及到 eno1 的 TCP 连通性。
+
+## 2026-12-14 · NFSv3 负缓存排查与 14B 接续
+
+根据集群反馈，/public 上的同秒发布可能令已查询过缺失路径的客户端长时间保留 ENOENT。fsync、原子 rename 和重复列目录不能证明该客户端已经看见目标文件。此次核对覆盖 ckpt 63addc0 及其共用底座 ResiHP 0c9dd09。未连接集群，未在挂载点复现实测的 600 秒时长。
+
+| 路径 | 排查及处置 |
+|---|---|
+| scripts/launch_dcu.sh、cluster.py、rendezvous.py | 实际由 controller 持有 TCPStore，agent 启动各 rank。原来有 head_ip 和 endpoint.json 两处提前查询。改为按已确定的 Slurm 节点顺序定位头节点，TCP 传送实际 eno1 和已绑定的动态端口。每代用独立目录参数的哈希识别本次交换，四个候选引导端口，最多 120 秒。收到全部节点确认才写 endpoint.json 供退出验收。 |
+| component_clock.py | M3 曾在登录节点轮询 clock_endpoint.json。改由 srun 标准输出传送观察地址，标准输入仍断开。保留连通性检查和原有统一时钟。 |
+| 进度及退出 | train_ready、last_commit、故障请求、进程退出用 TCPStore。登录节点预建 attempts 及其子目录和 checkpoints 父目录。srun 退出后才核对发布、释放和逐节点清理回执，事件读取按实际 rank 补齐目录列表。最终 component_clock.json 在观察进程退出后读取。 |
+| ckpt_io.py、qwen_worker.py | 原 DP0 各写入节点都曾提前查 index.json，故障后同客户端可能继续误判缺失。现在 rank 0 在既有提交同步前独占创建目录，每个写者只写自己的分片，聚合后原子发布并广播。加载按已确认的路径直接打开，未增加生产路径 collective、延时或改变 save_s/load_s 边界。保留 M2 轮换时的精确归属校验。未得到 ckpt 配置时终止。 |
+| 恢复底座的其他路径 | Qwen 原生保存由发布者读旧索引并用 collective 确认，tiny 的读取位于提交后的恢复边界。未发现同样的跨节点提前轮询。只读缓存和配置先于启动，M3 由控制端在 M2 完成后核对已发布的索引及分片长度。 |
+
+**跨仓风险**。ResiHP 0c9dd09 仍有头节点、端口及 attempts 父目录问题，需在该分支同步共用修复。SOFT 已发现此类故障，本机可见其修复工作树正在改造 store_launch 与标记文件。Chameleon 40ee10c 的 cluster.py、atomic_launch.py 中 authkey、endpoint 及阶段标记轮询需另行核对处理。本次只提交 ckpt 分支，未改其他工作区。
+
+**接续与验收**。新增 scripts/ckpt14_handoff.py，按 r3 发布信息只读验签 192000 行共享缓存，复核 M1 第 2–20 步中位数和 20 个样本批次。仅允许固定的 63addc0 M5/M1 跨版本，旧测量保持原字节。新总表逐阶段记录提交与哈希。整组本地 CPU/TCP/Gloo 和模拟 Slurm 回归 116 项通过、2 项跳过（Linux procfs 和可选的八进程 DP8）；随后分量及交接测试 5 项通过，与前组有重叠。覆盖禁止任何路径查找的 32/16 agent 交换、端口被占用、过期回执、缺失节点、持续负缓存、陈旧目录列表、真实 rank 7 退出及重启、旧版 M1/M5 组合验收与 5% 边界。实际节点 DNS、网络、NFS、DCU 有待服务器验证。

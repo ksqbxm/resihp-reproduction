@@ -101,13 +101,16 @@ def child():
 
 
 def test_node_zero_rank_seven_exit_and_restart(tmp_path, monkeypatch):
+    from queue import Queue
     pytest.importorskip("torch.distributed")
     monkeypatch.setenv("RESIHP_RUN_DIR", str(tmp_path))
     monkeypatch.setenv("RESIHP_FAULT_RANK", "7")
     host = "127.0.0.1"
     with ThreadPoolExecutor(max_workers=2) as pool:
-        observer = pool.submit(component_clock.observe, tmp_path, host, 255)
-        monkeypatch.setenv("RESIHP_CLOCK", component_clock.endpoint(tmp_path, 5))
+        ready = Queue()
+        observer = pool.submit(component_clock.observe, tmp_path, host, 255, ready.put)
+        monkeypatch.setenv("RESIHP_CLOCK", ready.get(timeout=5))
+        component_clock.send("probe")
         for generation in (0, 1):
             monkeypatch.setenv("RESIHP_ATTEMPT", str(generation))
             if generation:
@@ -168,7 +171,7 @@ def test_component_clock_launch_step(tmp_path):
 python3() {
     case "$*" in
         *eval_preflight*) return 0 ;;
-        *component_clock*endpoint*) echo 127.0.0.1:123 ;;
+        *component_clock*probe*) test "$RESIHP_CLOCK" == 127.0.0.1:123 ;;
         *component_clock*restart*) test -f attempts/0/nodes/31.cleanup && echo restart >> steps ;;
         *ckpt_launch*) echo "$POST" ;;
         *) "$PY" -B "$@" ;;
@@ -179,12 +182,13 @@ srun() {
     if [[ "$*" == *"--gres=none"* ]]; then
         [[ "$*" == *"-w n04"* ]] || return 4
         echo "$RESIHP_FAULT_RANK" > observer
+        echo 127.0.0.1:123
         return 0
     fi
     [[ "$RESIHP_ATOMIC" == 1 && "$RESIHP_COMPONENT_STAGE" == m3b && "$RESIHP_CLOCK" == 127.0.0.1:123 ]] || return 3
     echo "$RESIHP_ATTEMPT $SCALE $NODES $PORT" >> steps
     mkdir -p "$RDZV/../nodes"
-    echo 10.0.0.1 > "$RDZV/head_ip"
+    [[ -d "$RDZV/../events" && -d "$RDZV/../ranks" && -d checkpoints ]] || return 6
     echo endpoint > "$RDZV/endpoint.json"
     echo endpoint > "$RDZV/released.json"
     for ((i=0; i<NODES; i++)); do echo absent > "$RDZV/../nodes/$i.cleanup"; done

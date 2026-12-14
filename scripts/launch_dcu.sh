@@ -24,8 +24,7 @@ REPO_DIR="${REPO_DIR:-/public/home/qianyj1/harry/lxh/resihp/resihp-reproduction}
 RUN_ROOT="${RUN_ROOT:-/public/home/qianyj1/harry/lxh/resihp/runs}"
 IMAGE="${RESIHP_IMAGE:-42.228.13.241:5000/jenkins/model_test_env/megatron:0.19.2-ubuntu22.04-dtk2610-py3.12-sf_b075-20261204-1146}"
 IFACE="${RESIHP_IFACE:-eno1}"
-# How long workers wait for node 0 to publish its address.
-HEAD_IP_WAIT=120
+STORE_IP=""
 
 PHASE="login"
 SCALE=""; JOBID=""; NODELIST=""; NODES=""; PORT=0; TIMEOUT=1800; RDZV=""
@@ -58,6 +57,7 @@ while [ $# -gt 0 ]; do
         --rendezvous-dir)  RDZV="$2"; shift 2 ;;
         --timeout)         TIMEOUT="$2"; shift 2 ;;
         --head-ip)         HEAD_IP="$2"; shift 2 ;;
+        --store-host)      STORE_IP="$2"; shift 2 ;;
         --phase)           PHASE="$2"; shift 2 ;;
         --run-dir)         RUN_DIR="$2"; shift 2 ;;
         --script)          SCRIPT="$2"; shift 2 ;;
@@ -126,11 +126,16 @@ launch_step() {
     # Every launch, including an immediate checkpoint restart, has a private
     # endpoint. Never consume a previous controller's NFS publication.
     local attempt_dir="$RUN_DIR/attempts/$RESIHP_ATTEMPT" order="$RUN_DIR/nodelist.txt"
+    # The login preflight looked up attempts/. Create it on the same
+    # client before any remote writer can encounter a missing parent.
+    if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
+        mkdir -p "$RUN_DIR/attempts" "$RUN_DIR/checkpoints"
+        mkdir "$attempt_dir" "$attempt_dir/nodes" "$attempt_dir/events" "$attempt_dir/ranks"
+    fi
     if [[ ${RESIHP_METHOD:-} == ckpt_restart ]]; then
         export RESIHP_ATTEMPT
         RDZV="$attempt_dir/rdzv"
-        mkdir -p "$RUN_DIR/attempts"
-        mkdir "$attempt_dir" "$RDZV"
+        mkdir "$RDZV"
         order="$attempt_dir/nodelist.txt"
         PORT=0
     else
@@ -166,13 +171,7 @@ launch_step() {
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         # srun has drained the step. Require positive cleanup evidence even on
         # failure and keep the original nonzero exit code for diagnosis.
-        # Refresh directory entries before auditing receipts written over NFS.
-        for ((retry=0; retry<4; retry++)); do
-            ls -a "$RDZV" "$attempt_dir/nodes" >/dev/null 2>&1 || true
-            receipts=("$attempt_dir"/nodes/*.cleanup)
-            if [[ -s "$RDZV/released.json" && ${#receipts[@]} == "$NODES" ]]; then break; fi
-            sleep 1
-        done
+        # First look up the exact receipts after every writer has exited.
         if ! cmp -s "$RDZV/endpoint.json" "$RDZV/released.json"; then
             echo "TCPStore release not confirmed in $RDZV" >&2
             if (( STATUS == 0 )); then STATUS=1; fi
@@ -194,13 +193,22 @@ if [[ "$PHASE" == login ]]; then
         [[ "$RESIHP_FAULT_RANK" == 34 ]] || exit 2
         export RESIHP_FAULT_RANK
         IFS=',' read -ra hosts <<<"$NODELIST"
-        srun --jobid="$JOBID" --overlap --gres=none --export=ALL --ntasks=1 -N 1 \
-             -w "${hosts[RESIHP_FAULT_RANK / 8]}" python3 -B -m resihp.component_clock observe "$IFACE" "$TIMEOUT" \
-             < /dev/null > "$RUN_DIR/observer.log" 2>&1 &
+        # Receive the observer address over Slurm stdout. No NFS poll.
+        exec {CLOCK_FD}< <(
+            srun --jobid="$JOBID" --overlap --gres=none --export=ALL --ntasks=1 -N 1 \
+                 -w "${hosts[RESIHP_FAULT_RANK / 8]}" python3 -uB -m resihp.component_clock observe "$IFACE" "$TIMEOUT" \
+                 < /dev/null 2> "$RUN_DIR/observer.log"
+        )
         CLOCK_PID=$!
         trap 'kill "$CLOCK_PID" 2>/dev/null || true; wait "$CLOCK_PID" || true' EXIT
-        RESIHP_CLOCK=$(python3 -B -m resihp.component_clock endpoint)
+        if ! IFS= read -r -t 120 RESIHP_CLOCK <&"$CLOCK_FD" ||
+                [[ ! "$RESIHP_CLOCK" =~ ^[0-9.]+:[0-9]+$ ]]; then
+            echo "No valid observer address from Slurm stdout, see observer.log" >&2
+            exit 1
+        fi
+        exec {CLOCK_FD}<&-
         export RESIHP_CLOCK
+        python3 -B -m resihp.component_clock probe
     fi
     launch_step
     if [[ ${RESIHP_METHOD:-} == ckpt_restart && "$STATUS" == 0 ]]; then
@@ -208,8 +216,6 @@ if [[ "$PHASE" == login ]]; then
         if ! NODELIST=$(python3 -m resihp.ckpt_launch "$RUN_DIR"); then
             STATUS=1
         elif [[ -n "$NODELIST" ]]; then
-            # Keep the protected head. Only the new store port needs discovery.
-            if [[ -z "$HEAD_IP" ]]; then read -r HEAD_IP < "$RDZV/head_ip"; fi
             RESIHP_ATTEMPT=1
             IFS=',' read -ra hosts <<<"$NODELIST"
             NODES=${#hosts[@]}
@@ -231,8 +237,8 @@ fi
 
 # --- phase 2: one task per compute node, outside the container ---------------------
 #
-# Workers read the host's published IPv4 address once at startup, then use it to
-# connect to the controller's TCPStore (resihp/membership.py).
+# The ordered Slurm hostname locates a TCP listener that returns the live
+# store port and the training interface address.
 
 ATTEMPT_DIR="$RUN_DIR/attempts/${RESIHP_ATTEMPT:-0}"
 if [ "$PHASE" = "node" ]; then
@@ -250,29 +256,17 @@ if [ "$PHASE" = "node" ]; then
         done
         [[ -n "$NODE_ID" ]] || { echo "unexpected node $this_node" >&2; exit 2; }
     fi
-    if [ -z "$HEAD_IP" ]; then
-        if [ "$NODE_ID" = "0" ]; then
-            HEAD_IP="$(ip -4 -o addr show "$IFACE" | awk 'NR == 1 {split($4, a, "/"); print a[1]}')"
-            [ -n "$HEAD_IP" ] || { echo "node 0 has no IPv4 on $IFACE" >&2; exit 1; }
-            printf '%s\n' "$HEAD_IP" > "$RDZV/head_ip.tmp"
-            mv "$RDZV/head_ip.tmp" "$RDZV/head_ip"
-            sync "$RDZV/head_ip" "$RDZV"
-        else
-            deadline=$((SECONDS + HEAD_IP_WAIT))
-            while :; do
-                # Refresh the directory entry on this client before opening the published file.
-                ls -la -- "$RDZV" >/dev/null 2>&1 || true
-                if HEAD_IP=$(cat -- "$RDZV/head_ip" 2>/dev/null) && [[ -n "$HEAD_IP" ]]; then
-                    break
-                fi
-                if (( SECONDS >= deadline )); then
-                    echo "node $NODE_ID: no head address after ${HEAD_IP_WAIT}s" >&2; exit 1
-                fi
-                sleep 1
-            done
+    if [[ -z "$HEAD_IP" ]]; then
+        if [[ ${RESIHP_ATOMIC:-0} != 1 ]]; then
+            mapfile -t ordered < <(scontrol show hostnames "${SLURM_STEP_NODELIST:?}")
+        fi
+        HEAD_IP="${ordered[0]:?missing Slurm head hostname}"
+        if [[ "$NODE_ID" == 0 ]]; then
+            STORE_IP="$(ip -4 -o addr show "$IFACE" | awk 'NR == 1 {split($4, a, "/"); print a[1]}')"
+            [[ -n "$STORE_IP" ]] || { echo "node 0 has no IPv4 on $IFACE" >&2; exit 1; }
         fi
     fi
-    echo "node $NODE_ID ($(hostname)): head $HEAD_IP:$PORT"
+    echo "node $NODE_ID ($(hostname)): bootstrap head $HEAD_IP"
 
     # The 811-shca fabric settings. Do NOT add NCCL_MIN_NCHANNELS=32 here: it is wrong
     # for this fabric. GLOO_SOCKET_IFNAME is as load-bearing as the NCCL ones -- the
@@ -361,7 +355,7 @@ if [ "$PHASE" = "node" ]; then
         bash "$SCRIPT" --phase container \
              --scale "$SCALE" --nodes "$NODES" --ranks-per-node "$RANKS_PER_NODE" \
              --port "$PORT" --rendezvous-dir "$RDZV" --timeout "$TIMEOUT" --run-dir "$RUN_DIR" \
-             --head-ip "$HEAD_IP" --script "$SCRIPT"; }
+             --head-ip "$HEAD_IP" --store-host "$STORE_IP" --script "$SCRIPT"; }
     if [[ -n ${RESIHP_RUN_DIR:-} ]]; then
         run_container &
         DOCKER_PID=$!
@@ -412,7 +406,8 @@ if [ "$PHASE" = "container" ]; then
     if [ "$NODE_ID" = "0" ]; then
         python3 -m resihp.cluster controller \
             --config "$CONFIG" --failures "$FAILURES" \
-            --host "$HEAD_IP" --port "$PORT" --rendezvous-dir "$RDZV" --timeout "$TIMEOUT" \
+            --host "$HEAD_IP" --store-host "${STORE_IP:-$HEAD_IP}" --nodes "$NODES" \
+            --port "$PORT" --rendezvous-dir "$RDZV" --timeout "$TIMEOUT" \
             > "$CTRL" 2>&1 &
         CONTROLLER_PID=$!
     fi

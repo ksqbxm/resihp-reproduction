@@ -64,8 +64,15 @@ def train(loaded, path, device):
     phase, step = "initialize", 0
     try:
         spec_path = root() / "configs/soft-spec.json"
-        spec = read(spec_path) if spec_path.exists() else {}
+        expected_ckpt = os.environ.get("RESIHP_METHOD") == "ckpt_restart"
+        try:
+            spec = read(spec_path)
+        except FileNotFoundError:
+            if expected_ckpt:
+                raise
+            spec = {}
         ckpt = spec.get("method") == "ckpt_restart"
+        compare("checkpoint launch", expected_ckpt, ckpt)
         components = spec.get("mode") == "ckpt_components"
         m3 = components and spec["stage"] in ("m3a", "m3b")
         restart = ckpt and log.generation == 1
@@ -75,7 +82,6 @@ def train(loaded, path, device):
             path = Path(spec["checkpoint_path"])
         if ckpt:
             from . import ckpt_io, ckpt_training
-            compare("checkpoint launch", "ckpt_restart", os.environ.get("RESIHP_METHOD"))
             if restart or m3:
                 step = loaded.failures[0].after_iteration
                 if device.type == "cuda":
@@ -205,6 +211,9 @@ def train(loaded, path, device):
             slot = None
             if components:
                 checkpoint_saved = spec["stage"] == "m2" and step in (4, 5, 6)
+            if ckpt and checkpoint_saved:
+                directory = root() / "checkpoints" if components else path.parent.parent
+                destination = directory / f"iter_{step:07d}" / "index.json"
             if ckpt and checkpoint_saved and rank == 0:
                 phase = "disk_space"
                 if components:
@@ -212,6 +221,7 @@ def train(loaded, path, device):
                     slot = ckpt_io.reserve_slot(root(), step)
                 else:
                     space = ckpt_io.check_space(c)
+                    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
                 log.write("disk_space", iteration=step, **space)
             cursor = commit_progress(run, plan, ctl.world_group)
             if cursor != step:
@@ -221,9 +231,8 @@ def train(loaded, path, device):
                 phase = "checkpoint"
                 log.write("checkpoint_start", iteration=step)
                 if ckpt:
-                    directory = root() / "checkpoints" if components else path.parent.parent
-                    destination = directory / f"iter_{cursor:07d}" / "index.json"
-                    io = ckpt_io.save(run, destination, plan, ctl.world_group, rank == 0, slot=slot)
+                    io = ckpt_io.save(run, destination, plan, ctl.world_group, rank == 0,
+                                      slot=slot, reserved=True)
                     save_s = io["duration_s"]
                     log.write("checkpoint_save", **io)
                     if spec.get("diagnostic") and os.environ.get("RESIHP_VERIFY_CHECKPOINT") == "1":

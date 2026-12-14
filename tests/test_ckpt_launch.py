@@ -95,7 +95,8 @@ def test_two_controllers_with_real_tcpstore(tmp_path, monkeypatch):
             directory.mkdir(parents=True)
             result = pool.submit(cluster.controller, host=host, port=0, timeout=10,
                                  config_path="train", failures_path="faults", rendezvous_dir=directory)
-            port = rendezvous.wait_port(directory, host, timeout=10)
+            address, port = rendezvous.receive(directory, host, 0, timeout=10)
+            assert address == host
             store = membership.connect(host, port, timeout=timedelta(seconds=5))
             store.set("experiment/train_ready", "1")
             assert not store.check(["agent/0/kill"])
@@ -144,8 +145,7 @@ srun() {
     dir="attempts/$RESIHP_ATTEMPT"
     mkdir -p "$dir/nodes" "$dir/events"
     cp control "$dir/events/rank-controller.jsonl"
-    if [[ $RESIHP_ATTEMPT == 0 ]]; then echo 10.0.0.1 > "$RDZV/head_ip"; fi
-    if [[ $RESIHP_ATTEMPT == 1 && "$*" != *"--head-ip 10.0.0.1"* ]]; then return 6; fi
+    [[ -d "$dir/ranks" && -d checkpoints && ! -e "$RDZV/head_ip" ]] || return 6
     echo endpoint > "$RDZV/endpoint.json"
     echo endpoint > "$RDZV/released.json"
     for ((i=0; i<NODES; i++)); do

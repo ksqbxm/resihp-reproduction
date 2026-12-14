@@ -12,7 +12,7 @@ from .sample_cache import Samples, file_hash, witness
 
 def _attempt(run, spec, config, attempt, physical, hosts, data, issues):
     folder = run / "attempts" / str(attempt)
-    events = events_by_kind(run, [], issues, attempt)
+    events = events_by_kind(run, [], issues, attempt, len(physical))
     m3 = spec["stage"] in ("m3a", "m3b")
     failed = m3 and not attempt
     initial = 6 if m3 else 0

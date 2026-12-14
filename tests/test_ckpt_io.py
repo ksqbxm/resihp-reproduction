@@ -114,26 +114,36 @@ def test_save_without_readback_and_exact_resume(tmp_path, group, monkeypatch, dt
         ckpt_io.save(ref, path, plan, group, True)
 
 
-def test_debug_readback_and_stale_nfs_lookup(tmp_path, group, monkeypatch):
+def test_debug_readback_without_negative_nfs_lookup(tmp_path, group, monkeypatch):
     plan = build_plan(replace(cache(tmp_path), tp=1), step=0, version=0)
     run = _run(plan, group)
     run.step()
     commit_progress(run, plan, group)
     path = tmp_path / "iter_0000001/index.json"
-    ckpt_io.save(run, path, plan, group, True)
-    refreshed = []
-    read = Path.read_bytes
+    # A future reader may land on this same NFS client. Simulate a negative
+    # lookup persisting even after another client publishes the index.
+    stat, access = Path.stat, Path.open
+    negative = set()
 
-    def cached(self):
-        if not refreshed:
+    def cached_stat(self, *args, **kwargs):
+        try:
+            return stat(self, *args, **kwargs)
+        except FileNotFoundError:
+            if self.parent == path.parent:
+                negative.add(self)
+            raise
+
+    def cached_open(self, *args, **kwargs):
+        if self in negative:
             raise FileNotFoundError(self)
-        return read(self)
+        return access(self, *args, **kwargs)
 
     with monkeypatch.context() as mock:
-        mock.setattr(Path, "read_bytes", cached)
-        mock.setattr(os, "listdir", refreshed.append)
+        mock.setattr(Path, "stat", cached_stat)
+        mock.setattr(Path, "open", cached_open)
+        ckpt_io.save(run, path, plan, group, True)
         ckpt_io.verify(run, path, plan)
-    assert refreshed == [path.parent]
+        assert not negative
     with path.with_name("step-1-rank-0.bin").open("r+b") as shard:
         first = shard.read(1)[0]
         shard.seek(0)

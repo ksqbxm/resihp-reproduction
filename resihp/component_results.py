@@ -189,6 +189,7 @@ def restart(raw, steps):
 
 def audit(raw):
     """Validate the portable measurements and derive a stage without the cluster cache."""
+    from .component_run import PRE_NFS_COMMIT
     stage = raw["stage"]
     dp, end = cc.STAGES[stage]
     m3 = stage in ("m3a", "m3b")
@@ -214,7 +215,12 @@ def audit(raw):
             require(codes["34"] == -9 and all(codes.values()), "generation did not fully stop")
         else:
             require(not any(codes.values()), "abnormal worker termination")
-        require(0 < a["endpoint"]["port"] <= 65535 and a["runtime"]["hip"]
+        endpoint = a["endpoint"]
+        if raw["commit"] != PRE_NFS_COMMIT:
+            require(endpoint.get("transport") == "tcp" and endpoint["agents"] == len(a["nodes"])
+                    and 0 < endpoint["bootstrap_port"] <= 65535 and 0 <= endpoint["exchange_s"] <= 120,
+                    "incomplete TCP bootstrap evidence")
+        require(0 < endpoint["port"] <= 65535 and a["runtime"]["hip"]
                 and a["runtime"]["image"] == raw["contract"]["image"] and a["budget_bytes"] > 0,
                 "missing launch evidence")
         compare("initial cursor", 6 if m3 else 0, a["initial_step"])
@@ -279,26 +285,27 @@ def attribute_load(summary, m2):
 
 
 def assemble(root):
-    from .component_run import measurement
+    from .component_run import check_routes, check_source_commit, measurement
     raw, summaries, sources = {}, {}, {}
     for stage in ("m5", *cc.STAGES):
         path = measurement(root, stage)
         data = read(path)
         compare("stage", stage, data["stage"])
         sources[stage] = dict(file=path.relative_to(root).as_posix(), sha256=file_hash(path),
-                              run=data.get("source_run", "CPU"))
+                              run=data.get("source_run", "CPU"), commit=data["commit"])
         if stage == "m5":
             routes = data
             continue
         raw[stage] = data
         summaries[stage] = audit(data)
     base, m2 = summaries["m1"], summaries["m2"]
-    commit = raw["m1"]["commit"]
+    commit = raw["m2"]["commit"]
     config_id = raw["m1"]["config_id"]
-    compare("M5 frozen evidence", dict(stage="m5", commit=commit, **cc.routes()), routes)
+    check_routes(routes, commit)
     all_samples = {s["iteration"]: s["samples_sha256"] for s in base["steps"]}
     for stage, data in raw.items():
-        compare("same training identity", (commit, config_id), (data["commit"], data["config_id"]))
+        check_source_commit(stage, commit, data["commit"])
+        compare("same training identity", config_id, data["config_id"])
         for step in summaries[stage]["steps"]:
             compare("same global sample order", all_samples[step["iteration"]], step["samples_sha256"])
     effects = {}

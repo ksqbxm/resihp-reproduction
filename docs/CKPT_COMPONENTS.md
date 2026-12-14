@@ -1,5 +1,24 @@
 # ckpt_restart 分量测量交接
 
+## NFSv3 修复后接续已有 M1
+
+先等旧 M1 命令完全返回，再到单独的干净工作树使用新版本。不要在仍在运行的旧工作树中切换提交或更新其跟踪引用。旧版允许沿用的 SHA 仅为 `63addc050aaddbcb2ac5e4242ee6899d68949176`，范围仅 M5、M1。若 M1 完成真实 20 步且通过下述比较，保留两个原始文件，沿用同一输出根从 M2 开始。若 M1 会合失败，保留失败目录，在新根按 M5、M1 顺序重试。若步长差超过 5%，停下报告。
+
+使用已发布的 192000 条 14B 缓存时，推荐以下入口。先导出 CK14_SHA 为新工作树完整提交，CK14_ROOT 为已执行 M5 的实验根路径或目录名，CK14_JOB 为本人的 RUNNING 作业号。后三项使用同一新提交，启动前复验 M1 样本、缓存、r3 交接文件和清单。M1 的对比采用第 2–20 步相邻提交间隔中位数，相对 SOFT 2.540 秒允许 [2.413, 2.667] 秒，显存峰值对照 10.38 GiB。保留原有全 20 步和第 4–20 步统计。
+
+逐条执行，每次等上一项通过。M2 和两个 M3 变体使用至少 32 节点，M4 至少 16 节点。运行后的汇总和验收命令见文末。
+
+```bash
+df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m2 < /dev/null
+df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m3a < /dev/null
+df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m3b < /dev/null
+df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m4 < /dev/null
+```
+
+所有节点必须能解析有序列表中的首节点名并连接其短时 TCP 监听端口。用于训练的 TCPStore 依然使用 eno1 和动态端口。M3 通过 Slurm 标准输出接收观察地址，保留原 TCP 连通性检查。遇到故障只取本次的 launcher.log、对应 attempt 的 controller.log 和有关 rank 的短片段。运行中不要提前探测未来的 checkpoint 索引、分片或完成文件。
+
+## 完整流程
+
 优先在 `zz-login02` 运行。只测单次故障、同步保存和步长。任务不运行故障链、半模拟或 32B。字段、合同及误差见 [schema 和核对结果](CKPT_COMPONENTS_SCHEMA.md)。
 
 把所有尖括号连同括号一起替换。每个代码块按顺序执行，任一行失败都停下。分钟数只是预算，未计排队、源文件验签及共享存储争用。

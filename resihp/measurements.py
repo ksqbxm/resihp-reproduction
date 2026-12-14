@@ -16,7 +16,7 @@ from .placement_metrics import replica_changes
 from .sample_cache import Samples, committed_batch, witness
 
 
-def events_by_kind(run, faults, issues, attempt=0):
+def events_by_kind(run, faults, issues, attempt=0, workers=None):
     events = {}
     phase_keys = set()
     boundaries = {f["iteration"] for f in faults}
@@ -40,7 +40,17 @@ def events_by_kind(run, faults, issues, attempt=0):
         "recovery_return": ("event_id", "iteration", "cursor", "state_digest"),
         "error": ("status", "phase", "iteration"),
     }
-    for path in sorted(run.glob(f"attempts/{attempt}/events/*.jsonl")):
+    folder = run / f"attempts/{attempt}/events"
+    paths = set(folder.glob("*.jsonl"))
+    if workers is not None:
+        # After step completion a cached readdir can omit valid log names.
+        # Keep unexpected files in the audit too.
+        paths.update(folder / f"rank-{r}.jsonl" for r in range(workers))
+        paths.add(folder / "rank-controller.jsonl")
+    for path in sorted(paths):
+        if not path.is_file():
+            issues.append(f"missing events: {path}")
+            continue
         with path.open(encoding="utf-8") as stream:
             for line_no, line in enumerate(stream, 1):
                 try:
@@ -454,7 +464,8 @@ def export(run):
     info = read(run / "launch.json") if (run / "launch.json").exists() else {}
     outcome = read(run / "status.json") if (run / "status.json").exists() else {}
     issues = list(outcome.get("issues", []))
-    events = events_by_kind(run, spec["faults"], issues)
+    completed = spec["world_size"] if outcome.get("status") == "finished" else None
+    events = events_by_kind(run, spec["faults"], issues, workers=completed)
     layouts = {}
     for e in events["placement"]:
         if layouts.setdefault(e["generation"], e)["layout_hash"] != e["layout_hash"]:
@@ -526,7 +537,10 @@ def export(run):
                     r["peak_allocated_bytes"] is None or
                     any(r[k] is None for k in ("detection_s", "decision_s", "comm_rebuild_s", "state_transfer_s"))):
                 issues.append(f"incomplete recovery evidence at event {r['event_id']}")
-    cleanup = {p.stem: p.read_text().strip() for p in run.glob("attempts/0/nodes/*.cleanup")}
+    receipts = set(run.glob("attempts/0/nodes/*.cleanup"))
+    if completed:
+        receipts.update(run / f"attempts/0/nodes/{i}.cleanup" for i in range(completed // 8))
+    cleanup = {p.stem: p.read_text().strip() for p in receipts if p.is_file()}
     statuses = {e["status"] for e in errors} | {outcome.get("status")}
     # The launcher exits nonzero for a verified unrecoverable plan as well.
     status = next((s for s in ("oom", "blocked", "estimated_infeasible") if s in statuses), None)

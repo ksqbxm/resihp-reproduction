@@ -383,62 +383,31 @@ source "$0" "$@"
     assert (tmp_path / "finished").read_text().strip() == str(result.returncode)
 
 
-def test_node_head_ip_publication_and_refresh(tmp_path):
+def test_node_uses_ordered_head_without_polling_nfs(tmp_path):
     bash = str(Path(shutil.which("git")).parents[1]/"bin/bash.exe") if os.name == "nt" else "bash"
     (tmp_path/"docker").write_bytes(b'#!/bin/sh\nprintf "%s\\n" "$@" > docker-argv\n')
     (tmp_path/"docker").chmod(0o755)
-    # Model a client that observes the rename on its second directory scan.
-    # Advance Bash's clock in sleep so the timeout path also runs locally.
+    (tmp_path/"nodelist.txt").write_bytes(b"first-host\nsecond-host\n")
     (tmp_path/"hooks").write_bytes(b'''export PATH="$PWD:$PATH"
 [[ $(type -P docker) == "$PWD/docker" ]] || exit 77
 ip() { echo '2: eno1 inet 10.12.13.14/24'; }
-sync() {
-    [[ $# == 2 && $1 == ./head_ip && $2 == . && ! -e head_ip.tmp ]] || return 1
-    command cat "$1" > synced || return 1
-    if [[ $OSTYPE == linux* ]]; then command sync "$@"; fi
-}
-slept=0
-ls() {
-    [[ ${!#} == . ]] || exit 97
-    echo refresh >> polls
-    if (( slept )) && [[ -f published ]]; then mv published head_ip; fi
-}
-sleep() {
-    [[ $1 == 1 && $slept == 0 ]] || exit 98
-    echo sleep >> polls
-    slept=1
-    SECONDS=$((SECONDS + 120))
-}
+ls() { exit 97; }
+sleep() { exit 98; }
 ''')
-
-    def node(index):
-        return subprocess.run([bash, (ROOT/"scripts/launch_dcu.sh").as_posix(), "--phase", "node",
-                               "--run-dir", ".", "--scale", "16", "--nodes", "2", "--ranks-per-node", "8"],
-                              cwd=tmp_path, env=dict(os.environ, BASH_ENV="./hooks", RESIHP_RUN_DIR="",
-                                                     RESIHP_ATOMIC="0", SLURM_NODEID=str(index)),
-                              capture_output=True, text=True, timeout=15)
-
-    addr, argv, polls = (tmp_path/name for name in ("head_ip", "docker-argv", "polls"))
-    head = node(0)
-    assert head.returncode == 0, head.stderr
-    assert (tmp_path/"synced").read_text() == addr.read_text() == "10.12.13.14\n"
-    ready = node(1)
-    assert ready.returncode == 0, ready.stderr
-    assert polls.read_text().splitlines() == ["refresh"]
-    polls.unlink()
-    addr.rename(tmp_path/"published")
-    argv.unlink()
-    worker = node(1)
-    assert worker.returncode == 0, worker.stderr
-    args = argv.read_text().splitlines()
-    assert "TORCH_COMPILE_DISABLE=1" in args
-    assert args[args.index("--head-ip")+1] == "10.12.13.14"
-    assert polls.read_text().splitlines() == ["refresh", "sleep", "refresh"]
-    addr.unlink()
-    argv.unlink()
-    missing = node(1)
-    assert missing.returncode == 1 and "no head address after 120s" in missing.stderr
-    assert not argv.exists()
+    # Even a late head cannot cause the peer to open an unpublished file.
+    for index, host in ((1, "second-host"), (0, "first-host")):
+        result = subprocess.run([bash, (ROOT/"scripts/launch_dcu.sh").as_posix(), "--phase", "node",
+                                 "--run-dir", ".", "--scale", "16", "--nodes", "2", "--ranks-per-node", "8"],
+                                cwd=tmp_path, env=dict(os.environ, BASH_ENV="./hooks", RESIHP_RUN_DIR="",
+                                                      RESIHP_ATOMIC="1", SLURMD_NODENAME=host, SLURM_NODEID=str(1-index)),
+                                capture_output=True, text=True, timeout=15)
+        assert result.returncode == 0, result.stderr
+        args = (tmp_path/"docker-argv").read_text().splitlines()
+        assert "TORCH_COMPILE_DISABLE=1" in args
+        assert args[args.index("--head-ip")+1] == "first-host"
+        if index == 0:
+            assert args[args.index("--store-host")+1] == "10.12.13.14"
+    assert not (tmp_path/"head_ip").exists()
 
 
 @pytest.mark.parametrize("foreign", [False, True])

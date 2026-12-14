@@ -37,7 +37,7 @@ never a device index: on an eight-card node rank 8 has no card 8.
 Usage, one task per node (see ``scripts/launch_dcu.sh``)::
 
     python3 -m resihp.cluster controller --config ... --failures ... \
-        --host $HEAD_IP --rendezvous-dir $NEW_ATTEMPT_DIR
+        --host $HEAD_IP --nodes $NODES --rendezvous-dir $NEW_ATTEMPT_DIR
     python3 -m resihp.cluster agent --config ... --failures ... \
         --host $HEAD_IP --rendezvous-dir $NEW_ATTEMPT_DIR --node-id $SLURM_NODEID --ranks-per-node 8 \
         --log-dir $RUN_DIR/logs
@@ -240,6 +240,8 @@ def controller(
     failures_path: Path,
     timeout: float = DEFAULT_TIMEOUT,
     rendezvous_dir: Path | None = None,
+    bootstrap_host: str | None = None,
+    nodes: int = 1,
 ) -> tuple[dict[int, int], list[int]]:
     """Host the store, hold the process table, serve the boundaries, report the verdict.
 
@@ -272,8 +274,11 @@ def controller(
         for rank in range(world_size):
             supervisor.register(rank, RemoteProcess(supervisor.store, rank))
         if rendezvous_dir is not None:
-            rendezvous.publish(rendezvous_dir, host, supervisor.port)
             print(f"TCPStore listening on {host}:{supervisor.port}", flush=True)
+            receipt = rendezvous.announce(rendezvous_dir, bootstrap_host or host, host, supervisor.port,
+                                          nodes, timeout=min(120, timeout))
+            rendezvous.publish(rendezvous_dir, host, supervisor.port, **receipt)
+            print(f"TCP bootstrap complete: {receipt}", flush=True)
         if os.environ.get("RESIHP_METHOD") == "ckpt_restart":
             codes = supervisor.serve_checkpoint(timeout=timeout, clock=clock,
                                                 mid_step=os.environ.get("RESIHP_COMPONENT_STAGE") in ("m3a", "m3b"))
@@ -295,7 +300,9 @@ def parse_args(argv=None):
     parser.add_argument("role", choices=("controller", "agent"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--failures", required=True, type=Path)
-    parser.add_argument("--host", required=True, help="address the store binds to / is reached at")
+    parser.add_argument("--host", required=True, help="head address known to all node agents")
+    parser.add_argument("--store-host", help="controller: actual address of the training interface")
+    parser.add_argument("--nodes", type=int, default=1, help="controller: number of node agents")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--rendezvous-dir", type=Path)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
@@ -305,6 +312,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if not args.port and not args.rendezvous_dir:
         parser.error("dynamic TCPStore port requires --rendezvous-dir")
+    if args.nodes < 1:
+        parser.error("positive agent count required")
     if args.role == "agent":
         missing = [
             name
@@ -320,7 +329,7 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     if args.role == "agent":
         if args.rendezvous_dir:
-            args.port = rendezvous.wait_port(args.rendezvous_dir, args.host)
+            args.host, args.port = rendezvous.receive(args.rendezvous_dir, args.host, args.node_id)
         agent(
             host=args.host,
             port=args.port,
@@ -333,7 +342,9 @@ def main(argv=None) -> int:
         return 0
 
     exit_codes, scheduled = controller(
-        host=args.host,
+        host=args.store_host or args.host,
+        bootstrap_host=args.host,
+        nodes=args.nodes,
         port=args.port,
         config_path=args.config,
         failures_path=args.failures,

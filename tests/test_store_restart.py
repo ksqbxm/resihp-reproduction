@@ -1,6 +1,7 @@
 """Exercise the real supervisor listener and restart without a port reservation."""
 
 import errno
+import json
 import os
 import socket
 import sys
@@ -86,11 +87,12 @@ def test_controller_publishes_only_current_attempt_after_failure(tmp_path, monke
     old, new = tmp_path / "old", tmp_path / "new"
     old.mkdir()
     new.mkdir()
-    with pytest.raises(TimeoutError, match="boundary 1"):
+    with pytest.raises(TimeoutError, match="missing agents"):
         cluster.controller(**opts, port=0, rendezvous_dir=old, timeout=0)
-    verify_released(HOST, rendezvous.wait_port(old, HOST), timeout=0)
+    assert not (old / "endpoint.json").exists()
+    rendezvous.publish(old, HOST, 1)
     with pytest.raises(TimeoutError):
-        rendezvous.wait_port(new, HOST, timeout=0)
+        rendezvous.receive(new, HOST, 0, timeout=0)
     with pytest.raises(FileExistsError):
         rendezvous.publish(old, HOST, 1)
 
@@ -102,21 +104,20 @@ def test_controller_publishes_only_current_attempt_after_failure(tmp_path, monke
     monkeypatch.setattr(cluster, "Supervisor", bind)
     with ThreadPoolExecutor(max_workers=1) as pool:
         result = pool.submit(cluster.controller, **opts, port=29500, rendezvous_dir=new, timeout=5)
-        port = rendezvous.wait_port(new, HOST, timeout=5)
-        with pytest.raises(ValueError, match="invalid TCPStore"):
-            rendezvous.wait_port(new, "other")
+        seen = []
+        monkeypatch.setattr(cluster, "agent", lambda **kwargs: seen.append(kwargs["port"]))
+        cluster.main(["agent", "--host", HOST, "--config", "train", "--failures", "faults",
+                      "--node-id", "0", "--ranks-per-node", "1", "--log-dir", str(tmp_path),
+                      "--port", "29500", "--rendezvous-dir", str(new)])
+        port, = seen
         client = connect(HOST, port, timeout=timedelta(seconds=3))
         assert not client.check([KILL_KEY.format(rank=0)])
         client.set(EXIT_KEY.format(rank=0), "0")
         del client
         assert result.result(timeout=6) == ({0: 0}, [])
     verify_released(HOST, port, timeout=0)
-    seen = []
-    monkeypatch.setattr(cluster, "agent", lambda **kwargs: seen.append(kwargs["port"]))
-    cluster.main(["agent", "--host", HOST, "--config", "train", "--failures", "faults",
-                  "--node-id", "0", "--ranks-per-node", "1", "--log-dir", str(tmp_path),
-                  "--port", "29500", "--rendezvous-dir", str(new)])
-    assert seen == [port]
+    receipt = json.loads((new / "endpoint.json").read_text())
+    assert receipt["transport"] == "tcp" and receipt["agents"] == 1 and receipt["port"] == port
 
 
 @pytest.mark.skipif(sys.platform != "linux" or not Path("/proc/self/fd").is_dir(),

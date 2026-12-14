@@ -52,7 +52,7 @@ def _publish(path, record):
     os.replace(tmp, path)
 
 
-def observe(run, address, timeout):
+def observe(run, address, timeout, ready=None):
     """Preserve the same monotonic clock even when the victim node is excluded."""
     rank = int(os.environ["RESIHP_FAULT_RANK"])
     identity = clock_id()
@@ -63,7 +63,11 @@ def observe(run, address, timeout):
     with socket.socket() as listener:
         listener.bind((address, 0))
         listener.listen()
-        _publish(run / "clock_endpoint.json", dict(host=address, port=listener.getsockname()[1]))
+        endpoint = f"{address}:{listener.getsockname()[1]}"
+        if ready is None:
+            print(endpoint, flush=True)  # Slurm stdout goes directly to the login shell.
+        else:
+            ready(endpoint)
         for expected in ("probe", *PHASES[3:]):
             listener.settimeout(max(0.01, deadline - time.monotonic()))
             connection, _ = listener.accept()
@@ -93,31 +97,13 @@ def observe(run, address, timeout):
     _publish(run / "component_clock.json", result)
 
 
-def endpoint(run, timeout):
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            item = json.loads((run / "clock_endpoint.json").read_text())
-            address = f"{item['host']}:{item['port']}"
-            # Check login -> observer connectivity before reserving the training step.
-            send("probe", address=address)
-            return address
-        except FileNotFoundError:
-            if time.monotonic() >= deadline:
-                raise TimeoutError("no M3 clock endpoint")
-            os.listdir(run)
-            time.sleep(0.1)
-
-
 if __name__ == "__main__":
     operation, directory = sys.argv[1], Path(os.environ["RESIHP_RUN_DIR"])
     if operation == "observe":
         ip = subprocess.check_output(["ip", "-4", "-o", "addr", "show", sys.argv[2]],
                                      text=True, stdin=subprocess.DEVNULL)
         observe(directory, ip.split()[3].split("/")[0], 2 * int(sys.argv[3]) + 120)
-    elif operation == "endpoint":
-        print(endpoint(directory, 120))
-    elif operation == "restart":
-        send("restart")
+    elif operation in ("probe", "restart"):
+        send(operation)
     else:
         raise SystemExit("unknown M3 clock operation")

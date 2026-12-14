@@ -216,7 +216,10 @@ def export_restart(run, spec):
     outcome = read(run / "status.json")
     events, issues = defaultdict(list), []
     for i in range(1 + len(spec["faults"])):
-        for kind, group in events_by_kind(run, spec["faults"], issues, i).items():
+        workers = None
+        if outcome["status"] == "finished":
+            workers = len(survivors(_parse_train(read(run / "configs/train.json")))) if i else spec["world_size"]
+        for kind, group in events_by_kind(run, spec["faults"], issues, i, workers).items():
             if any(e["generation"] != i for e in group):
                 issues.append(f"incorrect generation in attempt {i}")
             events[kind].extend(group)

@@ -104,7 +104,7 @@ def reserve_slot(run, step):
     return _Slot(folder, step)
 
 
-def save(run, path, plan, group, writer, *, slot=None):
+def save(run, path, plan, group, writer, *, slot=None, reserved=False):
     """Only replica 0 writes. Everyone waits for publication via the result of the write."""
     import torch.distributed as dist
 
@@ -112,6 +112,23 @@ def save(run, path, plan, group, writer, *, slot=None):
     from .qwen_state import checkpoint_index, write_shard
 
     path = Path(path)
+    # Production reserves a fresh directory on rank 0 before commit_progress.
+    # Standalone callers without that collective need the same ownership gate.
+    # Never probe the future index on other NFS clients: a miss may outlive
+    # the atomic rename, including across a process restart on that host.
+    if not reserved:
+        status = [None]
+        if writer and slot is None:
+            try:
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
+            except FileExistsError:
+                status[0] = f"checkpoint destination already in use: {path.parent}"
+            except OSError as exc:
+                status[0] = str(exc)
+        if dist.get_world_size(group) > 1:
+            dist.broadcast_object_list(status, src=0, group=group)
+        if status[0]:
+            raise CheckpointError(status[0])
     active = run.runtime.replica_id == 0
     records = [None] * dist.get_world_size(group) if writer else None
     entries, issue = {}, None
@@ -122,10 +139,7 @@ def save(run, path, plan, group, writer, *, slot=None):
         if slot is not None and (not writer or slot.step != run.cursor or path != slot.directory / "index.json"):
             raise ValueError("checkpoint does not match reserved M2 directory")
         if active:
-            path.parent.mkdir(parents=True, exist_ok=True)
             shard = path.with_name(f"step-{run.cursor}-rank-{run.runtime.rank}.bin")
-            if shard.exists() or path.exists():
-                raise FileExistsError(f"checkpoint destination already in use: {path.parent}")
             tmp = shard.with_suffix(".bin.tmp")
             with tmp.open("xb") as stream:
                 entries = write_shard(run, plan.config, stream, shard.name)
@@ -173,15 +187,6 @@ def save(run, path, plan, group, writer, *, slot=None):
                 shard_write_s=(shard_end - started) / 1e9 if active else 0.0)
 
 
-def _read_index(path):
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        # Other writing nodes may still have a negative lookup from before publication.
-        os.listdir(path.parent)
-        return path.read_bytes()
-
-
 def load(run, path, plan, group, device):
     """Install only this worker's logical slices, using the saved optimizer/data cursor."""
     import torch
@@ -194,7 +199,7 @@ def load(run, path, plan, group, device):
     started_unix = time.time_ns()
     started = time.monotonic_ns()
     try:
-        data = _read_index(path)
+        data = path.read_bytes()
         index, _ = parse_index(data, plan, plan, restart=True)
         prepare_optimizer(run, index["step"], index["effective_tokens"])
         fields, tensor_bytes = read_shards(run, plan.config, path, index)
@@ -222,7 +227,7 @@ def verify(run, path, plan):
     from .qwen_state import parse_index, read_shards
 
     path = Path(path)
-    index, _ = parse_index(_read_index(path), replace(plan, step=run.cursor), plan, restart=True)
+    index, _ = parse_index(path.read_bytes(), replace(plan, step=run.cursor), plan, restart=True)
     if index["step"] != run.cursor or index["effective_tokens"] != run.effective_tokens:
         raise CheckpointError("checkpoint progress mismatch")
     read_shards(run, plan.config, path, index, verify=True)
