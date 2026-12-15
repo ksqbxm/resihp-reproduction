@@ -45,7 +45,7 @@ def test_14b_space_gate(monkeypatch):
 
 
 @pytest.mark.parametrize("stage,minimum", [
-    *((s, 30_000_000_000) for s in ("prepare", "m5", "m1", "native_tp4", "native_tp1", "pack-small", "pack")),
+    *((s, 30_000_000_000) for s in ("prepare", "smoke", "m5", "m1", "native_tp4", "native_tp1", "pack-small", "pack")),
     ("m2", 266_863_985_664),
     *((s, 60_000_000_000) for s in ("m3a", "m3b", "m4dp4", "m4dp2", "m4dp1")),
 ])

@@ -107,6 +107,15 @@ def measured(root, stage, shared, monkeypatch, commit=SHA):
     write(run/"launch.json", dict(commit=commit, jobid="123", ordered_nodes=nodes, evidence_identity=evidence))
     write(run/"status.json", dict(status="finished", exit_code=0))
     if stage == "m2":
+        groups = {"123": nodes[::2], "789": nodes[1::2]}
+        allocation = dict(jobids=list(groups), nodes=nodes, estimate_minutes=20, margin_minutes=30,
+                          owners={h: job for job, hosts in groups.items() for h in hosts},
+                          remaining_s=dict.fromkeys(groups, 4500))
+        write(run/"launch.json", dict(read(run/"launch.json"), allocation=allocation))
+        steps = [dict(jobid=job, step_id="0", nodes=hosts, attempt=0, role="train", remaining_s=4490,
+                      exit_code=0) for job, hosts in groups.items()]
+        write(run/"slurm.json", dict(status="finished", steps=steps, checked_at_ns=1,
+                                     plan=dict(allocation, remaining_s=dict.fromkeys(groups, 4490))))
         write(run/"checkpoints/iter_0000006/index.json", {})
     clock = {k:(idx+1)*SECOND for idx,k in enumerate(PHASES)}
     if m3:
@@ -166,6 +175,8 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
     assert verified_archive(root, SHA) == file_hash(root/"ckpt_components.tar.gz")
     assert result["provenance"]["sources"]["m1"]["commit"] == baseline
     assert result["provenance"]["commit"] == SHA
+    assert result["provenance"]["slurm"]["m2"]["steps"][1]["nodes"] == [f"n{k:02}" for k in range(1, 32, 2)]
+    assert result["provenance"]["node_changes"][0]["reference"] == "m3b/1"
     assert result["schema_version"] == 2
     base = result["baseline"]
     assert base["consumed_samples"] == 20480 and base["steps"][0]["loss"] == 1.

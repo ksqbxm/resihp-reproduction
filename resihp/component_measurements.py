@@ -109,6 +109,11 @@ def collect(run):
     result = dict(schema_version=2, stage=spec["stage"], commit=info["commit"], config_id=config.config_id,
                   source_run=str(run), contract=spec["contract"], evidence=info["evidence_identity"],
                   attempts=attempts, steps=steps, storage=storage, jobid=info["jobid"])
+    if "allocation" in info:
+        result["slurm"] = read(run / "slurm.json")
+        for key, value in info["allocation"].items():
+            if key != "remaining_s":  # The launcher refreshes time left after preflight.
+                compare("Slurm " + key, value, result["slurm"]["plan"][key])
     if len(attempts) == 2:
         result.update(clock=read(run / "component_clock.json"),
                       **{key: spec[key] for key in ("checkpoint_path", "reference_step_s", "sources",

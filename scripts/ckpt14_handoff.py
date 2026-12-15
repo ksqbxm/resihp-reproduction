@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from resihp.component_contract import GENERATOR, SCALES, STAGES
 from resihp.native_components import NATIVE
-from resihp.component_run import RUNS, check_disk, check_routes, check_source_commit, measurement, run, verify_checkout
+from resihp.component_run import (ESTIMATES, RUNS, allocation_args, check_disk, check_routes,
+                                  check_source_commit, measurement, run, verify_checkout)
 from resihp.eval import compare, read
 from resihp.sample_cache import file_hash
 
@@ -20,8 +22,24 @@ PIN = "5c28ae97ac8bf63256b82b6b42c1e42cea077f61414d31083e8b523b01e9a064"
 SUMS = "58edbe72621edfe326393524939bdda1e2e88db2e330dc6749f0844694822a13"
 
 
-def main(stage, world_size=256):
+def main(stage, world_size=256, jobid=None, jobids=None, estimate_minutes=None, margin_minutes=30):
     sha = os.environ["CK14_SHA"]
+    if jobid is None and jobids is None:
+        jobids = os.getenv("CK14_JOBS")
+        jobid = None if jobids is not None else os.getenv("CK14_JOB")
+    if stage == "smoke":
+        from resihp.eval_nodes import select_jobs
+        from resihp.slurm_steps import launch
+
+        verify_checkout(sha)
+        check_disk("smoke")
+        estimate = ESTIMATES[stage] if estimate_minutes is None else estimate_minutes
+        plan = select_jobs(jobids, 2, estimate, margin_minutes, smoke=True)
+        root = Path(tempfile.mkdtemp(prefix="ckpt14-slurm-smoke-", dir=RUNS))
+        print("Smoke output", root, flush=True)
+        launch(root, plan, smoke=True)
+        print("Verified cross-job TCP smoke", root / "slurm.json")
+        return
     root = RUNS / os.environ["CK14_ROOT"]
     if (root.parent != RUNS or root.resolve() != root or root == CACHE
             or root.name in ("atomic256-20261211-114034", "iter_0000002", "measurements")):
@@ -47,6 +65,8 @@ def main(stage, world_size=256):
         proof = verify(root, publish=True, small=stage == "pack-small")
         output = archive_dir(root, proof)
         packet = read(output / "ckpt_components.json")
+        for change in packet["provenance"].get("node_changes", []):
+            print("WARNING node combination changed", change, flush=True)
         for trial in [*packet["native_references"].values(), packet.get("baseline"),
                       *packet.get("scaled_training", {}).values()]:
             if trial:
@@ -64,12 +84,14 @@ def main(stage, world_size=256):
         subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=CACHE,
                        check=True, stdin=subprocess.DEVNULL)
     run(argparse.Namespace(stage=stage, world_size=world_size, expected_commit=sha, output_root=root,
-                           jobid=os.getenv("CK14_JOB"), shared_cache_dir=CACHE, cache_sha256=PIN, dry_run=False))
+                           jobid=jobid, jobids=jobids, estimate_minutes=estimate_minutes, margin_minutes=margin_minutes,
+                           shared_cache_dir=CACHE, cache_sha256=PIN, dry_run=False))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["m5", *NATIVE, *STAGES, "m4", "pack-small", "pack", "cleanup-ckpt"])
+    parser.add_argument("stage", choices=["smoke", "m5", *NATIVE, *STAGES, "m4", "pack-small", "pack", "cleanup-ckpt"])
+    allocation_args(parser)
     parser.add_argument("--world-size", type=int, choices=SCALES, default=256)
     args = parser.parse_args()
-    main(args.stage, args.world_size)
+    main(**vars(args))

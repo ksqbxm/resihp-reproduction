@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from resihp.component_contract import SCALES, STAGES
 from resihp.native_components import NATIVE
-from resihp.component_run import run
+from resihp.component_run import allocation_args, run
 
 
 if __name__ == "__main__":
@@ -16,7 +16,7 @@ if __name__ == "__main__":
     parser.add_argument("--world-size", type=int, choices=SCALES, default=256)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--output-root", required=True, type=Path)
-    parser.add_argument("--jobid")
+    allocation_args(parser)
     parser.add_argument("--shared-cache-dir", type=Path, help="14B directory containing cache.json")
     parser.add_argument("--cache-sha256", help="trusted SHA-256 of the shared cache.json")
     parser.add_argument("--dry-run", action="store_true", help="offline contract/cache check only")

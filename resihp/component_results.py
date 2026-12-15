@@ -221,6 +221,49 @@ def restart(raw, steps):
                 same_node_replacement=raw["stage"] == "m3a", checkpoint_path=raw["checkpoint_path"])
 
 
+def slurm_provenance(raw):
+    record = raw["slurm"]
+    plan = record["plan"]
+    hosts = raw["attempts"][0]["nodes"]
+    owners, jobs = plan["owners"], plan["jobids"]
+    require(record["status"] == "finished" and record["checked_at_ns"] > 0
+            and hosts == plan["nodes"] == sorted(owners) and owners[hosts[0]] == raw["jobid"]
+            and len(set(jobs)) == len(jobs) and set(owners.values()).issubset(jobs)
+            and all(re.fullmatch("[1-9][0-9]*", j) for j in jobs), "invalid Slurm allocation")
+    expected = {}
+    for i, attempt in enumerate(raw["attempts"]):
+        for host in attempt["nodes"]:
+            expected.setdefault(("train", i, owners[host]), []).append(host)
+    if len(raw["attempts"]) == 2:
+        target = hosts[raw["fault_rank"] // 8]
+        expected["observer", None, owners[target]] = [target]
+    minimum = (plan["estimate_minutes"] + plan["margin_minutes"]) * 60
+    seen = set()
+    for row in record["steps"]:
+        job, step, left = row["jobid"], row["step_id"], row["remaining_s"]
+        require(row["exit_code"] == 0 and re.fullmatch("[0-9]+", step or "")
+                and (job, step) not in seen and left == plan["remaining_s"][job]
+                and (left is None or left >= minimum), "invalid Slurm step")
+        seen.add((job, step))
+        compare("Slurm step placement", expected.pop((row["role"], row["attempt"], job), None), row["nodes"])
+    require(not expected, "missing Slurm step")
+    return dict(checked_at_ns=record["checked_at_ns"], jobids=jobs, steps=record["steps"])
+
+
+def node_changes(raw):
+    references = {}
+    changes = []
+    for stage in sorted(raw, key=lambda s: s != "m1"):
+        for i, attempt in enumerate(raw[stage]["attempts"]):
+            hosts = attempt["nodes"]
+            name = f"{stage}/{i}"
+            source, previous = references.setdefault(len(hosts), (name, hosts))
+            if hosts != previous:
+                changes.append(dict(reference=source, attempt=name, removed=sorted(set(previous)-set(hosts)),
+                                    added=sorted(set(hosts)-set(previous))))
+    return changes
+
+
 def audit(raw):
     """Validate the portable measurements and derive a stage without the cluster cache."""
     stage = raw["stage"]
@@ -237,6 +280,8 @@ def audit(raw):
     compare("generation count", 1 + int(m3), len(raw["attempts"]))
     hosts = raw["attempts"][0]["nodes"]
     require(len(hosts) == len(set(hosts)) == 4*dp, "invalid training node count")
+    if "slurm" in raw:
+        slurm_provenance(raw)
     attempts, loads, tokens = [], [], set()
     for n, a in enumerate(raw["attempts"]):
         physical = list(range(dp*width))
@@ -357,7 +402,7 @@ def attribute_load(summary, m2):
 
 
 def assemble(root, *, small=False):
-    from .component_run import check_routes, check_source_commit, measurement
+    from .component_run import NATIVE_COMMIT, check_routes, check_source_commit, measurement
     raw, summaries, sources = {}, {}, {}
     routes = read(measurement(root, "m5"))
     world = routes["world_size"]
@@ -374,9 +419,8 @@ def assemble(root, *, small=False):
                               run=data.get("source_run", "CPU"), commit=data["commit"])
         if stage == "m5":
             continue
-        if commit is None:
-            commit = data["commit"]  # Native references come first in a small packet.
-        check_source_commit(stage, commit, data["commit"])
+        if commit is None or (small and commit == NATIVE_COMMIT and "slurm" in data):
+            commit = data["commit"]
         compare("initial world", world, data["contract"]["world_size"])
         raw[stage] = data
         summaries[stage] = audit(data)
@@ -387,6 +431,7 @@ def assemble(root, *, small=False):
     config_id = cc.identity(work, evidence) if evidence else None
     all_samples = {}
     for stage, data in raw.items():
+        check_source_commit(stage, commit, data["commit"])
         compare("shared training inputs", evidence, data["evidence"])
         if stage not in NATIVE:
             compare("same training identity", config_id, data["config_id"])
@@ -404,6 +449,9 @@ def assemble(root, *, small=False):
                                   included=list(sources), events=len(rows),
                                   mapped=sum(r["status"] != "not_run" for r in rows),
                                   infeasible=sum(r.get("dp") == 0 for r in rows)))
+    if any("slurm" in data for data in raw.values()):
+        result["provenance"]["slurm"] = {s: slurm_provenance(d) for s, d in raw.items() if "slurm" in d}
+        result["provenance"]["node_changes"] = node_changes(raw)
     if "m1" in summaries:
         result["baseline"] = summaries["m1"]
     if small:

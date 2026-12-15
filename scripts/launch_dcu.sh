@@ -27,7 +27,7 @@ IFACE="${RESIHP_IFACE:-eno1}"
 STORE_IP=""
 
 PHASE="login"
-SCALE=""; JOBID=""; NODELIST=""; NODES=""; PORT=0; TIMEOUT=1800; RDZV=""
+SCALE=""; JOBID=""; JOBIDS=""; NODELIST=""; NODES=""; PORT=0; TIMEOUT=1800; RDZV=""
 HEAD_IP=""; RUN_DIR=""; SCRIPT=""; RANKS_PER_NODE=""
 
 usage() {
@@ -35,7 +35,7 @@ usage() {
 usage: launch_dcu.sh --scale {2|8|16|32|64} --jobid JOBID --nodelist NODELIST --nodes N
                      [--port 0] [--timeout 1800] [--head-ip ADDR]
        launch_dcu.sh --world-size {32|64|128|256} --config TRAIN --faults FAULTS
-                     --output-dir RUN --jobid JOBID --nodelist NODELIST [--dry-run]
+                     --output-dir RUN (--jobid JOBID | --jobids J1,J2) --nodelist NODELIST [--dry-run]
 env overrides: REPO_DIR RUN_ROOT RESIHP_IMAGE RESIHP_IFACE
                RESIHP_GROUP_WARMUP RESIHP_PG_DEVICE_ID RESIHP_SKIP_CONTAINER_CHECK
 USAGE
@@ -51,6 +51,7 @@ while [ $# -gt 0 ]; do
         --dry-run)         DRY=1; shift ;;
         --scale)           SCALE="$2"; shift 2 ;;
         --jobid)           JOBID="$2"; shift 2 ;;
+        --jobids)          JOBIDS="$2"; shift 2 ;;
         --nodelist)        NODELIST="$2"; shift 2 ;;
         --nodes)           NODES="$2"; shift 2 ;;
         --port)            PORT="$2"; shift 2 ;;
@@ -73,7 +74,8 @@ FAILURES="${RESIHP_FAULTS:-$REPO_DIR/configs/failures_dcu_${SCALE}.json}"
 # --- phase 1: the login node, which only submits -----------------------------------
 
 if [ "$PHASE" = "login" ]; then
-    [ -n "$SCALE" ] && [ -n "$JOBID" ] && [ -n "$NODELIST" ] && [ -n "$NODES" ] || usage
+    [ -n "$SCALE" ] && [ -n "$JOBID$JOBIDS" ] && [ -n "$NODELIST" ] && [ -n "$NODES" ] || usage
+    if [[ -n "$JOBIDS" ]]; then [[ -z "$JOBID" && ${E2E:-0} == 1 ]] || usage; fi
     unset RESIHP_COMPONENT_STAGE RESIHP_FAULT_RANK RESIHP_CLOCK
     if [[ ${E2E:-0} == 1 ]]; then
         [[ -n ${RESIHP_CONFIG:-} && -n ${RESIHP_FAULTS:-} && ${RESIHP_RUN_DIR:-} == /* ]] || usage
@@ -87,6 +89,7 @@ if [ "$PHASE" = "login" ]; then
             # Reuse ordered node selection and local preflight. No SOFT dependency.
             MODE=atomic256
         fi
+        if [[ -n "$JOBIDS" && -z ${RESIHP_COMPONENT_STAGE:-} ]]; then usage; fi
         if [[ "$MODE" != atomic256 ]]; then
             probe=("${PYTHON:-python3}" "${SOFT_REPO:-/public/home/qianyj1/harry/lxh/SOFT}/experiments/e2e_eval/preflight.py" "$JOBID" "$NODELIST" "$NODES" "$RUN_DIR")
         fi
@@ -96,6 +99,10 @@ if [ "$PHASE" = "login" ]; then
             exit 0
         fi
         python3 -m resihp.eval_preflight "$RUN_DIR" "$CONFIG" "$FAILURES" "$SCALE"
+        if [[ -n "$JOBIDS" ]]; then
+            export RESIHP_ATOMIC=1
+            exec python3 -uB -m resihp.slurm_steps launch "$RUN_DIR" "$JOBIDS" "$NODELIST" "$TIMEOUT" < /dev/null
+        fi
         if [[ "${MODE:-}" == atomic256 ]]; then
             python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(0 if (m["jobid"],",".join(m["ordered_nodes"])) == tuple(sys.argv[2:]) else "allocation differs from discovery")' "$RUN_DIR/launch.json" "$JOBID" "$NODELIST"
         elif ! "${probe[@]}" < /dev/null; then

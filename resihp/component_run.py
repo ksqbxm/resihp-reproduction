@@ -11,7 +11,7 @@ import time
 from . import ckpt_io, component_contract
 from .eval import ROOT, check_allocator, check_environment, compare, external, read, write
 from .eval_contract import RUN_ENV
-from .eval_nodes import checkpoint_nodes
+from .eval_nodes import select_jobs
 from .native_components import NATIVE, native_inputs, unpack_native
 from .sample_cache import file_hash
 from scripts.run_ckpt_matrix import RUNS, verify_checkout
@@ -19,12 +19,37 @@ from scripts.run_ckpt_matrix import RUNS, verify_checkout
 
 BASELINE_COMMIT = "731d83ddc7b918071187bdd6aa04f4dd9159fdae"
 DISK_COMMIT = "dd6b0a1ea1db0f1c49207a51a0352cc71fd46dc3"
+NATIVE_COMMIT = "2eb75132b175ec77a88021f28cf3506c07229bcd"
 SERIES = "ckpt14-scale-731d83dd-w"
+ESTIMATES = dict(smoke=3, native_tp4=18, native_tp1=30, m1=15, m2=20, m3a=25, m3b=30,
+                 m4dp4=12, m4dp2=18, m4dp1=25)
+
+
+def allocation_args(parser):
+    jobs = parser.add_mutually_exclusive_group()
+    jobs.add_argument("--jobid", help="one running Slurm job")
+    jobs.add_argument("--jobids", help="comma-separated running Slurm jobs in priority order")
+    parser.add_argument("--estimate-minutes", type=int, help="expected duration per independent stage")
+    parser.add_argument("--margin-minutes", type=int, default=30)
+
+
+def preferred_nodes(root, count):
+    existing = {p.name for p in root.iterdir()}
+    for name in ("m1", *NATIVE, "m2", "m3a", "m3b", "m4dp4", "m4dp2", "m4dp1"):
+        if not any(n == name or n.startswith(name + "_retry") for n in existing):
+            continue
+        path = measurement(root, name)
+        if path.is_file():
+            for attempt in read(path)["attempts"]:
+                if len(attempt["nodes"]) == count:
+                    return attempt["nodes"]
+    return []
 
 
 def check_source_commit(stage, expected, actual):
-    # Only the unchanged routes and no-fault baseline can predate native isolation.
-    if stage in ("m5", "m1") and actual in (BASELINE_COMMIT, DISK_COMMIT):
+    if stage in ("m5", "m1") and actual in (BASELINE_COMMIT, DISK_COMMIT, NATIVE_COMMIT):
+        return
+    if stage in NATIVE and actual == NATIVE_COMMIT:
         return
     compare(f"{stage} source commit", expected, actual)
 
@@ -78,7 +103,7 @@ def free_bytes():
 
 
 def check_disk(stage):
-    if stage in ("prepare", "m5", "m1", *NATIVE, "pack-small", "pack"):
+    if stage in ("prepare", "smoke", "m5", "m1", *NATIVE, "pack-small", "pack"):
         minimum = 30_000_000_000
     else:
         minimum = ckpt_io.M2_MIN_FREE if stage == "m2" else ckpt_io.M2_RESERVE_BYTES
@@ -178,6 +203,8 @@ def validate_inputs(run, train, faults, world):
     c, spec, evidence, events = inputs(run.parent, stage, Path(info["cache_dir"]),
                                       info["cache_sha256"], info["commit"], world_size=info["initial_world_size"])
     compare("world", world, c.world_size)
+    if "allocation" in info:
+        compare("allocated workers", world, 8 * len(info["ordered_nodes"]))
     compare("worker contract", spec, read(run / "configs/soft-spec.json"))
     compare("worker configuration", asdict(c), read(train))
     compare("faults", events, read(faults))
@@ -223,6 +250,18 @@ def run_stage(root, stage, args):
         print(stage, "world", c.world_size, "steps", c.iterations, "training identity", c.config_id)
         return
     check_routes(read(measurement(root, "m5")), sha, args.world_size)
+    # Select before creating the stage so insufficient capacity leaves no stale run.
+    last = max((p.stat().st_mtime for p in root.glob("*/status.json")), default=0)
+    if last:
+        time.sleep(max(0, min(15, 15 - (time.time() - last))))
+    count = c.world_size // 8
+    preferred = preferred_nodes(root, count)
+    estimate = ESTIMATES[stage] if args.estimate_minutes is None else args.estimate_minutes
+    allocation = select_jobs(args.jobids or args.jobid, count, estimate, args.margin_minutes, preferred=preferred)
+    nodes = allocation["nodes"]
+    job = allocation["owners"][nodes[0]]
+    if preferred and preferred != nodes:
+        print(f"WARNING node combination changed: {preferred} -> {nodes}", flush=True)
     if stage in NATIVE:
         run = _new_native_run(root, stage)
         print(f"[{stage}] output={run}", flush=True)
@@ -237,15 +276,10 @@ def run_stage(root, stage, args):
         space = ckpt_io.check_space(c, m2=True)
         print(f"[m2 prelaunch] minimum_free_bytes={space['minimum_free_bytes']} "
               f"available_bytes={space['available_bytes']}", flush=True)
-    # The gap applies to independent trials only, never between restart attempts.
-    last = max((p.stat().st_mtime for p in root.glob("*/status.json")), default=0)
-    if last:
-        time.sleep(max(0, min(15, 15 - (time.time() - last))))
-    job, nodes, probe = checkpoint_nodes(args.jobid, c.world_size // 8, components=True)
-    print(stage, "job", job, "nodes", nodes, "output", run, flush=True)
+    print(stage, "head job", job, "nodes", nodes, "output", run, flush=True)
     cmd = ["bash", str(ROOT / "scripts/launch_dcu.sh"), "--world-size", str(c.world_size),
            "--config", str(run / "configs/train.json"), "--faults", str(run / "configs/faults.json"),
-           "--output-dir", str(run), "--jobid", job, "--nodelist", ",".join(nodes),
+           "--output-dir", str(run), "--jobids", ",".join(allocation["jobids"]), "--nodelist", ",".join(nodes),
            "--port", "0", "--timeout", "1800"]
     env = {**os.environ, **spec["env"], **RUN_ENV, "RESIHP_METHOD": "ckpt_restart",
            "REPO_DIR": str(ROOT), "RESIHP_IMAGE": spec["image"], "RESIHP_IFACE": "eno1",
@@ -254,7 +288,8 @@ def run_stage(root, stage, args):
         env.pop(key, None)
     write(run / "launch.json", dict(stage=stage, initial_world_size=args.world_size, commit=sha,
           argv=cmd, ordered_nodes=nodes, jobid=job,
-          preflight_argv=probe, evidence_identity=evidence, cache_dir=str(cache), cache_sha256=args.cache_sha256))
+          allocation=allocation, preflight_argv=allocation["probes"], evidence_identity=evidence,
+          cache_dir=str(cache), cache_sha256=args.cache_sha256))
     with (run / "launcher.log").open("x", encoding="utf-8") as log:
         with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, env=env, stdout=log,
                               stderr=subprocess.STDOUT, start_new_session=True) as child:
@@ -290,8 +325,8 @@ def run(args):
         raise ValueError("use a new direct subdirectory of e2e_runs without symlinks")
     if args.stage != "m5":
         if (not args.shared_cache_dir or not re.fullmatch("[0-9a-f]{64}", args.cache_sha256 or "")
-                or not args.dry_run and not (args.jobid or "").isdecimal()):
-            raise ValueError("provide --shared-cache-dir, --cache-sha256 and a running --jobid")
+                or not args.dry_run and not (args.jobids or (args.jobid or "").isdecimal())):
+            raise ValueError("provide --shared-cache-dir, --cache-sha256 and --jobid or --jobids")
         if root.is_relative_to(args.shared_cache_dir.resolve()) or args.shared_cache_dir.resolve().is_relative_to(root):
             raise ValueError("the shared cache must be independent of the experiment root")
     stages = ([s for s in component_contract.stages(args.world_size) if s.startswith("m4dp")]

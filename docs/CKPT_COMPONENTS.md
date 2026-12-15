@@ -8,7 +8,15 @@
 
 源码摘要按 Git 的 ls-tree -rz 顺序累积各文件的模式、空格、原始相对路径、NUL 和 blob 的 32 字节 SHA-256，再计算整体 SHA-256。发布后提供实际摘要，Windows 的换行转换不影响结果。
 
-交付命令会导出 CK14_SHA 为完整提交，CK14_ROOT 为 /public/home/qianyj1/harry/lxh/e2e_runs 下全新目录名，CK14_JOB 为已授权的 RUNNING 数字作业号。M5 自动建根目录，不要预建或复用。训练时每项用 check_idle.py 复测，独立试验间留 15 秒，M3 重启内部不额外等待。
+在 zz-login02 的 tmux 会话中设置 CK14_SHA 为完整提交，CK14_ROOT 为 e2e_runs 下对应规模的实验目录名。M5 会自动建根目录，已有 M5 直接沿用。分配用 `--jobids 101,202` 或 `--jobid 101` 指定，数字换成本人获准使用的作业。显式参数优先，省略时交接脚本依次读 CK14_JOBS 和 CK14_JOB。不会自动搜索共享账号的作业。
+
+### 跨作业启动
+
+先用 `python3 -uB scripts/ckpt14_handoff.py smoke --jobids 101,202 < /dev/null` 做两节点 TCP 冒烟。它从两个指定作业各选一台，检查全局顺序、实际 step 身份和双端会合，不启动容器或训练。要求空闲 30 GB，输出在 e2e_runs/ckpt14-slurm-smoke- 随机后缀目录。两端的 endpoint 必须相同且命令成功。
+
+每个独立阶段只查询列出的作业，要求 RUNNING 且剩余时间至少为预计耗时加 30 分钟。可用 `--estimate-minutes` 和 `--margin-minutes` 逐项指定。默认估时为冒烟 3、native_tp4 18、native_tp1 30、M1 15、M2 20、M3a 25、M3b 30、M4 的 DP4/2/1 各 12/18/25 分钟。M4 逐档复查。每项对所有合格作业逐节点运行 check_idle.py，仅接收 TRUE_IDLE。优先取列表中第一个能独立满足需求的作业，否则按列表顺序补齐。作业内优先复用同规模 M1 或已完成参考的节点。最终按主机名全局排序，每节点 8 个连续 rank。独立试验间留 15 秒，M3 重启内部不额外等待。
+
+每代每个参与作业启动一个训练 step，共用全局首节点的 TCP 端点。M3 的原有计时进程单独在目标节点所属作业中运行，跨两代保留。启动后核对每台主机上报的作业和 step。异常时只取消本次启动且已核实身份的存活 step，未取得编号的只终止本地 srun。节点脚本按独立标签清理容器。检查 slurm.json 的 status 和 cleanup_issues，清理未确认时先停止并报告。
 
 输入固定使用 e2e_runs 下 soft_samples_14b_s1234_n192000_v1。入口核验同级 _build_r3/ckpt_handoff.json、cache.json、SHA256SUMS、清单内容和原始数据，不生成缓存，不导入 SOFT。以下是固定校验值。
 
