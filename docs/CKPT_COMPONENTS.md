@@ -12,9 +12,11 @@
 
 ### 跨作业启动
 
-先用 `python3 -uB scripts/ckpt14_handoff.py smoke --jobids 101,202 < /dev/null` 做两节点 TCP 冒烟。它从两个指定作业各选一台，检查全局顺序、实际 step 身份和双端会合，不启动容器或训练。要求空闲 30 GB，输出在 e2e_runs/ckpt14-slurm-smoke- 随机后缀目录。两端的 endpoint 必须相同且命令成功。
+先用 `python3 -uB scripts/ckpt14_handoff.py smoke --jobids 101,202 < /dev/null` 做跨作业冒烟。两个作业各选一台空闲节点，检查 step 身份和 TCP 会合后在同一对节点上启动正式镜像，每节点 8 卡。核对正式运行的 NU 和通信环境，通过动态 TCPStore 初始化 NCCL。每张卡输入全局 rank 加一，16 卡 world 求和应为 136。随后 rank 0 和 8 用各自的原始输入做跨节点子组求和，应为 10。不训练、不读缓存、不写快照。要求空闲 30 GB，预计 3–5 分钟，两作业各至少剩 35 分钟。
 
-每个独立阶段只查询列出的作业，要求 RUNNING 且剩余时间至少为预计耗时加 30 分钟。可用 `--estimate-minutes` 和 `--margin-minutes` 逐项指定。默认估时为冒烟 3、native_tp4 18、native_tp1 30、M1 15、M2 20、M3a 25、M3b 30、M4 的 DP4/2/1 各 12/18/25 分钟。M4 逐档复查。每项对所有合格作业逐节点运行 check_idle.py，仅接收 TRUE_IDLE。优先取列表中第一个能独立满足需求的作业，否则按列表顺序补齐。作业内优先复用同规模 M1 或已完成参考的节点。最终按主机名全局排序，每节点 8 个连续 rank。独立试验间留 15 秒，M3 重启内部不额外等待。
+终端分别打印两次 all_reduce 的参与 rank 和最大耗时 max_ms。各卡在调用前后同步 GPU，记录单次调用的墙钟时间，含首次调用的延迟，不计建组和校验。e2e_runs/ckpt14-slurm-smoke- 随机后缀目录的 slurm.json 中，gpu.ranks 包含逐卡数值和纳秒耗时，gpu.world 和 gpu.pair 给出成员、求和值和 max_ns。两步数值、16 份记录、容器清理和端口释放全部通过后才打印 Verified cross-job smoke。
+
+每个独立阶段只查询列出的作业，要求 RUNNING 且剩余时间至少为预计耗时加 30 分钟。可用 `--estimate-minutes` 和 `--margin-minutes` 逐项指定。默认估时为冒烟 5、native_tp4 18、native_tp1 30、M1 15、M2 20、M3a 25、M3b 30、M4 的 DP4/2/1 各 12/18/25 分钟。M4 逐档复查。每项对所有合格作业逐节点运行 check_idle.py，仅接收 TRUE_IDLE。优先取列表中第一个能独立满足需求的作业，否则按列表顺序补齐。作业内优先复用同规模 M1 或已完成参考的节点。最终按主机名全局排序，每节点 8 个连续 rank。独立试验间留 15 秒，M3 重启内部不额外等待。
 
 每代每个参与作业启动一个训练 step，共用全局首节点的 TCP 端点。M3 的原有计时进程单独在目标节点所属作业中运行，跨两代保留。启动后核对每台主机上报的作业和 step。异常时只取消本次启动且已核实身份的存活 step，未取得编号的只终止本地 srun。节点脚本按独立标签清理容器。检查 slurm.json 的 status 和 cleanup_issues，清理未确认时先停止并报告。
 

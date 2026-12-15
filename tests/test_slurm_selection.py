@@ -8,7 +8,7 @@ import pytest
 from resihp import eval_nodes
 
 
-def test_job_options_and_smoke_allowlist(monkeypatch, tmp_path):
+def test_job_options_and_smoke_allowlist(monkeypatch, tmp_path, capsys):
     from resihp import slurm_steps
     from scripts import ckpt14_handoff as cli
 
@@ -29,6 +29,15 @@ def test_job_options_and_smoke_allowlist(monkeypatch, tmp_path):
     args = parser.parse_args(["--jobids", "234,345", "--estimate-minutes", "4", "--margin-minutes", "2"])
     cli.main("smoke", **vars(args))
     assert called[0][0]["owners"] == {"a": "345", "z": "234"} and called[0][1]
+    assert "Verified cross-job smoke" in capsys.readouterr().out
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("GPU verification failed")
+
+    monkeypatch.setattr(slurm_steps, "launch", failed)
+    with pytest.raises(RuntimeError, match="GPU verification failed"):
+        cli.main("smoke", **vars(args))
+    assert "Verified cross-job smoke" not in capsys.readouterr().out
 
 
 def slurm(monkeypatch, jobs):

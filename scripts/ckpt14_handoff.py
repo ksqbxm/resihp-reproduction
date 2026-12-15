@@ -38,7 +38,7 @@ def main(stage, world_size=256, jobid=None, jobids=None, estimate_minutes=None, 
         root = Path(tempfile.mkdtemp(prefix="ckpt14-slurm-smoke-", dir=RUNS))
         print("Smoke output", root, flush=True)
         launch(root, plan, smoke=True)
-        print("Verified cross-job TCP smoke", root / "slurm.json")
+        print("Verified cross-job smoke", root / "slurm.json", flush=True)
         return
     root = RUNS / os.environ["CK14_ROOT"]
     if (root.parent != RUNS or root.resolve() != root or root == CACHE

@@ -21,7 +21,7 @@ BASELINE_COMMIT = "731d83ddc7b918071187bdd6aa04f4dd9159fdae"
 DISK_COMMIT = "dd6b0a1ea1db0f1c49207a51a0352cc71fd46dc3"
 NATIVE_COMMIT = "2eb75132b175ec77a88021f28cf3506c07229bcd"
 SERIES = "ckpt14-scale-731d83dd-w"
-ESTIMATES = dict(smoke=3, native_tp4=18, native_tp1=30, m1=15, m2=20, m3a=25, m3b=30,
+ESTIMATES = dict(smoke=5, native_tp4=18, native_tp1=30, m1=15, m2=20, m3a=25, m3b=30,
                  m4dp4=12, m4dp2=18, m4dp1=25)
 
 

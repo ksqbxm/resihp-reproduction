@@ -26,11 +26,10 @@ def remote(token, role, *command):
     if role == "smoke":
         from .slurm_smoke import smoke_node
 
-        directory, ordered = command
+        directory, ordered, *command = command
         hosts = ordered.split(",")
         smoke_node(directory, hosts[0], hosts.index(host))
-    else:
-        os.execvp(command[0], command)
+    os.execvp(command[0], command)
 
 
 class Step:
@@ -141,6 +140,17 @@ def launch(run, plan, *, smoke=False, timeout=1800):
     owners = plan["owners"]
     env = dict(os.environ, RESIHP_RUN_DIR=str(run), RESIHP_ATOMIC="1")
     stage = "smoke" if smoke else env["RESIHP_COMPONENT_STAGE"]
+    if smoke:
+        from .eval import COMPONENT_ENV, IMAGE
+        from .eval_contract import RUN_ENV
+        from .slurm_smoke import verify_gpu
+
+        if len(hosts) != 2 or len(set(owners.values())) != 2:
+            raise ValueError("GPU smoke requires two hosts from distinct jobs")
+        env.update(COMPONENT_ENV, **RUN_ENV, RESIHP_METHOD="ckpt_restart", RESIHP_COMPONENT_STAGE=stage,
+                   REPO_DIR=str(ROOT), RESIHP_IMAGE=IMAGE, RESIHP_IFACE="eno1", PYTHONDONTWRITEBYTECODE="1")
+        env.pop("NCCL_DEBUG_SUBSYS", None)
+        timeout = plan["estimate_minutes"] * 60
     record = dict(plan=plan, checked_at_ns=time.time_ns(), steps=[])
     steps, wake = [], threading.Event()
     current = None
@@ -195,36 +205,35 @@ def launch(run, plan, *, smoke=False, timeout=1800):
             env["RESIHP_ATTEMPT"] = str(attempt)
             folder = run / "attempts" / str(attempt)
             rdzv = folder / "rdzv"
+            (run / "checkpoints").mkdir(exist_ok=True)
+            folder.mkdir(parents=True)
+            for name in ("nodes", "events", "ranks", "rdzv"):
+                (folder / name).mkdir()
+            (folder / "nodelist.txt").write_text("\n".join(hosts) + "\n")
+            script = str(ROOT / "scripts/launch_dcu.sh")
+            command = ["bash", script, "--phase", "node", "--scale", str(8 * len(hosts)),
+                       "--nodes", str(len(hosts)), "--ranks-per-node", "8", "--port", "0",
+                       "--rendezvous-dir", str(rdzv), "--timeout", str(timeout),
+                       "--run-dir", str(run), "--script", script]
             if smoke:
-                command = [str(rdzv), ",".join(hosts)]
-            else:
-                (run / "checkpoints").mkdir(exist_ok=True)
-                folder.mkdir(parents=True)
-                for name in ("nodes", "events", "ranks", "rdzv"):
-                    (folder / name).mkdir()
-                (folder / "nodelist.txt").write_text("\n".join(hosts) + "\n")
-                script = str(ROOT / "scripts/launch_dcu.sh")
-                command = ["bash", script, "--phase", "node", "--scale", str(8 * len(hosts)),
-                           "--nodes", str(len(hosts)), "--ranks-per-node", "8", "--port", "0",
-                           "--rendezvous-dir", str(rdzv), "--timeout", str(timeout),
-                           "--run-dir", str(run), "--script", script]
+                command = [str(rdzv / "tcp"), ",".join(hosts), *command]
             if attempt:
                 component_clock.send("restart", env["RESIHP_CLOCK"])
-            if not smoke:
-                current = (folder, hosts)
+            current = (folder, hosts)
             group = []
             for job in plan["jobids"]:
                 subset = [h for h in hosts if owners[h] == job]
                 if subset:
                     group.append(submit(job, subset, "smoke" if smoke else "train", command, attempt))
             wait(group)
-            if smoke:
-                break
             issues = cleanup_issues(*current)
             current = None
             if issues:
                 record["cleanup_issues"] = issues
                 raise RuntimeError(issues)
+            if smoke:
+                record["gpu"] = verify_gpu(folder)
+                break
             if attempt or not observer:
                 break
             hosts = restart_nodes(run)

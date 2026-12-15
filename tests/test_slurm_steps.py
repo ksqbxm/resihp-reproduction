@@ -10,10 +10,16 @@ from resihp import slurm_steps
 from resihp.eval import read, write
 
 
-@pytest.mark.parametrize("case", ["success", "peer_failure", "pending_srun"])
+@pytest.mark.parametrize("case", ["success", "peer_failure", "pending_srun", "missing_gpu", "missing_cleanup"])
 def test_cross_job_smoke_steps(tmp_path, monkeypatch, case):
+    from pathlib import Path
+    from resihp.eval import COMPONENT_ENV, IMAGE, ROOT
+    from resihp.eval_contract import RUN_ENV
+
     plan = dict(jobids=["101", "202"], nodes=["a", "z"], owners={"a": "202", "z": "101"},
                 remaining_s={"101": 3600, "202": 7200}, estimate_minutes=5, margin_minutes=30)
+    folder = tmp_path / "attempts/0"
+    step_failure = case in ("peer_failure", "pending_srun")
     clients, cancelled, terminated = {}, [], []
     monkeypatch.setattr(slurm_steps, "refresh_jobs", lambda p: p)
 
@@ -23,15 +29,36 @@ def test_cross_job_smoke_steps(tmp_path, monkeypatch, case):
             self.job = argv[1].removeprefix("--jobid=")
             host, step = {"101": ("z", "7"), "202": ("a", "18")}[self.job]
             assert argv[2] == "--nodelist=" + host and argv[argv.index("-N") + 1] == "1"
-            token, role, directory, order = argv[-4:]
-            assert role == "smoke" and order == "a,z"
-            assert directory == str(tmp_path / "attempts/0/rdzv")
+            phase, token, role, directory, order, *command = argv[argv.index("resihp.slurm_steps") + 1:]
+            assert phase == "node" and role == "smoke" and order == "a,z"
+            assert Path(directory) == folder / "rdzv/tcp"
+            assert command[:2] == ["bash", str(ROOT / "scripts/launch_dcu.sh")]
+            args = dict(zip(command[2::2], command[3::2]))
+            assert {"--phase": "node", "--scale": "16", "--nodes": "2", "--ranks-per-node": "8",
+                    "--port": "0", "--rendezvous-dir": str(folder / "rdzv"),
+                    "--run-dir": str(tmp_path)}.items() <= args.items()
+            expected = {**COMPONENT_ENV, **RUN_ENV, "RESIHP_IMAGE": IMAGE, "REPO_DIR": str(ROOT),
+                        "RESIHP_METHOD": "ckpt_restart", "RESIHP_COMPONENT_STAGE": "smoke"}
+            assert expected.items() <= options["env"].items()
+            if not step_failure:
+                node = plan["nodes"].index(host)
+                if node == 0:
+                    for name in ("endpoint", "released"):
+                        write(folder / "rdzv" / f"{name}.json", dict(port=3000))
+                if not (case == "missing_cleanup" and node == 1):
+                    (folder / f"nodes/{node}.cleanup").write_text("removed")
+                for rank in range(8 * node, 8 * node + 8):
+                    if case == "missing_gpu" and rank == 15:
+                        continue
+                    pair = dict(value=10, ns=200+rank) if rank in (0, 8) else None
+                    write(folder / f"ranks/{rank}.json",
+                          dict(rank=rank, world=dict(value=136, ns=100+rank), pair=pair))
             line = f"{token} {self.job} {step} {host}\n"
             if self.job == "101" and case == "pending_srun":
                 line = "unverified 101 99 z\n"
             self.parsed = threading.Event()
             self.stdout = self.pipe(line)
-            self.code = 0 if case == "success" else (1 if self.job == "202" else None)
+            self.code = (1 if self.job == "202" else None) if step_failure else 0
             clients[self.job] = self
 
         @contextmanager
@@ -64,14 +91,22 @@ def test_cross_job_smoke_steps(tmp_path, monkeypatch, case):
     monkeypatch.setattr(subprocess, "run", scancel)
     if case == "success":
         slurm_steps.launch(tmp_path, plan, smoke=True)
-    else:
+    elif step_failure:
         with pytest.raises(RuntimeError, match=r"202\.18 exited 1"):
+            slurm_steps.launch(tmp_path, plan, smoke=True)
+    else:
+        with pytest.raises((RuntimeError, ValueError, FileNotFoundError)):
             slurm_steps.launch(tmp_path, plan, smoke=True)
     assert list(clients) == ["101", "202"]
     assert cancelled == (["101.7"] if case == "peer_failure" else [])
     assert terminated == (["101"] if case == "pending_srun" else [])
     record = read(tmp_path / "slurm.json")
     assert record["status"] == ("finished" if case == "success" else "failed")
+    if case == "success":
+        assert record["gpu"]["world"]["max_ns"] == 115
+        assert record["gpu"]["pair"]["max_ns"] == 208
+    if case == "missing_cleanup":
+        assert record["cleanup_issues"] == ["z container cleanup: missing"]
     assert [(row["jobid"], row["step_id"], row["nodes"], row["remaining_s"]) for row in record["steps"]] == [
         ("101", None if case == "pending_srun" else "7", ["z"], 3600),
         ("202", "18", ["a"], 7200),
