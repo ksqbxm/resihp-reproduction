@@ -23,7 +23,7 @@ def verified_archive(root, sha):
     compare("full validation", ("full", "ok", sha), (proof["scope"], proof["status"], proof["commit"]))
     # A valid checksum for a different run must not authorize deletion.
     expected = {"validation.json", "ckpt_components.json"}
-    expected.update(f"{stage}/measurements/measurements.json" for stage in proof["included"])
+    expected.update(trials.measurement(root, stage).relative_to(root).as_posix() for stage in proof["included"])
     with tarfile.open(archive, "r:gz") as tar:
         for member in tar:
             if member.name not in expected or not member.isfile():

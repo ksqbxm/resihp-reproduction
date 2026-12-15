@@ -38,6 +38,8 @@
 
 每次无故障测量和打包均打印 CV。原生参考和 M1 报告 2–20、4–20 步，M4 只有 8 步，报告 2–8、4–8 步。超过 5% 时输出警告并保留原始样本，不拦截运行。
 
+原生参考在实际容器的每个 worker 中隔离 native_src，移除 /workspace/Megatron-LM 的搜索路径并限定两个命名空间，不新增 __init__.py。进入训练前逐项打印 [native-import] 和模块路径，详见 attempts/0/ranks/rank_*.out。空目录或失败目录保留，确认上一次进程已退出后再次执行同一命令，自动使用同级 native_tp4_retry1、native_tp1_retry1 等递增目录。已有成功记录时停止。打包、M2 前置检查和清理校验只接受每项唯一的测量结果。
+
 所有节点需要能解析首节点并连接 TCP 端口，观察 step 需要 Slurm --overlap --gres=none 和登录节点到目标节点 eno1 的 TCP 连接。运行期间勿提前查询未来的索引、分片或完成标记。出错时保留现场，只停自己的子进程或 step，不取消共享作业。回传阶段、作业号、step、df 输出、launcher.log、controller.log 和有关 rank 的短片段。
 
 ⑧ 从原始分项重建、复核并校验压缩包。回传 ckpt_components.tar.gz 和 ckpt_components.tar.gz.sha256，内含 ckpt_components.json、validation.json 及各阶段的 measurements/measurements.json。接收端用同版本 `scripts/validate_ckpt_components.py --output-root` 加解压目录复核，不依赖训练缓存或设备。

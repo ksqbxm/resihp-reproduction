@@ -28,7 +28,7 @@
 | 字段 | 含义与约束 |
 |---|---|
 | schema_version、method、runtime | 2、ckpt_restart、resihp |
-| provenance | 完整包 commit 为 M2–M4 共用的 SHA-40，小包为 M5 的提交。M5、原生参考、M1 必须来自同一提交，允许沿用 731d83ddc7b918071187bdd6aa04f4dd9159fdae。soft_commit 为冻结故障来源。sources 按分项记录实际 commit、原始运行目录、相对文件和 SHA-256。不接受旧合同的分项。faults_sha256 含v2 完整清单的十份 JSON。evidence 保留输入和有效模型身份。|
+| provenance | 完整包 commit 为原生参考与 M2–M4 共用的 SHA-40。小包优先采用原生参考提交，其次为 M1、M5。只有 M5 和 M1 可沿用 731d83ddc7b918071187bdd6aa04f4dd9159fdae 或 dd6b0a1ea1db0f1c49207a51a0352cc71fd46dc3。soft_commit 为冻结故障来源。sources 按分项记录实际 commit、原始运行目录（含重试编号）、相对文件和 SHA-256。不接受旧合同的分项。faults_sha256 含v2 完整清单的十份 JSON。evidence 保留输入和有效模型身份。|
 | training_contract、training_fingerprint | 初始公共训练合同及其与输入哈希、有效模型、样本锚点的联合 SHA-256。rank_map 按逻辑 rank 列出 [副本, PP 段, TP 内序号]，另存映射与 layout v2 的 SHA-256。每次启动的实际 DP、节点、physical_ranks 和 microbatch 数见 attempts，M2 对应 checkpoint_attempt。|
 | baseline | M1 训练 20 步共 20 × GBS 条样本，batch_sha256 为首批完整摘要，step_2_20_s 为第 2–20 步原始时长。windows.all_20、from_2、steady 分别为 1–20、2–20、4–20 步。与 SOFT 比较用 from_2，故障注入用 steady。|
 | scaled_training.m4dp4 / m4dp2 / m4dp1 | 只测小于初始 DP 的档位，每项 8 步共 8 × GBS 条样本。windows.all_8 含原始 8 步统计，from_2 为第 2–8 步，steady 为第 4–8 步。|

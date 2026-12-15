@@ -1,6 +1,9 @@
 """Observe the HCU-adapted uniform pretrain_gpt.py with the signed 14B sample export."""
 
 from functools import wraps
+from importlib import import_module
+from importlib.machinery import ModuleSpec
+from importlib.util import module_from_spec
 import os
 from pathlib import Path
 import runpy
@@ -13,6 +16,7 @@ from .observe import Events, root
 from .sample_cache import Samples, witness
 
 
+IMAGE_MEGATRON = Path("/workspace/Megatron-LM")
 LAYERS = {"native_tp4": [5] * 8, "native_tp1": [1] * 27 + [3] * 4 + [1]}
 HOOKS = [
     "BlendedMegatronDatasetBuilder.build: read-only cache and replica-contiguous row IDs",
@@ -201,6 +205,46 @@ def _install(spec, log, namespace):
     return state
 
 
+def _native_paths(vendor, paths):
+    first = [str(vendor), str(vendor / "Megatron-LM")]
+    legacy = IMAGE_MEGATRON.resolve()
+    return first + [p for p in paths if p and p not in first and not Path(p).resolve().is_relative_to(legacy)]
+
+
+def native_pythonpath(vendor):
+    return os.pathsep.join(_native_paths(vendor, os.environ.get("PYTHONPATH", "").split(os.pathsep)))
+
+
+def _isolate_native(vendor):
+    os.environ["PYTHONPATH"] = native_pythonpath(vendor)
+    sys.path[:] = _native_paths(vendor, sys.path)
+    # Both top-level packages in the signed archive are PEP 420 namespaces.
+    # Freeze their search locations so another installation cannot contribute children.
+    packages = {"hcu_megatron": vendor / "hcu_megatron", "megatron": vendor / "Megatron-LM/megatron"}
+    helpers = ("gpt_builders", "input_store", "model_provider", "pretrain_gpt")
+    for name in tuple(sys.modules):
+        if name.partition(".")[0] in packages or name in helpers:
+            del sys.modules[name]
+    for name, folder in packages.items():
+        spec = ModuleSpec(name, loader=None, is_package=True)
+        spec.submodule_search_locations = [str(folder)]
+        sys.modules[name] = module_from_spec(spec)
+
+
+def _bootstrap(vendor, script):
+    _isolate_native(vendor)
+    # Keep pretrain_gpt's import order: importing the HCU adaptor installs patches.
+    namespace = runpy.run_path(script, run_name="native_bootstrap")
+    for name in ("hcu_megatron.megatron_adaptor", "hcu_megatron.training.arguments",
+                 "megatron.training", "megatron.core", "megatron.training.training",
+                 "gpt_builders", "input_store", "model_provider"):
+        source = getattr(import_module(name), "__file__", None)
+        print(f"[native-import] {name} __file__={source}", flush=True)
+        if not source or not Path(source).resolve(strict=True).is_relative_to(vendor):
+            raise RuntimeError(f"{name} loaded outside the verified archive: {source}")
+    return namespace
+
+
 def main():
     log = Events(int(os.environ["RANK"]))
     state = {}
@@ -211,16 +255,11 @@ def main():
                 (int(os.environ["WORLD_SIZE"]), int(os.environ["LOCAL_RANK"]),
                  os.environ["LAUNCH_BACKEND"], os.environ["TORCH_COMPILE_DISABLE"]))
         compare("native argv", train_argv(spec["world_size"], spec["stage"]), spec["argv"])
-        vendor = Path(os.environ["CK14_NATIVE_DIR"])
+        vendor = root() / "native_src"
+        compare("native source directory", vendor, Path(os.environ["CK14_NATIVE_DIR"]).resolve(strict=True))
         script = str(vendor / "pretrain_gpt.py")
-        sys.path[:0] = [str(vendor), str(vendor / "Megatron-LM")]
         sys.argv = [script, *spec["argv"]]
-        namespace = runpy.run_path(script, run_name="native_bootstrap")
-        # An installed package can shadow a namespace package even with sys.path prepended.
-        for name in ("megatron.core", "megatron.training.training", "hcu_megatron.megatron_adaptor"):
-            source = Path(sys.modules[name].__file__).resolve()
-            if not source.is_relative_to(vendor):
-                raise RuntimeError(f"{name} loaded outside the verified archive: {source}")
+        namespace = _bootstrap(vendor, script)
         state = _install(spec, log, namespace)
         runpy.run_path(script, run_name="__main__")
         compare("native completed optimizer updates", 20, state["completed"])

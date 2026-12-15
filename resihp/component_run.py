@@ -18,23 +18,55 @@ from scripts.run_ckpt_matrix import RUNS, verify_checkout
 
 
 BASELINE_COMMIT = "731d83ddc7b918071187bdd6aa04f4dd9159fdae"
+DISK_COMMIT = "dd6b0a1ea1db0f1c49207a51a0352cc71fd46dc3"
 SERIES = "ckpt14-scale-731d83dd-w"
 
 
 def check_source_commit(stage, expected, actual):
+    # Only the unchanged routes and no-fault baseline can predate native isolation.
+    if stage in ("m5", "m1") and actual in (BASELINE_COMMIT, DISK_COMMIT):
+        return
     compare(f"{stage} source commit", expected, actual)
 
 
 def check_routes(receipt, sha, world_size=256):
-    # The approved M5, native references and M1 may already be complete.
-    if receipt["commit"] != BASELINE_COMMIT:
-        check_source_commit("m5", sha, receipt["commit"])
+    check_source_commit("m5", sha, receipt["commit"])
     compare("M5 sequence receipt", dict(stage="m5", commit=receipt["commit"],
                                         **component_contract.routes(world_size)), receipt)
     return receipt["commit"]
 
 
+def _native_runs(root, stage):
+    for run in root.glob(stage + "*"):
+        match = re.fullmatch(stage + r"(?:_retry([1-9][0-9]*))?", run.name)
+        if match:
+            if run.is_symlink() or not run.is_dir():
+                raise ValueError(f"unsafe native run: {run}")
+            yield int(match[1] or 0), run
+
+
+def _new_native_run(root, stage):
+    # Never write into a prior attempt, even when it stopped before launch.json.
+    number = 0
+    for i, old in _native_runs(root, stage):
+        status = old / "status.json"
+        if ((old / "measurements/measurements.json").exists()
+                or status.is_file() and read(status).get("status") == "finished"):
+            raise RuntimeError(f"native stage already finished: {old}")
+        number = max(number, i + 1)
+    run = root / (f"{stage}_retry{number}" if number else stage)
+    run.mkdir(mode=0o700)
+    return run
+
+
 def measurement(root, stage):
+    if stage in NATIVE:
+        results = [run / "measurements/measurements.json" for _, run in _native_runs(root, stage)]
+        found = [p for p in results if p.is_file()]
+        if len(found) > 1 or (found and found[0].resolve() != found[0]):
+            raise ValueError(f"ambiguous or linked {stage} measurements")
+        if found:
+            return found[0]
     return root / stage / "measurements/measurements.json"
 
 
@@ -79,16 +111,17 @@ def check_order(root, stage, sha, world):
                     archive_sha256=file_hash(prior / "ckpt_components.tar.gz")), read(receipt))
             if any((receipt.parent / "iter_0000006").iterdir()):
                 raise ValueError("previous scale still holds checkpoint files")
-        baseline = check_routes(read(measurement(root, "m5")), sha, world)
+        check_routes(read(measurement(root, "m5")), sha, world)
         required = (*NATIVE, "m1") if world < 256 else ("m1",)
     else:
-        baseline = sha
         order = list(component_contract.stages(world))
         required = (order[order.index(stage)-1],)
     for name in required:
-        data = read(measurement(root, name))
-        compare("previous stage", (name, baseline, str(root / name), world),
-                (data["stage"], data["commit"], data["source_run"], data["contract"]["world_size"]))
+        path = measurement(root, name)
+        data = read(path)
+        check_source_commit(name, sha, data["commit"])
+        compare("previous stage", (name, str(path.parent.parent), world),
+                (data["stage"], data["source_run"], data["contract"]["world_size"]))
 
 
 def snapshot(root, source, config_id, gbs):
@@ -124,8 +157,8 @@ def inputs(root, stage, cache, expected_cache, sha, *, world_size=256, dry_run=F
     if stage in ("m3a", "m3b"):
         faults = [dict(event_id=0, after_iteration=6, failed_ranks=[spec["fault_rank"]])]
         if not dry_run:
-            baseline = check_routes(read(measurement(root, "m5")), sha, world_size)
-            m1 = previous(root, "m1", baseline, c.config_id)
+            check_routes(read(measurement(root, "m5")), sha, world_size)
+            m1 = previous(root, "m1", sha, c.config_id)
             m2 = previous(root, "m2", sha, c.config_id)
             spec.update(checkpoint_path=snapshot(root, m2, c.config_id, c.batch_size),
                         reference_step_s=m1["windows"]["steady"]["median_s"],
@@ -136,8 +169,9 @@ def inputs(root, stage, cache, expected_cache, sha, *, world_size=256, dry_run=F
 def validate_inputs(run, train, faults, world):
     """Revalidate the submitted documents inside launch_dcu before the first srun."""
     info = read(run / "launch.json")
-    stage = run.name
-    if (not run.is_relative_to(RUNS.resolve()) or info["stage"] != stage
+    stage = info["stage"]
+    retry = stage in NATIVE and re.fullmatch(stage + r"_retry[1-9][0-9]*", run.name)
+    if (not run.is_relative_to(RUNS.resolve()) or (run.name != stage and not retry)
             or os.environ.get("RESIHP_METHOD") != "ckpt_restart"):
         raise ValueError("invalid component launch")
     verify_checkout(info["commit"])
@@ -189,10 +223,13 @@ def run_stage(root, stage, args):
         print(stage, "world", c.world_size, "steps", c.iterations, "training identity", c.config_id)
         return
     check_routes(read(measurement(root, "m5")), sha, args.world_size)
-    run = root / stage
-    run.mkdir(mode=0o700)
     if stage in NATIVE:
+        run = _new_native_run(root, stage)
+        print(f"[{stage}] output={run}", flush=True)
         unpack_native(run)
+    else:
+        run = root / stage
+        run.mkdir(mode=0o700)
     write(run / "configs/soft-spec.json", spec)
     write(run / "configs/train.json", asdict(c))
     write(run / "configs/faults.json", faults)
@@ -229,11 +266,18 @@ def run_stage(root, stage, args):
                     os.killpg(child.pid, signal.SIGUSR1)
                 child.wait()
                 raise
+    if stage in NATIVE:
+        head = run / "attempts/0/ranks/rank_0.out"
+        if head.is_file():
+            with head.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if line.startswith("[native-import]"):
+                        print(line.rstrip(), flush=True)
     if code:
         raise RuntimeError(f"{stage} failed ({code}), {failure_excerpt(run)}")
     verify_checkout(sha)
     export(run)
-    print("Verified", measurement(root, stage), flush=True)
+    print("Verified", run / "measurements/measurements.json", flush=True)
 
 
 def run(args):

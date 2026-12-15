@@ -28,9 +28,12 @@ def main(stage, world_size=256):
         raise SystemExit("expected one experiment root directly under e2e_runs")
     verify_checkout(sha)
     if stage != "m5":
-        baseline = check_routes(read(measurement(root, "m5")), sha, world_size)
-        if stage in (*NATIVE, "m1"):
-            check_source_commit(stage, baseline, sha)
+        check_routes(read(measurement(root, "m5")), sha, world_size)
+    if stage == "pack-small":
+        for name in NATIVE:
+            path = measurement(root, name)
+            if path.is_file():
+                check_source_commit(name, sha, read(path)["commit"])
     if stage in ("pack", "cleanup-ckpt"):
         check_source_commit("m2", sha, read(measurement(root, "m2"))["commit"])
     if stage == "cleanup-ckpt":

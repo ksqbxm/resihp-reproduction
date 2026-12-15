@@ -361,8 +361,7 @@ def assemble(root, *, small=False):
     raw, summaries, sources = {}, {}, {}
     routes = read(measurement(root, "m5"))
     world = routes["world_size"]
-    commit = routes["commit"] if small else read(measurement(root, "m2"))["commit"]
-    baseline = check_routes(routes, commit, world)
+    commit = None if small else read(measurement(root, "m2"))["commit"]
     native = NATIVE if world in (64, 128) else ()
     planned = (*native, "m1") if small else (*native, *cc.stages(world))
     for stage in ("m5", *planned):
@@ -375,10 +374,14 @@ def assemble(root, *, small=False):
                               run=data.get("source_run", "CPU"), commit=data["commit"])
         if stage == "m5":
             continue
-        check_source_commit(stage, baseline if stage in (*native, "m1") else commit, data["commit"])
+        if commit is None:
+            commit = data["commit"]  # Native references come first in a small packet.
+        check_source_commit(stage, commit, data["commit"])
         compare("initial world", world, data["contract"]["world_size"])
         raw[stage] = data
         summaries[stage] = audit(data)
+    commit = commit or routes["commit"]
+    check_routes(routes, commit, world)
     evidence = next((r["evidence"] for r in raw.values()), None)
     work = cc.contract(world)
     config_id = cc.identity(work, evidence) if evidence else None

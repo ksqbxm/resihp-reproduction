@@ -39,13 +39,15 @@ def trial(tmp_path, monkeypatch):
     write(trials.measurement(root, "m2"), raw)
     write(root / "ckpt_components.json", dict(checkpoint_saves=[dict(index_sha256=file_hash(index), ranks=ranks)],
                                               checkpoint_training=[dict(effective_tokens=88)]))
-    proof = dict(scope="full", commit=SHA, status="ok", included=["m2"])
+    retry = "native_tp1_retry1/measurements/measurements.json"
+    write(root / retry, dict(stage="native_tp1", commit=SHA))
+    proof = dict(scope="full", commit=SHA, status="ok", included=["native_tp1", "m2"])
     write(root / "validation.json", proof)
     # Full measurement recomputation is exercised separately with all synthetic stages.
     monkeypatch.setattr(validate_ckpt_components, "verify", lambda path: read(path / "validation.json"))
     archive = root / "ckpt_components.tar.gz"
     with tarfile.open(archive, "x:gz") as tar:
-        for name in ("ckpt_components.json", "validation.json", "m2/measurements/measurements.json"):
+        for name in ("ckpt_components.json", "validation.json", retry, "m2/measurements/measurements.json"):
             tar.add(root / name, arcname=name)
     (root / "ckpt_components.tar.gz.sha256").write_text(f"{file_hash(archive)}  {archive.name}\n")
     write(run / "checkpoints/iter_0000002/keep.json", {})
