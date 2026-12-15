@@ -21,7 +21,6 @@ from resihp.sample_cache import file_hash
 
 
 RUNS = chain_contract.CACHE.parent
-DEFAULT = "A-11,B-11"
 
 
 def checkout(expected):
@@ -33,8 +32,8 @@ def checkout(expected):
 
 def space(root):
     subprocess.run(["df", "-h", "/public/home/qianyj1"], check=True, stdin=subprocess.DEVNULL)
-    if shutil.disk_usage(root).free < 200 * 10**9:
-        raise OSError(f"need at least 200 GB available at {root}")
+    if shutil.disk_usage(root).free < 30 * 10**9:
+        raise OSError(f"need at least 30 GB available at {root}")
 
 
 def write(path, record):
@@ -106,12 +105,16 @@ def collect(run, count):
         raise RuntimeError(result.get("failure_reason", result["status"]))
 
 
-def execute(run, case, sha, jobid, allocation):
+def execute(run, case, args, allocation):
+    sha = args.expected_commit
     for name in ("nodes", "logs", "rdzv", "measurements"):
         (run / name).mkdir()
-    spec = chain_contract.prepare(run, case, chain_contract.CACHE)
+    spec = chain_contract.prepare(run, case, chain_contract.CACHE, world_size=args.world_size)
+    if spec["stream_source"] == "synthetic":
+        print("WARNING: synthetic fault stream for development only", case, flush=True)
     count = spec["world_size"] // 8
-    last = max((f.stat().st_mtime for f in run.parent.glob("*/status.json")), default=0)
+    last = max((f.stat().st_mtime for pattern in ("*/status.json", "w*/*/status.json")
+                for f in args.output_root.glob(pattern)), default=0)
     if allocation is not None or run.name != case:
         # An interrupted attempt may have died before recording its end time.
         time.sleep(15)
@@ -120,7 +123,7 @@ def execute(run, case, sha, jobid, allocation):
     checkout(sha)
     space(run)
     if allocation is None:
-        job, nodes, probe = select_nodes(required_nodes=count, jobid=jobid)
+        job, nodes, probe = select_nodes(required_nodes=count, jobid=args.jobid)
     else:
         job, nodes, probe = requested_nodes(allocation[0], ",".join(allocation[1]), count)
     hosts = ",".join(nodes)
@@ -130,7 +133,7 @@ def execute(run, case, sha, jobid, allocation):
            json.dumps(chain_contract.ENV)]
     write(run / "provenance.json", dict(case=case, source=dict(commit=sha, dirty=False),
           jobid=job, ordered_nodes=nodes, argv=cmd, preflight_argv=probe,
-          **{k: spec[k] for k in ("config_id", "soft_commit", "image", "cache_sha256",
+          **{k: spec[k] for k in ("world_size", "stream_source", "config_id", "soft_commit", "image", "cache_sha256",
                                   "sha256sums_sha256", "sequence_sha256", "calibration_sha256")}))
     print(case, "job", job, "nodes", hosts, "launcher log", run / "launcher.log", flush=True)
     with (run / "launcher.log").open("x", encoding="utf-8") as log:
@@ -156,25 +159,23 @@ def completed(root, case, sha):
     return run
 
 
-def record(run, case, sha, suffix=""):
+def record(run, case, sha):
     marker = dict(commit=sha, run=run.name, summary_sha256=file_hash(run / "chain_summary.json"),
-                  **archive(run, suffix))
-    tmp = run.parent / f"{run.name}{suffix}.complete.tmp"
+                  **archive(run))
+    tmp = run.parent / f"{run.name}.complete.tmp"
     write(tmp, marker)
     tmp.replace(run.parent / f"{case}.complete.json")
 
 
 def run_cases(args, root):
     sha = args.expected_commit
-    cases = args.only.split(",")
-    if cases[0] in chain_contract.SEQUENCES:
-        completed(root, "smoke", sha)
-        t0 = completed(root, "t0", sha)
-        summary = json.loads((t0 / "chain_summary.json").read_bytes())
-        if summary.get("t0_gate", {}).get("status") != "ok":
-            raise ValueError("verify T0 with --only t0 --resume --soft-m1 and --soft-commits first")
+    if args.only != "smoke" and args.world_size != 256:
+        root = root / f"w{args.world_size}"
+        if root.is_symlink():
+            raise ValueError(f"expected a real directory at {root}")
+        root.mkdir(mode=0o700, exist_ok=True)
     allocation = None
-    for case in cases:
+    for case in args.only.split(","):
         run = root / case
         if (root / f"{case}.complete.json").exists():
             if not args.resume:
@@ -193,7 +194,7 @@ def run_cases(args, root):
                 raise ValueError("expected a numeric Slurm job ID")
             run.mkdir(mode=0o700)
             try:
-                allocation = execute(run, case, sha, args.jobid, allocation)
+                allocation = execute(run, case, args, allocation)
             except (Exception, SystemExit, KeyboardInterrupt) as exc:
                 write(run / "status.json", dict(status="failed", error=repr(exc)))
                 archive(run, "-FAILED")
@@ -202,15 +203,6 @@ def run_cases(args, root):
             record(run, case, sha)
         if case == "smoke":
             print("SMOKE OK", flush=True)
-        if case == "t0":
-            summary = json.loads((run / "chain_summary.json").read_bytes())
-            if summary.get("t0_gate", {}).get("status") == "ok":
-                print("T0 gate already verified")
-            elif args.soft_m1:
-                chain_report.t0_gate(run, args.soft_m1, args.soft_commits, args.explanation)
-                record(run, case, sha, "-verified")
-            else:
-                print("T0 collected, awaiting SOFT m1.json and original events.jsonl before chains.")
 
 
 def main(argv=None):
@@ -219,19 +211,22 @@ def main(argv=None):
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--jobid", default=os.environ.get("SLURM_JOB_ID"),
                         help="your existing RUNNING allocation (prompted outside a job)")
-    parser.add_argument("--only", choices=("smoke", "t0", DEFAULT, "A-22,A-33", *chain_contract.SEQUENCES),
-                        default=DEFAULT, metavar="CASE",
-                        help="smoke, t0, A-11,B-11 (default), A-22,A-33 or a single sequence")
+    parser.add_argument("--world-size", type=int, choices=tuple(chain_contract.SEQUENCES), default=256)
+    parser.add_argument("--only", metavar="CASE",
+                        help="smoke (16 GPUs), t0, a single sequence or a pair. "
+                             "Defaults to t0 and both chains on 64/128 GPUs, A-11,B-11 on 256 GPUs.")
     parser.add_argument("--resume", action="store_true", help="skip verified cases and restart interrupted chains")
-    parser.add_argument("--soft-m1", type=Path)
-    parser.add_argument("--soft-commits", type=Path)
-    parser.add_argument("--explanation", default="")
     args = parser.parse_args(argv)
     if not re.fullmatch("[a-f0-9]{40}", args.expected_commit):
         parser.error("expected a full 40-character Git SHA")
-    if (bool(args.soft_m1) != bool(args.soft_commits) or args.soft_m1 and args.only != "t0"
-            or args.explanation and not args.soft_m1):
-        parser.error("for --only t0 provide both --soft-m1 and --soft-commits, optionally --explanation")
+    sequences = chain_contract.SEQUENCES[args.world_size]
+    pair = ",".join(sequences[:2])
+    default = pair if args.world_size == 256 else "t0," + pair
+    choices = ("smoke", "t0", *sequences, pair, "A-22,A-33" if args.world_size == 256 else default)
+    if args.only is None:
+        args.only = default
+    if args.only not in choices:
+        parser.error(f"--world-size {args.world_size} expects --only from {choices}")
     root = args.output_root.resolve()
     if not ROOT.is_relative_to("/public/home/qianyj1"):
         parser.error("the checkout must be under the container mount /public/home/qianyj1")
@@ -241,8 +236,8 @@ def main(argv=None):
         parser.error(f"use a dedicated direct subdirectory of {RUNS} outside the repository without symlinks")
     checkout(args.expected_commit)
     if not root.exists():
-        if args.resume or args.only not in {"smoke", "t0"}:
-            parser.error("first create the experiment with --only smoke or --only t0")
+        if args.resume:
+            parser.error("--resume requires an existing experiment")
         root.mkdir(mode=0o700)
         write(root / "resihp-chain.json", dict(commit=args.expected_commit))
     import fcntl

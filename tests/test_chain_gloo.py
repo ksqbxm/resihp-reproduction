@@ -41,13 +41,13 @@ def test_two_real_exits_with_overlap_off(tmp_path, monkeypatch):
                     kv=4, vocab=32, seq=4, cache=str(manifest), chain=True, recompute=True,
                     checkpoint_interval=0, lr_decay_iters=38, initial_layer_ranges=[[0, 1], [1, 2]])
     config = write(run / "config.json", asdict(c))
-    faults = [dict(after_iteration=20+6*i, failed_ranks=[rank], event_id=i)
-              for i, rank in enumerate((3, 4))]
+    faults = [dict(fault_index=i, kind="single_gpu", u=u, offset=offset)
+              for i, u, offset in ((1, .35, .25), (2, .4, .6))]
     failures = write(run / "failures.json", dict(events=faults))
     write(run / "spec.json", dict(case_id="smoke", initial_layout=plan_layout(build_plan(c, step=0, version=0)),
                                   world_size=8, model=dict(layers=2), gbs=128, budget_gib=30.6, mtti_s=600,
                                   contract=dict(padded_vocab_size=32), overlap_grad_reduce=False,
-                                  faults=[dict(offset=.25), dict(offset=.6)]))
+                                  faults=faults))
     codes, killed = launch(config, failures, timeout=480)
     assert summarize(codes, killed)[1] and killed == [3, 4]
     records = [json.loads(line) for line in (meta / "rank_0.jsonl").read_text().splitlines()]
@@ -69,9 +69,7 @@ def test_two_real_exits_with_overlap_off(tmp_path, monkeypatch):
                 if row["event"] == "restored":
                     assert row["sources"].get("checkpoint", 0) == 0
                 out.write(line + b"\n")
-    monkeypatch.setattr(chain_report, "events", lambda case: [
-        dict(fault_index=i + 1, failed_ranks=f["failed_ranks"], offset=(.25, .6)[i])
-        for i, f in enumerate(faults)])
+    monkeypatch.setattr(chain_report, "events", lambda case, world_size: faults)
     summary = chain_report.report(run)
     assert summary["status"] == "ok", summary.get("failure_reason")
     assert [f["active_count"] for f in summary["faults"]] == [7, 6]

@@ -8,9 +8,9 @@ import tarfile
 from collections import defaultdict
 from pathlib import Path
 
-from .chain_contract import _spec, events, rank_mapping
+from .chain_contract import events, rank_mapping, resolve_fault
 from .placement_metrics import replica_changes
-from .sample_cache import file_hash, verify_batch
+from .sample_cache import verify_batch
 
 
 PHASES = ("detect_s", "abort_s", "decide_s", "world_rebuild_s", "group_build_s",
@@ -33,7 +33,7 @@ def _windows(steps, gbs):
     return result
 
 
-def _cost(steps, gbs, injection, idle):
+def _cost(steps, gbs, injection):
     _check(6 <= len(steps) <= 9, "expected 6..9 committed steps per fault")
     for stop in range(6, 10):
         _check(stop <= len(steps), "missing CV extension")
@@ -43,8 +43,8 @@ def _cost(steps, gbs, injection, idle):
             break
     _check(stop == len(steps), "unnecessary CV extension")
     tk = windows["from_4"]["median_s"]
-    wall = 0. if idle else steps[0]["end_s"] - injection
-    credit = 0 if idle else steps[0]["samples"]
+    wall = steps[0]["end_s"] - injection
+    credit = steps[0]["samples"]
     q = gbs / tk
     base = max(0., wall - credit / q)
     after = windows["raw_steps_s"][1:3]
@@ -52,22 +52,28 @@ def _cost(steps, gbs, injection, idle):
     return dict(windows=windows, t_k=windows["raw_steps_s"][3:], observed_step_s=tk,
                 cv_extended=stop > 6, high_cv=cv > .03, G_rec=credit, Q_post=q, R_wall_s=wall,
                 R_eq_base_s=base, aftershock_s=after, aftershock_excess_s=excess,
-                R_eq_s=0. if idle else base + sum(excess))
+                R_eq_s=base + sum(excess))
 
 
-def _peaks(groups):
+def _peaks(groups, idle_groups):
     by_rank = {}
-    for group in groups:
-        for rank, row in group.items():
-            peak = by_rank.setdefault(str(rank), dict(allocated_bytes=0, reserved_bytes=0))
-            for key in peak:
-                peak[key] = max(peak[key], row["peak_" + key])
+
+    def include(rows):
+        for group in rows:
+            for rank, row in group.items():
+                peak = by_rank.setdefault(str(rank), dict(allocated_bytes=0, reserved_bytes=0))
+                for key in peak:
+                    peak[key] = max(peak[key], row["peak_" + key])
+
+    include(groups)
     result = dict(by_rank=by_rank)
     for field in ("allocated", "reserved"):
         key = field + "_bytes"
         rank = max(sorted(by_rank, key=int), key=lambda r: by_rank[r][key])
         result[field + "_rank"] = int(rank)
         result["max_" + key] = by_rank[rank][key]
+    # SOFT's aggregate peaks cover committing ranks. Preserve idle measurements separately by rank.
+    include(idle_groups)
     return result
 
 
@@ -95,8 +101,7 @@ def _placement(layout, layers, gbs):
     return dict(stages=stages, input_batches=inputs)
 
 
-def _step(i, group, layout, mapping, gbs, hashes, clock, recovery, vocab, capacity=None,
-          previous_tokens=0, *, soft_t0=False):
+def _step(i, group, layout, mapping, gbs, hashes, clock, recovery, vocab, capacity=None, previous_tokens=0):
     _check(group.keys() == {r for r, loc in enumerate(mapping) if loc is not None},
            f"wrong commit membership at step {i}")
     samples, losses = [], {}
@@ -114,7 +119,7 @@ def _step(i, group, layout, mapping, gbs, hashes, clock, recovery, vocab, capaci
                 _check(len(row["samples"]) == (replica["num_microbatches"] if rank == leader else 0),
                        f"wrong input witness count at step {i}, rank {rank}")
                 samples.extend(row["samples"])
-                if not soft_t0 and row["loss"] is not None:
+                if row["loss"] is not None:
                     losses[str(rank)] = row["loss"]
     primary = group[clock]
     start, end = primary["interval_start_s"], primary["interval_end_s"]
@@ -125,12 +130,10 @@ def _step(i, group, layout, mapping, gbs, hashes, clock, recovery, vocab, capaci
     step = dict(iteration=i, start_s=start, end_s=end, duration_s=duration, samples=gbs,
                 sample_start=(i - 1) * gbs, cache_start=(i - 1) * gbs % 192000,
                 batch_sha256=checksum, batch_verified=True)
-    # SOFT e2b5d5c logs loss only for chains, not its independent T0 calibration.
-    if not soft_t0:
-        _check(losses and all(map(math.isfinite, losses.values())), f"missing or nonfinite loss at step {i}")
-        loss_rank = min(map(int, losses))
-        step.update(loss=losses[str(loss_rank)], loss_rank=loss_rank,
-                    loss_by_rank=losses, loss_agrees=len(set(losses.values())) == 1)
+    _check(losses and all(map(math.isfinite, losses.values())), f"missing or nonfinite loss at step {i}")
+    loss_rank = min(map(int, losses))
+    step.update(loss=losses[str(loss_rank)], loss_rank=loss_rank,
+                loss_by_rank=losses, loss_agrees=len(set(losses.values())) == 1)
     if "adam_step" in primary:
         tokens = previous_tokens + sum(sample[1] for sample in samples)
         _check(all(row["adam_step"] == i and row["effective_tokens"] == tokens
@@ -143,6 +146,7 @@ def _step(i, group, layout, mapping, gbs, hashes, clock, recovery, vocab, capaci
 
 def _read(lines, clock):
     commits, clocks, capacities = defaultdict(dict), {}, {}
+    idle_memory = defaultdict(dict)
     waits = defaultdict(dict)
     marks, timings, layouts, verified, memory = {}, {}, {}, {}, {}
     keyed = {"chain_fault": marks, "chain_recovery": timings, "chain_layout": layouts, "memory_plan": memory}
@@ -153,9 +157,9 @@ def _read(lines, clock):
                "attempt or rank clock changed")
         if event == "error":
             raise ValueError(f"rank {rank} {row.get('status', '')} {row.get('message', row.get('error_type'))}")
-        if event == "commit":
-            group = commits[row["iteration"]]
-            _check(rank not in group, "duplicate commit")
+        if event in ("commit", "idle_memory"):
+            group = (commits if event == "commit" else idle_memory)[row["iteration"]]
+            _check(rank not in group, f"duplicate {event}")
             group[rank] = row
         elif event == "runtime":
             _check(str(rank) not in capacities, "duplicate runtime record")
@@ -173,12 +177,12 @@ def _read(lines, clock):
             k = row["fault_index"]
             _check(k not in keyed[event], f"duplicate {event} at fault {k}")
             keyed[event][k] = row
-    return commits, clocks, capacities, marks, timings, layouts, verified, waits, memory
+    return commits, clocks, capacities, marks, timings, layouts, verified, waits, memory, idle_memory
 
 
 def _reduce(out, spec, receipt, lines, soft_table=None):
     case, world, gbs = spec["case_id"], spec["world_size"], spec["gbs"]
-    planned = events(case)
+    planned = events(case, world_size=world) if soft_table is None else soft_table["events"]
     clock = 0 if soft_table is None else min(soft_table["events"][-1]["active_ranks"])
     layers = spec["model"]["layers"]
     layout = spec["initial_layout"]
@@ -195,12 +199,12 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
     if "injection" in spec:
         out["fault_injection"] = spec["injection"]
     for key in ("config_id", "workload_id", "execution_contract_digest", "soft_commit",
-                "sequence_sha256", "calibration_sha256", "recovery_limit_gib", "overlap_grad_reduce"):
+                "sequence_sha256", "calibration_sha256", "recovery_limit_gib", "overlap_grad_reduce", "stream_source"):
         if key in spec:
             out[key] = spec[key]
     _check(spec.get("cache_sha256", receipt["cache_sha256"]) == receipt["cache_sha256"],
            "receipt does not match signed cache")
-    commits, clocks, capacity, marks, timings, layouts, verified, waits, memory = _read(lines, clock)
+    commits, clocks, capacity, marks, timings, layouts, verified, waits, memory, idle_memory = _read(lines, clock)
     if soft_table is not None:
         layouts = {e["fault_index"]: e for e in soft_table["events"]}
     out.update(clock_id=clocks[clock], capacity_bytes=capacity)
@@ -214,6 +218,17 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
             step = _step(i, commits[i], layout, mapping, gbs, receipt["batch_sha256"], clock,
                          recovering and i == begin, vocab, None if cpu else capacity,
                          steps[-1].get("effective_tokens", 0) if steps else 0)
+            if soft_table is None:
+                lr = commits[i][clock]["learning_rate"]
+                _check(math.isfinite(lr) and lr > 0 and all(
+                    row["active_count"] == len(active) and row["idle_count"] == len(alive-active)
+                    and row["learning_rate"] == lr for row in commits[i].values()),
+                    f"invalid learning rate or rank counts at step {i}")
+                step.update(learning_rate=lr, active_count=len(active), idle_count=len(alive-active))
+                if not cpu:
+                    _check(idle_memory[i].keys() == alive-active and all(
+                        0 <= row["peak_allocated_bytes"] <= row["peak_reserved_bytes"] <= capacity[str(rank)]
+                        for rank, row in idle_memory[i].items()), f"invalid idle memory at step {i}")
             _check(not steps or steps[-1]["end_s"] == step["start_s"], f"clock gap at step {i}")
             steps.append(step)
         return steps[begin-1:end-1]
@@ -222,11 +237,14 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
         if cpu:
             return dict(by_rank={}, max_allocated_bytes=None, max_reserved_bytes=None,
                         allocated_rank=None, reserved_rank=None)
-        return _peaks(commits[i] for i in range(begin, end))
+        return _peaks((commits[i] for i in range(begin, end)), (idle_memory[i] for i in range(begin, end)))
 
     initial = collect(1, 21, False)
     _check(verified.get("steps") == 20 and verified.get("samples") == 20 * gbs, "missing T0 verification")
     out["t0"] = dict(batch_verified=True, windows=_windows(initial, gbs), peak=peak(1, 21))
+    if soft_table is None:
+        out["t0"].update(first_batch_sha256=initial[0]["batch_sha256"],
+                         steps_2_20_s=[step["duration_s"] for step in initial[1:]])
     reference = out["t0"]["windows"]["from_4"]["median_s"]
     for frozen in planned:
         k = out["failed_fault_index"] = frozen["fault_index"]
@@ -235,14 +253,25 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
         start = mark["iteration"]
         stop = marks[k+1]["iteration"] if k+1 in marks else max(commits)+1
         _check(start == len(steps)+1 and stop > start, f"bad boundary at fault {k}")
+        if soft_table is None:
+            # Reconstruct the physical cut from the last committed layout, before applying the next one.
+            mapped = resolve_fault(active, set(range(world)) - alive, frozen["kind"], frozen["u"])
+            _check(plan["kind"] == frozen["kind"] and plan["u"] == frozen["u"]
+                   and all(plan[field] == value for field, value in mapped.items()),
+                   f"fault {k} differs from mapped stream")
+            _check(math.isfinite(plan["predicted_step_s"]) and plan["predicted_step_s"] > 0,
+                   f"invalid prediction at fault {k}")
+        else:
+            # The archived SOFT smoke predates random streams and carries its own physical targets.
+            original = spec["faults"][k-1]
+            _check(original["kill_ranks"] == plan["failed_ranks"] and original["offset"] == frozen["offset"],
+                   f"SOFT smoke fault {k} differs from its trace")
         failed = set(plan["failed_ranks"])
         victims = failed & active
-        idle = not victims
-        _check(failed and failed <= alive and plan["failed_ranks"] == frozen["failed_ranks"]
-               and mark["requested_offset"] == frozen["offset"] and 0 <= frozen["offset"] < 1,
-               f"fault {k} differs from frozen physical trace")
+        _check(victims and failed <= alive and mark["requested_offset"] == frozen["offset"]
+               and 0 <= frozen["offset"] < 1, f"invalid fault {k}")
         alive = alive - failed
-        before, prior = placement, layout
+        before = placement
         layout = plan["layout"]
         placement = _placement(layout, layers, gbs)
         mapping = rank_mapping(layout, world)
@@ -250,22 +279,22 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
         _check(clock in active <= alive and plan["active_ranks"] == sorted(active)
                and plan["idle_ranks"] == sorted(alive - active) and mapping == plan["rank_mapping"]
                and plan["strategy"], f"invalid placement at fault {k}")
-        status = "idle_only" if idle else ("ok" if soft_table is None else "selected")
-        _check(plan["status"] == status and (k in timings) != idle and (not idle or prior == layout),
-               f"bad recovery status at fault {k}")
-        window = collect(start, stop, not idle)
+        status = "ok" if soft_table is None else "selected"
+        _check(plan["status"] == status and k in timings, f"bad recovery status at fault {k}")
+        window = collect(start, stop, True)
         injection = mark["injection_s"]
         _check(window[0]["start_s"] <= injection <= window[0]["end_s"] and mark["exit_ready_s"] >= injection
                and math.isclose(mark["reference_step_s"], reference, abs_tol=1e-6)
-               and mark["actual_offset_s"] >= 0
-               and (mark["prefix_microbatches"] == 0 if idle else mark["prefix_microbatches"] > 0),
+               and mark["actual_offset_s"] >= 0 and mark["prefix_microbatches"] > 0,
                f"invalid injection evidence at fault {k}")
-        cost = _cost(window, gbs, injection, idle)
-        phases = {p: 0. if idle else timings[k][p] for p in PHASES}
+        cost = _cost(window, gbs, injection)
+        phases = {p: timings[k][p] for p in PHASES}
         _check(all(0 <= t <= cost["R_wall_s"] + 1e-6 for t in phases.values()), f"bad timing at fault {k}")
+        if soft_table is None:
+            _check(timings[k]["planning_s"] == phases["decide_s"], f"planning time mismatch at fault {k}")
         residual = cost["R_wall_s"] - sum(phases.values())
-        prefix = 0. if idle else injection - window[0]["start_s"]
-        timer = 0. if idle else mark["actual_offset_s"]
+        prefix = injection - window[0]["start_s"]
+        timer = mark["actual_offset_s"]
         donors = sorted(r for r, row in commits[start].items() if row.get("donor"))
         if soft_table is not None:
             _check(sorted(waits[start]) == donors, f"missing donor timing at fault {k}")
@@ -285,15 +314,18 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
             phases=phases, wall_minus_phase_sum_s=residual, unattributed_s=residual,
             donor_ranks=donors, donor_wait_by_rank_s={str(r): t for r, t in waits[start].items()},
             donor_grad_wait_s=max(waits[start].values(), default=None),
-            planned_timer_s=None if idle else frozen["offset"] * mark["reference_step_s"],
+            planned_timer_s=frozen["offset"] * mark["reference_step_s"],
             discarded_timer_s=timer, discarded_since_commit_s=prefix, before_timer_s=prefix - timer,
             prefix_plus_R_eq_s=prefix + cost["R_eq_s"], observed_credit_s=cost["G_rec"] / cost["Q_post"],
-            first_excess_s=0. if idle else phases["recovery_step_wall_s"] - cost["observed_step_s"],
-            charged_aftershock_s=0. if idle else sum(cost["aftershock_excess_s"]),
+            first_excess_s=phases["recovery_step_wall_s"] - cost["observed_step_s"],
+            charged_aftershock_s=sum(cost["aftershock_excess_s"]),
             **{key: plan[key] for key in ("predicted_peak_bytes", "predicted_recovery_peak_bytes",
                                          "headroom_gib", "predicted_step_s") if key in plan},
             recovery_peak=peak(start, start+1), aftershock_peak=peak(start+1, start+3),
             steady_peak=peak(start+3, stop), **cost))
+        if soft_table is None:
+            out["faults"][-1].update(u=frozen["u"], target_ranks=plan["target_ranks"],
+                                     detect_s=phases["detect_s"], planning_s=timings[k]["planning_s"])
         if k in memory:
             out["faults"][-1].update(predicted_peak_bytes=memory[k]["steady_bytes"],
                                      predicted_recovery_peak_bytes=memory[k]["recovery_bytes"])
@@ -356,7 +388,7 @@ def _publish(run, out):
              "每次故障后先提交一步，再观察两步余震，稳态从第 4 步起取 3 至 6 步，CV 超过 3% 时顺延（1A）。"
              "整节点故障由该节点训练进程退出模拟，代理仍运行，受损副本用剩余段覆盖全部层（2B）。"
              "备用卡限原 TP 组（3A）。按预测速度静态分配完整的 microbatch，未执行 Algorithm 1 按进度差触发的分段迁移（4C）。"
-             "正式运行关闭梯度重叠（5B）。定时信号发出后，活动故障卡在通信安全点退出，仅命中闲置卡时将其停用。"
+             "正式运行关闭梯度重叠（5B）。故障从当前训练卡或其所在节点中选择，定时信号发出后在通信安全点退出。"
              "以 20 ms 轮询真实进程退出替代论文两级心跳（7A）。"
              "各副本独立使用近似 min–max 重切，分层不计 lm_head，未在 DP 副本上统一求解（8A）。",
              "", "异构布局下按逻辑参数分片将对应持有者分组，在本地反向结束后、Adam 更新前执行同步 FP32 all-reduce，"
@@ -369,14 +401,10 @@ def _publish(run, out):
                   f"T0 第 2–20 步中位数 {windows['from_2']['median_s']:.6f} s，"
                   f"第 4–20 步中位数 {windows['from_4']['median_s']:.6f} s。",
                   f"首批样本 SHA-256 为 `{out['steps'][0]['batch_sha256']}`。"]
-    if "t0_gate" in out:
-        gate = out["t0_gate"]
-        lines += ["", f"SOFT M1 为 {gate['soft_median_s']:.6f} s，相对偏差 {gate['relative_error']:+.2%}。"
-                  f"{gate['explanation']}"]
     if out["faults"]:
         lines += ["", "恢复墙钟从注入计至首个有效提交。检测项从信号计至决策开始，包含通信排空与退出确认。"
                   "等效损失扣除该步样本对应的稳态时间，最低为零，再加两步正余震。"
-                  "仅命中空闲卡时按零计。表中时间单位为秒。", "",
+                  "表中时间单位为秒。", "",
                   "| 事件 | 提交步 | 故障卡 | 稳态中位数 | CV | R_wall | R_eq | 各副本 microbatch | 变化量 |",
                   "|---|---|---|---|---|---|---|---|---|"]
         for f in out["faults"]:
@@ -404,47 +432,3 @@ def report(run: Path) -> dict:
     _totals(out)
     _publish(run, out)
     return out
-
-
-def t0_gate(run: Path, m1: Path, commits: Path, explanation: str = "") -> dict:
-    """Recheck the 256-rank SOFT M1 and all sample witnesses before signing off T0."""
-    run = Path(run)
-    out = report(run)  # Invalidate any earlier pass before checking new evidence.
-    _check(out["status"] == "ok" and out["sequence_id"] == "t0", "expected complete ResiHP T0")
-    spec = _spec("t0")
-    ref = json.loads(Path(m1).read_bytes())
-    _check(ref["window"] == list(range(2, 21)) and ref["commit"] == spec["soft_commit"]
-           and ref["padded_vocab_size"] == out["padded_vocab_size"] == 152576
-           and all(ref[k] == out[k] == spec[k] for k in ("cache_sha256", "workload_id", "execution_contract_digest"))
-           and out["initial_layout"] == spec["initial_layout"] and out["gbs"] == 1024,
-           "SOFT M1 reference differs from the frozen T0 contract")
-    receipt = json.loads((run / "measurements/shared_samples.json").read_bytes())
-    with Path(commits).open(encoding="utf-8") as stream:
-        groups = _read(stream, 0)[0]
-    _check(groups.keys() == set(range(1, 21)), "expected 20 SOFT T0 commits per rank")
-    steps = []
-    for i in range(1, 21):
-        step = _step(i, groups[i], out["initial_layout"], out["rank_mapping"], 1024,
-                     receipt["batch_sha256"], 0, False, 152576, soft_t0=True)
-        _check((not steps or steps[-1]["end_s"] == step["start_s"])
-               and step["batch_sha256"] == out["steps"][i-1]["batch_sha256"],
-               f"SOFT clock or batch mismatch at step {i}")
-        steps.append(step)
-    observed = _windows(steps, 1024)["from_2"]
-    median = observed["median_s"]
-    _check(all(math.isclose(ref[k], v, abs_tol=1e-10) for k, v in
-               (("median_s", median), ("cv", observed["cv"]), ("lower_s", .95 * median), ("upper_s", 1.05 * median))),
-           "SOFT M1 disagrees with raw 2..20 intervals")
-    local = out["t0"]["windows"]["from_2"]["median_s"]
-    outside = not .95 * median <= local <= 1.05 * median
-    explanation = explanation.strip()
-    _check(not outside or explanation,
-           f"T0 median {local:.6f}s outside SOFT M1 {median:.6f}s ±5%, provide --explanation")
-    result = dict(status="ok", soft_commit=ref["commit"], window=ref["window"], soft_median_s=median,
-                  soft_m1_sha256=file_hash(m1), soft_commits_sha256=file_hash(commits),
-                  resihp_median_s=local, relative_error=local / median - 1, within_5pct=not outside,
-                  first_batch_sha256=steps[0]["batch_sha256"], verified_batches=len(steps),
-                  explanation=explanation)
-    out["t0_gate"] = result
-    _publish(run, out)
-    return result

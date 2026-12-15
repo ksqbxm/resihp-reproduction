@@ -1,6 +1,6 @@
 """Static whole-microbatch weights and CPU replay for the 14B failure chains."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import cache
 import json
 from pathlib import Path
@@ -12,18 +12,12 @@ def _calibration():
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def replica_capacities(stages) -> dict[int, int]:
-    """Predict each replica's speed at the original 128 microbatches per step.
-
-    Only the pipeline compute and adjacent PP links vary per replica. Synchronizing
-    all gradients is a shared step cost and is not a per-replica speed weight.
-    """
+def _pipeline_times_us(stages, counts=None):
     calibration = _calibration()
     comm = calibration["comm"]
     pipelines = defaultdict(list)
     for stage in stages:
         pipelines[stage.replica_id].append(stage)
-    capacities = {}
     for replica, pipeline in pipelines.items():
         pipeline.sort(key=lambda s: s.stage_id)
         costs = []
@@ -40,31 +34,36 @@ def replica_capacities(stages) -> dict[int, int]:
             kind = "intra" if left.tp_members[0] // 8 == right.tp_members[0] // 8 else "inter"
             links += (comm[f"link_{kind}_us"] +
                       1e6 * comm["boundary_payload_bytes"] / comm[f"p2p_{kind}_bytes_per_s"])
-        capacities[replica] = round(1e12 / (sum(costs) + 2 * links + 127 * max(costs)))
-    return capacities
+        batches = 128 if counts is None else counts[replica, pipeline[0].stage_id]
+        yield replica, sum(costs) + 2 * links + (batches - 1) * max(costs)
 
 
-def replay(case, *, steps=None):
-    """Yield each raw event, prior plan and new plan, without a training runtime.
+def replica_capacities(stages) -> dict[int, int]:
+    """Use 128 microbatches per replica for the original static allocation weights."""
+    return {replica: round(1e12 / cost) for replica, cost in _pipeline_times_us(stages)}
 
-    Without observed commit steps use the six-step minimum window. An idle-only
-    loss is marked unavailable for the next recovery and leaves the plan unchanged.
-    """
-    from .chain_contract import events, train_config
+
+def predicted_step_s(plan) -> float:
+    """Slowest assigned pipeline, excluding DP gradient sync and the optimizer."""
+    counts = Counter((p.replica_id, p.stage_id) for p in plan.placements)
+    return max(cost for _, cost in _pipeline_times_us(plan.stages, counts)) / 1e6
+
+
+def replay(case, *, world_size=256, steps=None):
+    """Map each draw on the last committed plan, assuming six steps unless supplied."""
+    from .chain_contract import events, resolve_fault, train_config
     from .plan import build_plan
 
-    config = train_config(case)
-    trace = events(case)
+    config = train_config(case, world_size=world_size)
+    trace = events(case, world_size=world_size)
     if steps is None:
         steps = range(20, 20 + 6 * len(trace), 6)
     previous = build_plan(config, step=0, version=0)
     failed = set()
     for event, step in zip(trace, steps, strict=True):
-        failed.update(event["failed_ranks"])
-        if not failed.intersection(previous.active_ranks):
-            yield event, previous, previous
-            continue
+        mapped = resolve_fault(previous.active_ranks, failed, event["kind"], event["u"])
+        failed.update(mapped["failed_ranks"])
         plan = build_plan(config, step=step, version=previous.version + 1,
                           previous=previous, failed_ranks=failed)
-        yield event, previous, plan
+        yield {**event, **mapped}, previous, plan
         previous = plan

@@ -226,7 +226,6 @@ def controller(
     """
     loaded = load_config(config_path, failures_path)
     world_size = loaded.train.world_size
-    scheduled = sorted(r for event in loaded.failures for r in event.failed_ranks)
 
     clock = None
     if getattr(loaded.train, "chain", False):
@@ -261,7 +260,7 @@ def controller(
         if clock:
             clock.events.write("exit_codes", codes=codes)
             return codes, clock.targets
-        return codes, scheduled
+        return codes, sorted(r for event in loaded.failures for r in event.failed_ranks)
     finally:
         supervisor.close()
         if nodes is not None:

@@ -63,9 +63,17 @@ class FailureEvent:
 
 
 @dataclass(frozen=True)
+class ChainEvent:
+    fault_index: int
+    kind: str
+    u: float
+    offset: float
+
+
+@dataclass(frozen=True)
 class LoadedConfig:
     train: TrainConfig
-    failures: tuple[FailureEvent, ...]
+    failures: tuple[FailureEvent, ...] | tuple[ChainEvent, ...]
 
 
 _TRAIN_FIELDS = {
@@ -171,10 +179,18 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
     return TrainConfig(**values)
 
 
-def _parse_failures(raw: dict[str, Any], train: TrainConfig) -> tuple[FailureEvent, ...]:
+def _parse_failures(raw: dict[str, Any], train: TrainConfig) -> tuple[FailureEvent, ...] | tuple[ChainEvent, ...]:
     if set(raw) != {"events"} or not isinstance(raw.get("events"), list):
         raise ConfigError("故障配置必须只包含 events 数组")
     events = []
+    if train.chain:
+        for i, row in enumerate(raw["events"], 1):
+            if (not isinstance(row, dict) or set(row) != {"fault_index", "kind", "u", "offset"}
+                    or row["fault_index"] != i or row["kind"] not in ("single_gpu", "node_failure")
+                    or any(type(row[k]) not in (int, float) or not 0 <= row[k] < 1 for k in ("u", "offset"))):
+                raise ConfigError(f"invalid selection stream at event {i}")
+            events.append(ChainEvent(**row))
+        return tuple(events)
     previous_iteration = 0
     seen_ranks = set()
     qwen = train.model_family == "qwen3"

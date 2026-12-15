@@ -70,7 +70,7 @@ def boundary(store, iteration: int, *, timeout: timedelta = DEFAULT_TIMEOUT):
 
 
 class ChainClock:
-    """Authorize just the active victims after the entire prefix has drained.
+    """Authorize newly failed workers after the entire prefix has drained.
 
     A chain ends on its last CV cut. The maximum iteration count is only
     the training schedule horizon, not proof that a worker may exit.
@@ -93,14 +93,18 @@ class ChainClock:
             if not store.check([key]):
                 return
             event = self.schedule[self.index]
-            step, victims = json.loads(store.get(key))
+            from .chain_contract import resolve_fault
+
+            step, active, victims = json.loads(store.get(key))
+            expected = resolve_fault(active, self.targets, event.kind, event.u)
             low, high = (20, 20) if not self.index else (self.last + 6, self.last + 9)
-            if not low <= step <= high or not set(victims) <= set(event.failed_ranks) or 0 in victims:
+            if not low <= step <= high or victims != expected["failed_ranks"]:
                 raise ValueError("chain cut differs from the frozen schedule")
             self.targets.extend(victims)
             self.last = step
             self.index += 1
-            self.events.write("cut", fault_index=self.index, iteration=step+1, targets=victims)
+            self.events.write("cut", fault_index=self.index, iteration=step+1,
+                              kind=event.kind, u=event.u, **expected)
             store.set(key + "/release", "1")
         elif store.check(["chain/done"]):
             step = int(store.get("chain/done"))

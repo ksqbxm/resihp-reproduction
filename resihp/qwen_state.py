@@ -409,8 +409,7 @@ def restore(
 
     # Every endpoint visits a subsequence of the same pair/packet order.
     # Once communication begins, drain it even if packing or installation fails.
-    # P2POp takes a WORLD rank, even when transport is a subgroup. Control
-    # members parked after idle-only failures may still occupy WORLD slots.
+    # P2POp takes a WORLD rank, even when transport is a subgroup.
     group_rank = {held[0]: i for i, (held, _) in enumerate(reports)}
     for (donor, target), batches in schedule:
         for batch, size in batches:
