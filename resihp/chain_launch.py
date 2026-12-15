@@ -36,6 +36,11 @@ def container(run, node, count, head, store):
     if not torch.version.hip or torch.cuda.device_count() != 8:
         raise RuntimeError("expected eight HIP devices")
     print(socket.gethostname(), node, torch.__version__, torch.version.hip, flush=True)
+    if os.environ.pop("RESIHP_CROSS_JOB_SMOKE", None) == "1":
+        if count != "2" or node not in {"0", "1"}:
+            raise ValueError("GPU smoke requires two eight-device hosts")
+        subprocess.run([sys.executable, "-uB", "-m", "resihp.chain_gpu_smoke", str(run), node, head, store],
+                       check=True, timeout=300, stdin=subprocess.DEVNULL)
     common = ["--config", str(run / "config.json"), "--failures", str(run / "failures.json"),
               "--host", head, "--nodes", count, "--rendezvous-dir", str(run / "rdzv")]
     python = [sys.executable, "-uB", "-m", "resihp.cluster"]

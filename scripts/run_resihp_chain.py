@@ -16,7 +16,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from resihp import chain_contract, chain_nodes, chain_report, chain_steps
+from resihp import chain_contract, chain_gpu_smoke, chain_nodes, chain_report, chain_steps
 from resihp.sample_cache import file_hash
 
 
@@ -136,7 +136,8 @@ def execute(run, case, args):
     space(run)
     refs = references(run.parent, spec["world_size"], sha)
     preferred = list(dict.fromkeys(n for group in refs.values() for n in group))
-    estimate = args.estimate_minutes or (20 if case == "smoke" else 30 + 6 * len(spec["faults"]))
+    smoke_minutes = 22 if args.split_smoke else 20
+    estimate = args.estimate_minutes or (smoke_minutes if case == "smoke" else 30 + 6 * len(spec["faults"]))
     print(f"{case}: {count} nodes, estimate {estimate} min + margin {args.margin_minutes} min", flush=True)
     selected, remaining, probes = chain_nodes.select(
         args.jobids, count, (estimate + args.margin_minutes) * 60, preferred, split_smoke=args.split_smoke)
@@ -147,13 +148,17 @@ def execute(run, case, args):
         print(f"{node} -> job {job}, ranks {8*i}-{8*i+7}", flush=True)
     token = uuid.uuid4().hex
     commands = {}
+    environment = dict(chain_contract.ENV)
+    if args.split_smoke:
+        environment["RESIHP_CROSS_JOB_SMOKE"] = "1"
+        print("Checking 16-GPU NCCL world and subgroup [0, 8] before training. See nodes/0.log.", flush=True)
     for job in args.jobids:
         local = [n for n in nodes if selected[n] == job]
         if local:
             commands[job] = chain_steps.command(run, placement, job, token, local,
-                                                image=chain_contract.IMAGE, environment=chain_contract.ENV)
+                                                image=chain_contract.IMAGE, environment=environment)
     info = dict(
-        case=case, source=dict(commit=sha, dirty=False),
+        case=case, source=dict(commit=sha, dirty=False), split_smoke=args.split_smoke,
         jobid=next(iter(commands)) if len(commands) == 1 else None, jobids=list(commands),
         ordered_nodes=nodes, placement=placement, argv=commands, preflight_argv=probes,
         estimate_minutes=estimate, margin_minutes=args.margin_minutes, remaining_s=remaining,
@@ -180,9 +185,18 @@ def execute(run, case, args):
                 print("Incomplete run:", exc, flush=True)
             raise
     collect(run, count)
+    if args.split_smoke:
+        verify_gpu(run)
     report_nodes(run, nodes, refs)
     checkout(sha)
     return nodes
+
+
+def verify_gpu(run):
+    info = json.loads((run / "provenance.json").read_bytes())
+    if not info.get("split_smoke") or len(set(info["jobids"])) != 2:
+        raise ValueError("expected a cross-job smoke with two distinct allocations")
+    print(chain_gpu_smoke.summary(json.loads((run / "cross_job_gpu.json").read_bytes())), flush=True)
 
 
 def completed(root, case, sha):
@@ -218,6 +232,8 @@ def run_cases(args, root):
             if not args.resume:
                 raise FileExistsError(f"{case} already completed, use --resume to skip it")
             run = completed(root, case, sha)
+            if args.split_smoke:
+                verify_gpu(run)
             print("Verified completed", run, flush=True)
         else:
             if args.resume:
@@ -235,6 +251,8 @@ def run_cases(args, root):
             write(run / "status.json", dict(status="ok"))
             record(run, case, sha, nodes)
         if case == "smoke":
+            if args.split_smoke:
+                print("Verified cross-job smoke", flush=True)
             print("SMOKE OK", flush=True)
 
 
@@ -245,7 +263,7 @@ def main(argv=None):
     jobs = parser.add_mutually_exclusive_group()
     jobs.add_argument("--jobid", help="one existing RUNNING allocation")
     jobs.add_argument("--jobids", help="comma-separated allocation IDs in priority order")
-    parser.add_argument("--split-smoke", action="store_true", help="require one smoke node from each of two jobs")
+    parser.add_argument("--split-smoke", action="store_true", help="test NCCL on one node from each of two jobs")
     parser.add_argument("--estimate-minutes", type=int, help="override estimated duration per case")
     parser.add_argument("--margin-minutes", type=int, default=30, help="extra time required per job")
     parser.add_argument("--world-size", type=int, choices=tuple(chain_contract.SEQUENCES), default=256)

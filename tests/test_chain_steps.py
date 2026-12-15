@@ -3,23 +3,32 @@
 import io
 import json
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-from resihp import chain_launch, chain_steps
+from resihp import chain_gpu_smoke, chain_launch, chain_steps
 from scripts import run_resihp_chain as runner
 
 
-def test_split_smoke_launch_and_provenance(tmp_path, monkeypatch):
+def gpu_rows():
+    rows = [dict(world=dict(sum=136, elapsed_s=(i + 1) / 100)) for i in range(16)]
+    for rank in (0, 8):
+        rows[rank]["subgroup"] = dict(sum=10, elapsed_s=(rank + 1) / 100)
+    return rows
+
+
+def test_split_smoke_launch_and_provenance(tmp_path, monkeypatch, capsys):
     run = tmp_path / "smoke"
-    run.mkdir()
     args = SimpleNamespace(expected_commit="a"*40, output_root=tmp_path, world_size=256, only="smoke",
-                           jobids=["11", "22"], split_smoke=True, estimate_minutes=15, margin_minutes=30)
+                           jobids=["11", "22"], split_smoke=True, estimate_minutes=15, margin_minutes=30,
+                           resume=False)
     monkeypatch.setattr(runner, "space", lambda *_: None)
     monkeypatch.setattr(runner, "checkout", lambda *_: None)
     monkeypatch.setattr(runner, "collect", lambda *_: None)
+    monkeypatch.setattr(runner, "record", lambda *_: None)
     spec = runner.chain_contract._spec("smoke")
     monkeypatch.setattr(runner.chain_contract, "prepare", lambda *a, **kw: spec)
 
@@ -34,6 +43,9 @@ def test_split_smoke_launch_and_provenance(tmp_path, monkeypatch):
         calls.append(cmd)
         assert kwargs["stdin"] == subprocess.DEVNULL
         hosts, token, job = cmd[-5:-2]
+        assert json.loads(cmd[-1]) == dict(runner.chain_contract.ENV, RESIHP_CROSS_JOB_SMOKE="1")
+        if job == "22":
+            runner.write(run / "cross_job_gpu.json", gpu_rows())
         assert hosts == "n1,n9"
         node = {"11": "n9", "22": "n1"}[job]
         assert f"--jobid={job}" in cmd and f"--nodelist={node}" in cmd and "--ntasks=1" in cmd
@@ -41,13 +53,49 @@ def test_split_smoke_launch_and_provenance(tmp_path, monkeypatch):
         return SimpleNamespace(stdout=io.StringIO(msg), wait=lambda: 0, returncode=0)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
-    assert runner.execute(run, "smoke", args) == ["n1", "n9"]
+    runner.run_cases(args, tmp_path)
+    output = capsys.readouterr().out
+    assert "sum=136 max=0.160000" in output and "sum=10 max=0.090000" in output
+    assert "Verified cross-job smoke" in output
     assert len(calls) == 2 and calls[0][-4] == calls[1][-4]
     data = json.loads((run / "provenance.json").read_bytes())
     assert data["placement"] == {
         "n1": dict(jobid="22", step_id="8", remaining_s=6000, node_index=0),
         "n9": dict(jobid="11", step_id="8", remaining_s=8000, node_index=1),
     }
+
+
+@pytest.mark.parametrize("rank,name", [(15, "world"), (8, "subgroup")])
+def test_reject_wrong_sum(rank, name):
+    rows = gpu_rows()
+    rows[rank][name]["sum"] -= 1
+    with pytest.raises(ValueError, match=f"rank {rank}"):
+        chain_gpu_smoke.summary(rows)
+
+
+def test_resume_never_verifies_ordinary_smoke(tmp_path, monkeypatch, capsys):
+    (tmp_path / "smoke.complete.json").touch()
+    runner.write(tmp_path / "provenance.json", dict(split_smoke=False, jobids=["11"]))
+    monkeypatch.setattr(runner, "completed", lambda *_: tmp_path)
+    args = SimpleNamespace(only="smoke", expected_commit="abc", split_smoke=True, resume=True)
+    with pytest.raises(ValueError, match="two distinct"):
+        runner.run_cases(args, tmp_path)
+    assert "Verified cross-job smoke" not in capsys.readouterr().out
+
+
+def test_gpu_failure_stops_before_training(tmp_path, monkeypatch):
+    monkeypatch.setenv("RESIHP_CROSS_JOB_SMOKE", "1")
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        version=SimpleNamespace(hip="fake"), cuda=SimpleNamespace(device_count=lambda: 8), __version__="fake"))
+
+    def fail(cmd, **kwargs):
+        assert cmd[3] == "resihp.chain_gpu_smoke" and kwargs["check"]
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("started training"))
+    with pytest.raises(subprocess.CalledProcessError):
+        chain_launch.container(tmp_path, "1", "2", "head", "")
 
 
 def test_failed_step_cancels_only_live_peer(monkeypatch):
