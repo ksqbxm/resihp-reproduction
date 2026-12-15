@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "sequence_id": "smoke",
+  "seed": 33,
+  "rng": "PCG64",
+  "world_size": 16,
+  "gpus_per_node": 8,
+  "repair": false,
+  "events": [
+    {
+      "fault_index": 1,
+      "kind": "single_gpu",
+      "u": 0.44364223696266714,
+      "offset": 0.010934867946951088
+    },
+    {
+      "fault_index": 2,
+      "kind": "single_gpu",
+      "u": 0.5684911919245564,
+      "offset": 0.5095994253516087
+    }
+  ]
+}

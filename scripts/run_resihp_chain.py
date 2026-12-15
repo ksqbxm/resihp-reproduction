@@ -110,8 +110,8 @@ def execute(run, case, args, allocation):
     for name in ("nodes", "logs", "rdzv", "measurements"):
         (run / name).mkdir()
     spec = chain_contract.prepare(run, case, chain_contract.CACHE, world_size=args.world_size)
-    if spec["stream_source"] == "synthetic":
-        print("WARNING: synthetic fault stream for development only", case, flush=True)
+    if spec["faults"]:
+        print(case, "SOFT v2 SHA-256", spec["sequence_sha256"], flush=True)
     count = spec["world_size"] // 8
     last = max((f.stat().st_mtime for pattern in ("*/status.json", "w*/*/status.json")
                 for f in args.output_root.glob(pattern)), default=0)
@@ -213,7 +213,7 @@ def main(argv=None):
                         help="your existing RUNNING allocation (prompted outside a job)")
     parser.add_argument("--world-size", type=int, choices=tuple(chain_contract.SEQUENCES), default=256)
     parser.add_argument("--only", metavar="CASE",
-                        help="smoke (16 GPUs), t0, a single sequence or a pair. "
+                        help="smoke (16 GPUs), t0, a single sequence, a pair, or t0 plus the first pair. "
                              "Defaults to t0 and both chains on 64/128 GPUs, A-11,B-11 on 256 GPUs.")
     parser.add_argument("--resume", action="store_true", help="skip verified cases and restart interrupted chains")
     args = parser.parse_args(argv)
@@ -221,10 +221,12 @@ def main(argv=None):
         parser.error("expected a full 40-character Git SHA")
     sequences = chain_contract.SEQUENCES[args.world_size]
     pair = ",".join(sequences[:2])
-    default = pair if args.world_size == 256 else "t0," + pair
-    choices = ("smoke", "t0", *sequences, pair, "A-22,A-33" if args.world_size == 256 else default)
+    first = "t0," + pair
+    choices = ("smoke", "t0", *sequences, pair, first)
+    if args.world_size == 256:
+        choices += ("A-22,A-33",)
     if args.only is None:
-        args.only = default
+        args.only = pair if args.world_size == 256 else first
     if args.only not in choices:
         parser.error(f"--world-size {args.world_size} expects --only from {choices}")
     root = args.output_root.resolve()

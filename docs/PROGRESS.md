@@ -2226,8 +2226,11 @@ Slurm、容器、DCU 和共享文件系统仍需由集群补跑验证。
 ## 2026-12-15 · 14B 分段链式测量
 
 合同见 [resihp_chain](../contracts/resihp_chain)，运行入口为 [run_resihp_chain.py](../scripts/run_resihp_chain.py)。
-沿用 SOFT `e2b5d5c13300ecad29f33488787b66666c2d9b23` 的模型、layout v2、镜像和共享样本。
-当前八条链使用标记为 `synthetic` 的开发随机数流，不能作为正式结果。历史物理卡号文件不再参与运行。
+正式随机流取自 SOFT `fix/soft-eval-v2` 的 `5358fc663b423f0dee5a85ab2128abdc1b8bc2c0`。
+[v2](../contracts/resihp_chain/faults/v2/) 的 10 个 JSON 和 SHA256SUMS 与交接包及 Git 原文件逐字节相同。
+SHA256SUMS 的 SHA-256 为 `8a90f0139163813411803946bd1e142ebf857c821c43aed772b740186016ff89`。
+运行时核验清单及所选流，保留完整的 fault_sequence.json。跨系统按文件的 sequence_sha256 和 fault_index 对齐。
+map_fault 与该提交的 gen_sequences.py 函数逐字一致。历史物理卡号文件不再参与运行。
 每个事件只用一个 u，按上次提交的实际训练 rank 映射。单卡排除 rank 0，整节点排除节点 0，
 选中节点全部 8 卡下线，已失效卡不重复计数。物理目标、实际新增失效卡、活动和闲置受害卡及累计损失均随事件记录。
 正式初始布局为 TP4×PP8，每段 5 层，40 层，每副本 128 个微批，MBS 1，序列长 2048，词表 152576，
@@ -2235,7 +2238,9 @@ seed 1234，全量重计算。每次提交验证全部输入样本的有序摘�
 按 cal14 和 sync14 的计算和链路参数分配微批，并用实际分配数预测步长。预测未计入 DP 梯度同步和优化器开销。
 
 规划在完成重切后检查稳态 30.6 GiB 及恢复瞬态 62.98 GiB，后者计入新旧两代状态和搬运缓冲。
-八条开发序列 CPU 回放覆盖 152 次事件，均通过两道预算。实机另记各 rank 的 allocated、reserved 峰值。
+三组官方映射向量通过。八条正式链的 152 次事件和冒烟 2 次事件均通过 CPU 回放，未用磁盘供体。
+最高稳态估算 20,342,081,536 字节（18.95 GiB），最高瞬态估算 29,476,646,912 字节（27.45 GiB）。
+A-11-short 与 A-11 前四次完全一致，未另加 T5 运行项。实机另记各 rank 的 allocated、reserved 峰值。
 关闭重叠的 8 进程 CPU Gloo 小模型已完成两次真实退出、恢复和后续训练。故障前缀只累积后清空本地梯度，
 跳过 DP 同步与参数更新，保留上次提交的 Adam 计数。没有复用 Megatron 的桶计数或就绪 hook。
 从 SOFT 冒烟原始事件重算的两次 R_wall 为 27.738361 和 31.589941 秒，稳态中位数为 13.099958 和
@@ -2255,7 +2260,9 @@ TP 取原组健康卡数以内最大的 2 的幂，备用卡只能在原组启�
 ### 运行单
 
 在 zz-login02 使用本次交付的独立干净 checkout。登录端使用 Python 3.10+，每项均在 tmux 中运行。
-沿用冒烟命令中的完整 `--expected-commit` 和同一 `--output-root`，按下表替换 `--only` 部分。
+新提交使用独立输出根目录。冒烟必须重跑，目标仍为 rank 7、10，但正式偏移由 0.25、0.6 改为
+0.010934867946951088、0.5095994253516087，首个故障前缀从 32 个微批变为 1 个。
+各阶段沿用冒烟命令中的完整 `--expected-commit` 和同一 `--output-root`，按下表选择规模及序列。
 指定 `--jobid` 或按提示输入本人已有的 RUNNING 分配。脚本检查 `df -h /public/home/qianyj1` 和 30 GB 门槛，
 核验共享缓存和所有载荷，实跑 check_idle.py，预建共写目录，仅在指定分配上启动 step。
 srun 标准输入为 /dev/null，端口经 TCP 交换，不依靠 NFS 文件会合。
@@ -2265,13 +2272,13 @@ srun 标准输入为 /dev/null，端口经 TCP 交换，不依靠 NFS 文件会�
 | 1 | `--only smoke` | 2 | 2 / 256 | 38 | 8 层 TP4×PP2，依次命中 rank 7、10，归档后打印 SMOKE OK |
 | 2 | `--world-size 64` | 8 | 2 / 256 | 92 | t0 → A-11-w64 → B-11-w64 |
 | 3 | `--world-size 128` | 16 | 4 / 512 | 164 | t0 → A-11-w128 → B-11-w128 |
-| 4 | `--world-size 256 --only t0` | 32 | 8 / 1024 | 308 | 无故障 20 步 |
-| 5 | `--world-size 256 --only A-11,B-11` | 32 | 8 / 1024 | 308 | 第一组 |
-| 6 | `--world-size 256 --only A-22,A-33` | 32 | 8 / 1024 | 308 | 第二组，按需补跑 |
+| 4 | `--world-size 256 --only t0,A-11,B-11` | 32 | 8 / 1024 | 308 | 第一组，t0 → A-11 → B-11 |
+| 5 | `--world-size 256 --only A-22,A-33` | 32 | 8 / 1024 | 308 | 第二组，按需补跑 |
 
 64、128 卡分别写入输出根下的 w64、w128。各规模 t0 只记录首批 batch_sha256 和第 2–20 步耗时供离线比较，
 无跨系统放行门槛。每步的 learning_rate、active_count、idle_count 及每次恢复的 detect_s、planning_s、
 predicted_step_s 和各阶段显存峰值见 measurements/events.jsonl、chain_summary.json。
+learning_rate 按 SOFT 5358fc6 记录成功提交后下一步将使用的值。第一步实际使用 1e-5，未提交前缀不消耗调度步。
 
 两组都可单独选一条，例如 `--only B-11`。同组连续运行间隔至少 15 秒。中断后使用原命令加 `--resume`，
 校验完成标记、摘要和压缩包，跳过已完成项，在新 retry 目录重跑整条未完成链，不拼接。

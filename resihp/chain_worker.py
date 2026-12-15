@@ -11,7 +11,7 @@ import time
 import torch
 
 from .chain_capacity import predicted_step_s
-from .chain_contract import plan_layout, rank_mapping, resolve_fault, train_config
+from .chain_contract import events, plan_layout, rank_mapping, resolve_fault, train_config
 from .control import ControlPlane
 from .memory import RECOVERY_LIMIT_BYTES, STEADY_LIMIT_BYTES, common_device_runtime, plan_memory
 from .observe import Events, root
@@ -136,6 +136,8 @@ def _run(loaded, device, spec, log, hashes):
     ctl = ControlPlane.initialize(vocab_size=c.vocab, sequence_length=c.seq, memory_budget=c.memory_budget_bytes)
     capacity = None
     if gpu:
+        if spec["faults"] != events(spec["case_id"], c.world_size):
+            raise ValueError("run events differ from the signed SOFT stream")
         if train_config(spec["case_id"], os.path.dirname(c.cache), world_size=c.world_size) != c:
             raise ValueError("training options differ from the frozen chain contract")
         for name, value in spec["env"].items():
@@ -202,7 +204,7 @@ def _run(loaded, device, spec, log, hashes):
         if ctl.training_run is not None:
             log.write("commit", iteration=step, interval_start_s=last, interval_end_s=now,
                       active_count=len(plan.active_ranks), idle_count=ctl.world_size-len(plan.active_ranks),
-                      learning_rate=ctl.training_run.runtime.optimizer.adam.param_groups[0]["lr"],
+                      learning_rate=ctl.training_run.runtime.optimizer.next_learning_rate(),
                       commit_interval_s=now-last, consumed_samples=step*c.batch_size,
                       sample_start=(step-1)*c.batch_size, samples=ctl.training_run.runtime.sample_witnesses,
                       effective_tokens=ctl.training_run.effective_tokens, adam_step=ctl.training_run.runtime.optimizer.completed,

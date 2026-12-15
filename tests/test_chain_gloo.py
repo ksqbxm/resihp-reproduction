@@ -2,11 +2,12 @@
 
 from dataclasses import asdict
 import json
+import math
 
 import numpy as np
 
 from resihp import chain_report
-from resihp.chain_contract import digest, plan_layout
+from resihp.chain_contract import digest, events, plan_layout
 from resihp.config import TrainConfig
 from resihp.launch import launch, summarize
 from resihp.plan import build_plan
@@ -41,8 +42,8 @@ def test_two_real_exits_with_overlap_off(tmp_path, monkeypatch):
                     kv=4, vocab=32, seq=4, cache=str(manifest), chain=True, recompute=True,
                     checkpoint_interval=0, lr_decay_iters=38, initial_layer_ranges=[[0, 1], [1, 2]])
     config = write(run / "config.json", asdict(c))
-    faults = [dict(fault_index=i, kind="single_gpu", u=u, offset=offset)
-              for i, u, offset in ((1, .35, .25), (2, .4, .6))]
+    # Preserve the official smoke offsets, with targets adapted to this tiny 8-rank layout.
+    faults = [dict(event, u=u) for event, u in zip(events("smoke"), (.35, .4), strict=True)]
     failures = write(run / "failures.json", dict(events=faults))
     write(run / "spec.json", dict(case_id="smoke", initial_layout=plan_layout(build_plan(c, step=0, version=0)),
                                   world_size=8, model=dict(layers=2), gbs=128, budget_gib=30.6, mtti_s=600,
@@ -55,11 +56,12 @@ def test_two_real_exits_with_overlap_off(tmp_path, monkeypatch):
     assert 32 <= len(commits) <= 38
     cuts = [r for r in records if r["event"] == "chain_fault"]
     assert len(cuts) == 2 and cuts[0]["iteration"] == 21 and 27 <= cuts[1]["iteration"] <= 30
-    assert all(r["prefix_microbatches"] > 0 for r in cuts)
+    assert cuts[0]["prefix_microbatches"] == 1 and cuts[1]["prefix_microbatches"] > 0
     assert [r["iteration"] for r in commits if r["recovery"]] == [r["iteration"] for r in cuts]
     assert len(commits) >= cuts[-1]["iteration"] + 5
     for i, row in enumerate(commits, 1):
         assert row["iteration"] == row["adam_step"] == i
+        assert math.isclose(row["learning_rate"], 1e-6 + 4.5e-6 * (1 + math.cos(math.pi*i/38)))
         assert row["consumed_samples"] == 128*i and row["effective_tokens"] == 512*i
         assert row["batch_verified"] and row["batch_sha256"] == hashes[(i-1) % len(hashes)]
     with (meta / "events.jsonl").open("wb") as out:

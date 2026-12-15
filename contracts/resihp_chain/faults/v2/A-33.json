@@ -1,0 +1,203 @@
+{
+  "schema_version": 2,
+  "sequence_id": "A-33",
+  "seed": 33,
+  "rng": "PCG64",
+  "world_size": 256,
+  "gpus_per_node": 8,
+  "repair": false,
+  "events": [
+    {
+      "fault_index": 1,
+      "kind": "single_gpu",
+      "u": 0.44364223696266714,
+      "offset": 0.010934867946951088
+    },
+    {
+      "fault_index": 2,
+      "kind": "single_gpu",
+      "u": 0.5684911919245564,
+      "offset": 0.5095994253516087
+    },
+    {
+      "fault_index": 3,
+      "kind": "single_gpu",
+      "u": 0.9081037749608196,
+      "offset": 0.2098991572921235
+    },
+    {
+      "fault_index": 4,
+      "kind": "single_gpu",
+      "u": 0.25424955349880196,
+      "offset": 0.722169751066512
+    },
+    {
+      "fault_index": 5,
+      "kind": "single_gpu",
+      "u": 0.5887812705548484,
+      "offset": 0.7394480254175464
+    },
+    {
+      "fault_index": 6,
+      "kind": "single_gpu",
+      "u": 0.35912332061031327,
+      "offset": 0.1980380161083105
+    },
+    {
+      "fault_index": 7,
+      "kind": "single_gpu",
+      "u": 0.7563736170826567,
+      "offset": 0.1423969727004848
+    },
+    {
+      "fault_index": 8,
+      "kind": "single_gpu",
+      "u": 0.543058861944433,
+      "offset": 0.04954869593329614
+    },
+    {
+      "fault_index": 9,
+      "kind": "single_gpu",
+      "u": 0.20208445782257867,
+      "offset": 0.4663093608881449
+    },
+    {
+      "fault_index": 10,
+      "kind": "single_gpu",
+      "u": 0.5161052853038871,
+      "offset": 0.9403369862363807
+    },
+    {
+      "fault_index": 11,
+      "kind": "single_gpu",
+      "u": 0.24205589164409225,
+      "offset": 0.8118940866902865
+    },
+    {
+      "fault_index": 12,
+      "kind": "single_gpu",
+      "u": 0.04957157501651144,
+      "offset": 0.5511199459748546
+    },
+    {
+      "fault_index": 13,
+      "kind": "single_gpu",
+      "u": 0.11291842094080318,
+      "offset": 0.07678131798185717
+    },
+    {
+      "fault_index": 14,
+      "kind": "single_gpu",
+      "u": 0.34278811417961996,
+      "offset": 0.41755303850648373
+    },
+    {
+      "fault_index": 15,
+      "kind": "single_gpu",
+      "u": 0.015436335029296422,
+      "offset": 0.9496326212453282
+    },
+    {
+      "fault_index": 16,
+      "kind": "single_gpu",
+      "u": 0.7726223186926501,
+      "offset": 0.3650965376595263
+    },
+    {
+      "fault_index": 17,
+      "kind": "single_gpu",
+      "u": 0.803641956335516,
+      "offset": 0.9307744822936075
+    },
+    {
+      "fault_index": 18,
+      "kind": "single_gpu",
+      "u": 0.02059809225038467,
+      "offset": 0.8568917498755815
+    },
+    {
+      "fault_index": 19,
+      "kind": "single_gpu",
+      "u": 0.5261748363555228,
+      "offset": 0.24678106231809271
+    },
+    {
+      "fault_index": 20,
+      "kind": "single_gpu",
+      "u": 0.43197593039429427,
+      "offset": 0.08320498317513025
+    },
+    {
+      "fault_index": 21,
+      "kind": "single_gpu",
+      "u": 0.4011394081519617,
+      "offset": 0.7552887078306266
+    },
+    {
+      "fault_index": 22,
+      "kind": "single_gpu",
+      "u": 0.07192338114980312,
+      "offset": 0.39936740557816097
+    },
+    {
+      "fault_index": 23,
+      "kind": "single_gpu",
+      "u": 0.940111966487205,
+      "offset": 0.2532471732703582
+    },
+    {
+      "fault_index": 24,
+      "kind": "single_gpu",
+      "u": 0.29677757425767115,
+      "offset": 0.6662670370168847
+    },
+    {
+      "fault_index": 25,
+      "kind": "single_gpu",
+      "u": 0.9322303599288776,
+      "offset": 0.9619281658825841
+    },
+    {
+      "fault_index": 26,
+      "kind": "single_gpu",
+      "u": 0.403531943834889,
+      "offset": 0.5454894189737061
+    },
+    {
+      "fault_index": 27,
+      "kind": "single_gpu",
+      "u": 0.20956186370584673,
+      "offset": 0.9895001686419928
+    },
+    {
+      "fault_index": 28,
+      "kind": "single_gpu",
+      "u": 0.2511168633248656,
+      "offset": 0.6874057250526715
+    },
+    {
+      "fault_index": 29,
+      "kind": "single_gpu",
+      "u": 0.24754284677469984,
+      "offset": 0.8578773897523567
+    },
+    {
+      "fault_index": 30,
+      "kind": "single_gpu",
+      "u": 0.8048359821996709,
+      "offset": 0.5818988326877345
+    },
+    {
+      "fault_index": 31,
+      "kind": "single_gpu",
+      "u": 0.8292578473887628,
+      "offset": 0.47685769636115016
+    },
+    {
+      "fault_index": 32,
+      "kind": "single_gpu",
+      "u": 0.8083779107930295,
+      "offset": 0.11167304505162223
+    }
+  ]
+}

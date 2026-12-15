@@ -1,6 +1,7 @@
 """Reduce chain evidence offline, using SOFT's commit clock and recovery credit."""
 
 import csv
+import hashlib
 import json
 import math
 import statistics
@@ -8,7 +9,7 @@ import tarfile
 from collections import defaultdict
 from pathlib import Path
 
-from .chain_contract import events, rank_mapping, resolve_fault
+from .chain_contract import events, rank_mapping, resolve_fault, stream_bytes
 from .placement_metrics import replica_changes
 from .sample_cache import verify_batch
 
@@ -325,6 +326,8 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
             steady_peak=peak(start+3, stop), **cost))
         if soft_table is None:
             out["faults"][-1].update(u=frozen["u"], target_ranks=plan["target_ranks"],
+                                     active_count_before=plan["active_count_before"],
+                                     previously_failed_ranks=plan["previously_failed_ranks"],
                                      detect_s=phases["detect_s"], planning_s=timings[k]["planning_s"])
         if k in memory:
             out["faults"][-1].update(predicted_peak_bytes=memory[k]["steady_bytes"],
@@ -422,6 +425,11 @@ def report(run: Path) -> dict:
     out = dict(steps=[], faults=[], failed_fault_index=None)
     try:
         spec = json.loads((run / "spec.json").read_bytes())
+        if spec.get("stream_source") == "SOFT":
+            raw = (run / "fault_sequence.json").read_bytes()
+            _check(raw == stream_bytes(spec["case_id"])
+                   and hashlib.sha256(raw).hexdigest() == spec["sequence_sha256"]
+                   and json.loads(raw)["events"] == spec["faults"], "SOFT v2 evidence mismatch")
         receipt = json.loads((meta / "shared_samples.json").read_bytes())
         with (meta / "events.jsonl").open(encoding="utf-8") as stream:
             _reduce(out, spec, receipt, stream)

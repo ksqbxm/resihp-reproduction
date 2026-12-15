@@ -1,17 +1,18 @@
-"""SOFT e2b5d5c segmented 14B workload. Login-node code uses the standard library only."""
+"""SOFT 5358fc6 segmented 14B workload. Login-node code uses the standard library only."""
 
 from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
-import random
 
 from .config import TrainConfig, load_config
 from .eval import ENV as BASE_ENV, IMAGE
 from .eval_contract import RUN_ENV
 
 ROOT = Path(__file__).resolve().parents[1] / "contracts/resihp_chain"
-SOFT_COMMIT = "e2b5d5c13300ecad29f33488787b66666c2d9b23"
+SOFT_COMMIT = "5358fc663b423f0dee5a85ab2128abdc1b8bc2c0"
+STREAMS = ROOT / "faults/v2"
+MANIFEST_SHA = "8a90f0139163813411803946bd1e142ebf857c821c43aed772b740186016ff89"
 CACHE = Path("/public/home/qianyj1/harry/lxh/e2e_runs/soft_samples_14b_s1234_n192000_v1")
 CACHE_SHA = "5c28ae97ac8bf63256b82b6b42c1e42cea077f61414d31083e8b523b01e9a064"
 SUMS_SHA = "58edbe72621edfe326393524939bdda1e2e88db2e330dc6749f0844694822a13"
@@ -39,7 +40,8 @@ def _sha(path):
     return h.hexdigest()
 
 
-def map_fault(active_ranks, kind, u):
+def map_fault(active_ranks, kind: str, u: float) -> list[int]:
+    """Return the full physical target using the last committed training layout."""
     if not 0 <= u < 1:
         raise ValueError("invalid selection value")
     active = set(active_ranks)
@@ -65,28 +67,37 @@ def resolve_fault(active_ranks, failed, kind, u):
     targets = map_fault(active, kind, u)
     new = set(targets) - prior
     return dict(target_ranks=targets, failed_ranks=sorted(new),
+                previously_failed_ranks=sorted(prior.intersection(targets)), active_count_before=len(active),
                 active_victims=sorted(new & active), idle_victims=sorted(new - active),
                 cumulative_lost=len(prior | new))
+
+
+def stream_bytes(case):
+    manifest = (STREAMS / "SHA256SUMS").read_bytes()
+    if hashlib.sha256(manifest).hexdigest() != MANIFEST_SHA:
+        raise ValueError("SOFT v2 manifest differs from " + SOFT_COMMIT)
+    sums = {name: sha for sha, name in (line.split() for line in manifest.decode("ascii").splitlines())}
+    name = case + ".json"
+    if name not in sums:
+        raise ValueError(f"unknown SOFT v2 stream: {case}")
+    raw = (STREAMS / name).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sums[name]:
+        raise ValueError(f"SOFT v2 SHA-256 mismatch: {case}")
+    return raw
 
 
 def events(case, world_size=256):
     if case == "t0":
         return []
     if case == "smoke":
-        # Keep the two-node smoke cuts at physical ranks 7 and 10.
-        return [dict(fault_index=i, u=u, offset=f, kind="single_gpu")
-                for i, u, f in ((1, .425, .25), (2, .55, .6))]
-    if case not in SEQUENCES[world_size]:
+        world_size = 16
+    elif case not in SEQUENCES[world_size]:
         raise ValueError(f"unsupported {world_size}-card chain: {case}")
-    # Temporary development streams. Draw exactly once per field, before any
-    # layout is known. Never derive a target from the historical physical traces.
-    rng = random.Random(case)
-    mixed = case.startswith("B-")
-    node_events = ({3, 17} if world_size == 256 else {3}) if mixed else set()
-    singles = world_size // (16 if mixed else 8)
-    return [dict(fault_index=i, kind="node_failure" if i in node_events else "single_gpu",
-                 u=rng.random(), offset=rng.random())
-            for i in range(1, singles + len(node_events) + 1)]
+    stream = json.loads(stream_bytes(case))
+    if (stream["schema_version"] != 2 or stream["sequence_id"] != case
+            or stream["world_size"] != world_size or stream["gpus_per_node"] != 8 or stream["repair"]):
+        raise ValueError(f"wrong SOFT v2 stream for {world_size} ranks: {case}")
+    return stream["events"]
 
 
 def rank_mapping(layout, world_size):
@@ -141,8 +152,8 @@ def _spec(case, world_size=256):
                 checkpoint_interval=0, overlap_grad_reduce=False, diagnostic=False, recompute=True,
                 image=IMAGE, env=ENV, faults=seq, soft_commit=SOFT_COMMIT, contract=contract,
                 workload_id=digest(work), execution_contract_digest=digest(contract),
-                stream_source="smoke" if smoke else "synthetic" if seq else "none",
-                sequence_sha256=digest(seq),
+                stream_source="SOFT" if seq else "none",
+                sequence_sha256=hashlib.sha256(stream_bytes(case)).hexdigest() if seq else None,
                 cache_sha256=CACHE_SHA, sha256sums_sha256=SUMS_SHA,
                 calibration_sha256=_sha(ROOT / "calibration.json"),
                 injection=dict(active="timer_signal_then_communication_safe_point_exit",
@@ -198,7 +209,7 @@ def prepare(run, case, cache_dir=CACHE, *, world_size=256):
         with (run / name).open("x", encoding="utf-8") as f:
             json.dump(value, f, indent=2)
     if spec["faults"]:
-        (run / "fault_sequence.json").write_bytes(json.dumps(spec["faults"], sort_keys=True).encode())
+        (run / "fault_sequence.json").write_bytes(stream_bytes(case))
     if load_config(run / "config.json", run / "failures.json").train != c:
         raise ValueError("runtime contract mismatch")
     return spec

@@ -201,9 +201,14 @@ class QwenUpdate:
         self.adam.zero_grad(set_to_none=True)
         self.grad.clear()
 
+    def next_learning_rate(self):
+        c = self.stage.config
+        decay_iters = c.lr_decay_iters or c.iterations
+        return 1e-6 + 0.5 * 9e-6 * (1 + math.cos(math.radians(180 * self.completed / decay_iters)))
+
     @torch.no_grad()
     def step(self):
-        s, c = self.stage, self.stage.config
+        s = self.stage
         device = next(s.parameters()).device
         norm2 = torch.zeros((), device=device)
         for name, p in self.master.items():
@@ -236,8 +241,7 @@ class QwenUpdate:
         scale = (1 / (norm2.sqrt() + 1e-6)).clamp(max=1)
         for p in self.master.values():
             p.grad.mul_(scale)
-        decay_iters = c.lr_decay_iters or c.iterations
-        lr = 1e-6 + 0.5 * 9e-6 * (1 + math.cos(math.radians(180 * self.completed / decay_iters)))
+        lr = self.next_learning_rate()
         for group in self.adam.param_groups:
             group["lr"] = lr
         self.adam.step()

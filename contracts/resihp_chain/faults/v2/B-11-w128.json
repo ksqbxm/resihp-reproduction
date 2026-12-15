@@ -1,0 +1,65 @@
+{
+  "schema_version": 2,
+  "sequence_id": "B-11-w128",
+  "seed": 11,
+  "rng": "PCG64",
+  "world_size": 128,
+  "gpus_per_node": 8,
+  "repair": false,
+  "events": [
+    {
+      "fault_index": 1,
+      "kind": "single_gpu",
+      "u": 0.12857020276919962,
+      "offset": 0.20239074186485384
+    },
+    {
+      "fault_index": 2,
+      "kind": "node_failure",
+      "u": 0.49927786244011496,
+      "offset": 0.9221975633951501
+    },
+    {
+      "fault_index": 3,
+      "kind": "single_gpu",
+      "u": 0.6014983576233575,
+      "offset": 0.9211200268174166
+    },
+    {
+      "fault_index": 4,
+      "kind": "single_gpu",
+      "u": 0.028689008371944547,
+      "offset": 0.6193605429160878
+    },
+    {
+      "fault_index": 5,
+      "kind": "single_gpu",
+      "u": 0.14792608457745593,
+      "offset": 0.7663463712209311
+    },
+    {
+      "fault_index": 6,
+      "kind": "single_gpu",
+      "u": 0.9282110229603695,
+      "offset": 0.9682406696944379
+    },
+    {
+      "fault_index": 7,
+      "kind": "single_gpu",
+      "u": 0.07042057615419683,
+      "offset": 0.3593440913605688
+    },
+    {
+      "fault_index": 8,
+      "kind": "single_gpu",
+      "u": 0.12977394939929798,
+      "offset": 0.9887709899152389
+    },
+    {
+      "fault_index": 9,
+      "kind": "single_gpu",
+      "u": 0.9483284532917751,
+      "offset": 0.9706235709310156
+    }
+  ]
+}
