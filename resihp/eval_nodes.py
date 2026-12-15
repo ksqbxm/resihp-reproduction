@@ -16,11 +16,11 @@ def _output(argv):
     return subprocess.check_output(argv, stdin=subprocess.DEVNULL, text=True, timeout=120)
 
 
-def select_nodes(required_nodes=32):
+def select_nodes(required_nodes=32, *, jobid=None):
     queue = _output(["squeue", "-h", "-u", getpass.getuser(), "-t", "RUNNING", "-o", "%i %D %N"])
     eligible = [(int(size), int(job), hosts) for job, size, hosts in
                 (line.split() for line in queue.splitlines() if line.strip())
-                if job.isdecimal() and int(size) >= required_nodes]
+                if job.isdecimal() and int(size) >= required_nodes and (jobid is None or job == jobid)]
     if not eligible:
         raise ValueError(f"no RUNNING allocation with at least {required_nodes} nodes")
     failures = []

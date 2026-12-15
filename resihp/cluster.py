@@ -142,13 +142,15 @@ def agent(
 
     store = membership.connect(host, port)
     log_dir = Path(log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    chain = os.environ.get("RESIHP_CHAIN_RUN")
+    if not chain:
+        log_dir.mkdir(parents=True, exist_ok=True)
 
     children: dict[int, subprocess.Popen] = {}
     try:
         for rank in ranks:
             cache_env = {}
-            if os.environ.get("RESIHP_RUN_DIR"):
+            if chain or os.environ.get("RESIHP_RUN_DIR"):
                 cache_env = {"TRITON_CACHE_DIR": f"/tmp/resihp-rank-{rank}/triton",
                              "TORCHINDUCTOR_CACHE_DIR": f"/tmp/resihp-rank-{rank}/inductor"}
             with (log_dir / f"rank_{rank}.out").open("w", encoding="utf-8") as stream:
@@ -177,16 +179,23 @@ def agent(
 
         running = dict(children)
         while running:
+            exited = []
             for rank, child in list(running.items()):
                 code = child.poll()
                 if code is not None:
-                    if os.environ.get("RESIHP_RUN_DIR"):
+                    if chain:
+                        exited.append((rank, child.pid, code))
+                    elif os.environ.get("RESIHP_RUN_DIR"):
                         with (log_dir / f"exit-{rank}.json").open("w") as f:
                             json.dump(dict(rank=rank, pid=child.pid, code=code), f)
                     store.set(EXIT_KEY.format(rank=rank), str(int(code)))
                     del running[rank]
                 elif store.check([KILL_KEY.format(rank=rank)]):
                     child.kill()
+            # For a whole-node cut publish all ranks before any NFS receipts.
+            for rank, pid, code in exited:
+                with (log_dir / f"exit-{rank}.json").open("x") as f:
+                    json.dump(dict(rank=rank, pid=pid, code=code), f)
             time.sleep(membership.POLL_SECONDS)
     finally:
         cleanup_children(children.values())
@@ -204,6 +213,8 @@ def controller(
     failures_path: Path,
     timeout: float = DEFAULT_TIMEOUT,
     rendezvous_dir: Path | None = None,
+    bootstrap_host: str | None = None,
+    nodes: int | None = None,
 ) -> tuple[dict[int, int], list[int]]:
     """Host the store, hold the process table, serve the boundaries, report the verdict.
 
@@ -218,9 +229,12 @@ def controller(
     scheduled = sorted(r for event in loaded.failures for r in event.failed_ranks)
 
     clock = None
-    if loaded.train.model_family == "qwen3":
+    if getattr(loaded.train, "chain", False):
+        clock = membership.ChainClock(loaded)
+    elif loaded.train.model_family == "qwen3":
         from .observe import ControllerClock
         clock = ControllerClock(loaded.failures, loaded.train.iterations)
+    if clock:
         clock.events.write("controller_start")
     try:
         supervisor = Supervisor(range(world_size), host=host, port=port)
@@ -236,8 +250,13 @@ def controller(
         for rank in range(world_size):
             supervisor.register(rank, RemoteProcess(supervisor.store, rank))
         if rendezvous_dir is not None:
-            rendezvous.publish(rendezvous_dir, host, supervisor.port)
             print(f"TCPStore listening on {host}:{supervisor.port}", flush=True)
+            if nodes is not None:
+                receipt = rendezvous.announce(rendezvous_dir, bootstrap_host or host, host,
+                                              supervisor.port, nodes, timeout=min(120, timeout))
+                print(f"TCP bootstrap complete: {receipt}", flush=True)
+            else:
+                rendezvous.publish(rendezvous_dir, host, supervisor.port)
         codes = supervisor.serve(timeout=timeout, clock=clock)
         if clock:
             clock.events.write("exit_codes", codes=codes)
@@ -245,6 +264,8 @@ def controller(
         return codes, scheduled
     finally:
         supervisor.close()
+        if nodes is not None:
+            print(f"TCPStore released {host}:{supervisor.port}", flush=True)
 
 
 # --- command line -------------------------------------------------------------------
@@ -255,7 +276,9 @@ def parse_args(argv=None):
     parser.add_argument("role", choices=("controller", "agent"))
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--failures", required=True, type=Path)
-    parser.add_argument("--host", required=True, help="address the store binds to / is reached at")
+    parser.add_argument("--host", required=True, help="head address known to all node agents")
+    parser.add_argument("--store-host", help="controller: actual training interface address")
+    parser.add_argument("--nodes", type=int, help="exchange the endpoint over TCP with N agents")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--rendezvous-dir", type=Path)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
@@ -265,6 +288,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if not args.port and not args.rendezvous_dir:
         parser.error("dynamic TCPStore port requires --rendezvous-dir")
+    if args.nodes is not None and (args.nodes < 1 or not args.rendezvous_dir):
+        parser.error("TCP bootstrap requires positive --nodes and --rendezvous-dir")
     if args.role == "agent":
         missing = [
             name
@@ -279,7 +304,9 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     if args.role == "agent":
-        if args.rendezvous_dir:
+        if args.nodes is not None:
+            args.host, args.port = rendezvous.receive(args.rendezvous_dir, args.host, args.node_id)
+        elif args.rendezvous_dir:
             args.port = rendezvous.wait_port(args.rendezvous_dir, args.host)
         agent(
             host=args.host,
@@ -293,7 +320,9 @@ def main(argv=None) -> int:
         return 0
 
     exit_codes, scheduled = controller(
-        host=args.host,
+        host=args.store_host or args.host,
+        bootstrap_host=args.host,
+        nodes=args.nodes,
         port=args.port,
         config_path=args.config,
         failures_path=args.failures,
