@@ -28,7 +28,7 @@
 | 字段 | 含义与约束 |
 |---|---|
 | schema_version、method、runtime | 2、ckpt_restart、resihp |
-| provenance | 完整包 commit 为 M2–M4 共用的 SHA-40。小包优先采用本版已完成的参考或 M1。M5 和 M1 可沿用 731d83d、dd6b0a1 或 2eb7513，原生参考可沿用 2eb7513。soft_commit 为冻结故障来源。sources 按分项记录实际 commit、原始运行目录（含重试编号）、相对文件和 SHA-256。不接受旧合同的分项。faults_sha256 含 v2 完整清单的十份 JSON。evidence 保留输入和有效模型身份。|
+| provenance | 完整包 commit 为 M2–M4 共用的 SHA-40。小包优先采用本版已完成的参考或 M1。M5、M1 和原生参考可沿用 2eb7513、82e1a2d 或 46cbee1，M5 和 M1 还可沿用 731d83d 或 dd6b0a1。soft_commit 为冻结故障来源。sources 按分项记录实际 commit、原始运行目录（含重试编号）、相对文件和 SHA-256。指定排除主机时，provenance.slurm 各阶段的 excluded_nodes 记录排除名单。不接受旧合同的分项。faults_sha256 含 v2 完整清单的十份 JSON。evidence 保留输入和有效模型身份。|
 | provenance.slurm | 按阶段记录作业白名单 jobids、启动复查时刻 checked_at_ns 和 steps。每行的 nodes 共用该行的 jobid、step_id 和复查时 remaining_s（无限时为 null）。role 区分 train 与 observer，attempt 为 0、1 或计时进程的 null。原始 measurements 的 slurm.plan 保留主机归属和时限条件，原 jobid 表示首节点归属。旧版缺失的 step 不补造。|
 | provenance.node_changes | 同一节点数下优先对照 M1，否则对照首个同节点数的阶段。reference 和 attempt 用阶段名及代号标识，removed、added 为主机差集。仅含旧版测量的包保留原格式。|
 | training_contract、training_fingerprint | 初始公共训练合同及其与输入哈希、有效模型、样本锚点的联合 SHA-256。rank_map 按逻辑 rank 列出 [副本, PP 段, TP 内序号]，另存映射与 layout v2 的 SHA-256。每次启动的实际 DP、节点、physical_ranks 和 microbatch 数见 attempts，M2 对应 checkpoint_attempt。|

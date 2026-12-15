@@ -12,6 +12,8 @@
 
 ### 跨作业启动
 
+已确认无法启动容器的主机可用 `--exclude-nodes a14r4n15` 排除，也可在当前 tmux 会话内执行 `export CK14_EXCLUDE_NODES=a14r4n15`。多个主机用英文逗号分隔，按 Slurm 完整主机名精确匹配，命令行优先。冒烟和训练都先用 check_idle.py 实测，再从候选中剔除指定主机，即使它返回 TRUE_IDLE 或曾被同规模运行使用。终端打印每个作业命中的名单及可用数，slurm.json 的 plan.excluded_nodes 保留名单。补不齐时在建运行目录前停止。此选项不探测未列出主机的 Docker 状态，故障修复后可用 `unset CK14_EXCLUDE_NODES` 恢复默认选择。
+
 先用 `python3 -uB scripts/ckpt14_handoff.py smoke --jobids 101,202 < /dev/null` 做跨作业冒烟。两个作业各选一台空闲节点，检查 step 身份和 TCP 会合后在同一对节点上启动正式镜像，每节点 8 卡。核对正式运行的 NU 和通信环境，通过动态 TCPStore 初始化 NCCL。每张卡输入全局 rank 加一，16 卡 world 求和应为 136。随后 rank 0 和 8 用各自的原始输入做跨节点子组求和，应为 10。不训练、不读缓存、不写快照。要求空闲 30 GB，预计 3–5 分钟，两作业各至少剩 35 分钟。
 
 终端分别打印两次 all_reduce 的参与 rank 和最大耗时 max_ms。各卡在调用前后同步 GPU，记录单次调用的墙钟时间，含首次调用的延迟，不计建组和校验。e2e_runs/ckpt14-slurm-smoke- 随机后缀目录的 slurm.json 中，gpu.ranks 包含逐卡数值和纳秒耗时，gpu.world 和 gpu.pair 给出成员、求和值和 max_ns。两步数值、16 份记录、容器清理和端口释放全部通过后才打印 Verified cross-job smoke。
@@ -48,7 +50,9 @@
 
 每次无故障测量和打包均打印 CV。原生参考和 M1 报告 2–20、4–20 步，M4 只有 8 步，报告 2–8、4–8 步。超过 5% 时输出警告并保留原始样本，不拦截运行。
 
-原生参考在实际容器的每个 worker 中隔离 native_src，移除 /workspace/Megatron-LM 的搜索路径并限定两个命名空间，不新增 __init__.py。进入训练前逐项打印 [native-import] 和模块路径，详见 attempts/0/ranks/rank_*.out。空目录或失败目录保留，确认上一次进程已退出后再次执行同一命令，自动使用同级 native_tp4_retry1、native_tp1_retry1 等递增目录。已有成功记录时停止。打包、M2 前置检查和清理校验只接受每项唯一的测量结果。
+原生参考在实际容器的每个 worker 中隔离 native_src，移除 /workspace/Megatron-LM 的搜索路径并限定两个命名空间，不新增 __init__.py。进入训练前逐项打印 [native-import] 和模块路径，详见 attempts/0/ranks/rank_*.out。
+
+原生参考和 M1 保留空目录或失败目录。确认上一次进程已退出后再次执行同一命令，自动使用同级 native_tp4_retry1、native_tp1_retry1、m1_retry1 等递增目录。已有成功记录时停止。打包、M2 前置检查和 M3 加载基准时只接受每项唯一的测量结果。此重试机制不适用于 M2–M4。
 
 所有节点需要能解析首节点并连接 TCP 端口，观察 step 需要 Slurm --overlap --gres=none 和登录节点到目标节点 eno1 的 TCP 连接。运行期间勿提前查询未来的索引、分片或完成标记。出错时保留现场，只停自己的子进程或 step，不取消共享作业。回传阶段、作业号、step、df 输出、launcher.log、controller.log 和有关 rank 的短片段。
 

@@ -110,11 +110,11 @@ def test_native_retry_selection_and_m2_gate(tmp_path, monkeypatch):
     write(trials.measurement(root, "m1"), dict(stage="m1", commit=trials.BASELINE_COMMIT,
           source_run=str(root / "m1"), contract=dict(world_size=64)))
     for stage in trials.NATIVE:
-        old = trials._new_native_run(root, stage)
+        old = trials._new_trial(root, stage)
         assert old == root / stage
         if stage == "native_tp1":
             write(old / "status.json", dict(status="failed", exit_code=1))
-        run = trials._new_native_run(root, stage)
+        run = trials._new_trial(root, stage)
         assert run.name == stage + "_retry1"
         if stage == "native_tp4":
             assert not list(old.iterdir())
@@ -132,7 +132,7 @@ def test_native_retry_selection_and_m2_gate(tmp_path, monkeypatch):
         write(path, dict(stage=stage, commit=sha, source_run=str(run), contract=dict(world_size=64)))
         assert trials.measurement(root, stage) == path
         with pytest.raises(RuntimeError, match="already finished"):
-            trials._new_native_run(root, stage)
+            trials._new_trial(root, stage)
     trials.check_order(root, "m2", sha, 64)
     with pytest.raises(ValueError, match="source commit"):
         trials.check_order(root, "m2", "3" * 40, 64)

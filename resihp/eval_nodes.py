@@ -120,7 +120,8 @@ def _allocation(job, minimum):
     return seconds, nodes, hosts
 
 
-def select_jobs(jobids, required, estimate_minutes, margin_minutes=30, *, preferred=(), smoke=False):
+def select_jobs(jobids, required, estimate_minutes, margin_minutes=30, *, preferred=(), smoke=False,
+                exclude_nodes=None):
     """Select one global, host-sorted layout using only the explicit allocation list."""
     jobs = (jobids or "").split(",")
     if len(set(jobs)) != len(jobs) or not all(re.fullmatch("[1-9][0-9]*", j) for j in jobs):
@@ -129,6 +130,9 @@ def select_jobs(jobids, required, estimate_minutes, margin_minutes=30, *, prefer
         raise ValueError("invalid node count, duration estimate or time margin")
     if smoke and (len(jobs) != 2 or required != 2):
         raise ValueError("smoke requires exactly two jobs and two nodes")
+    excluded = set(exclude_nodes.split(",")) if exclude_nodes is not None else set()
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in excluded):
+        raise ValueError("--exclude-nodes expects comma-separated exact Slurm hostnames")
 
     minimum = (estimate_minutes + margin_minutes) * 60
     print(f"[allocation] need={required} nodes, minimum_time_left={minimum}s", flush=True)
@@ -140,8 +144,11 @@ def select_jobs(jobids, required, estimate_minutes, margin_minutes=30, *, prefer
             probe = idle_command(job, hosts, len(nodes))
             probes.append(probe)
             idle = _idle_nodes(probe, nodes)
-            available[job] = sorted(idle, key=lambda n: (n not in preferred, n))
-            print(f"[allocation] job={job} idle={len(idle)}/{len(nodes)}", flush=True)
+            skipped = sorted(excluded.intersection(nodes))
+            if skipped:
+                print(f"[allocation] job={job} excluded={','.join(skipped)}", flush=True)
+            available[job] = sorted(set(idle) - excluded, key=lambda n: (n not in preferred, n))
+            print(f"[allocation] job={job} idle={len(idle)}/{len(nodes)} eligible={len(available[job])}", flush=True)
         except (ValueError, subprocess.SubprocessError) as exc:
             print(f"[allocation] job={job} skipped: {exc}", flush=True)
 
@@ -165,12 +172,14 @@ def select_jobs(jobids, required, estimate_minutes, margin_minutes=30, *, prefer
     for node, job in owners.items():
         print(f"[allocation] {node} -> {job}", flush=True)
     return dict(jobids=jobs, nodes=list(owners), owners=owners, remaining_s=remaining, probes=probes,
-                estimate_minutes=estimate_minutes, margin_minutes=margin_minutes)
+                estimate_minutes=estimate_minutes, margin_minutes=margin_minutes, excluded_nodes=sorted(excluded))
 
 
 def refresh_jobs(plan):
     """Refresh selected allocations after preflight, without launching another GPU probe."""
     owners = plan["owners"]
+    if set(owners).intersection(plan.get("excluded_nodes", ())):
+        raise ValueError("excluded node in Slurm launch plan")
     if (not owners or sorted(owners) != plan["nodes"] or not set(owners.values()).issubset(plan["jobids"])
             or len(set(plan["jobids"])) != len(plan["jobids"])):
         raise ValueError("selected nodes or jobs outside the launch plan")

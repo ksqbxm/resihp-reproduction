@@ -22,7 +22,8 @@ PIN = "5c28ae97ac8bf63256b82b6b42c1e42cea077f61414d31083e8b523b01e9a064"
 SUMS = "58edbe72621edfe326393524939bdda1e2e88db2e330dc6749f0844694822a13"
 
 
-def main(stage, world_size=256, jobid=None, jobids=None, estimate_minutes=None, margin_minutes=30):
+def main(stage, world_size=256, jobid=None, jobids=None, estimate_minutes=None, margin_minutes=30,
+         exclude_nodes=None):
     sha = os.environ["CK14_SHA"]
     if jobid is None and jobids is None:
         jobids = os.getenv("CK14_JOBS")
@@ -34,7 +35,7 @@ def main(stage, world_size=256, jobid=None, jobids=None, estimate_minutes=None, 
         verify_checkout(sha)
         check_disk("smoke")
         estimate = ESTIMATES[stage] if estimate_minutes is None else estimate_minutes
-        plan = select_jobs(jobids, 2, estimate, margin_minutes, smoke=True)
+        plan = select_jobs(jobids, 2, estimate, margin_minutes, smoke=True, exclude_nodes=exclude_nodes)
         root = Path(tempfile.mkdtemp(prefix="ckpt14-slurm-smoke-", dir=RUNS))
         print("Smoke output", root, flush=True)
         launch(root, plan, smoke=True)
@@ -84,7 +85,8 @@ def main(stage, world_size=256, jobid=None, jobids=None, estimate_minutes=None, 
         subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=CACHE,
                        check=True, stdin=subprocess.DEVNULL)
     run(argparse.Namespace(stage=stage, world_size=world_size, expected_commit=sha, output_root=root,
-                           jobid=jobid, jobids=jobids, estimate_minutes=estimate_minutes, margin_minutes=margin_minutes,
+                           jobid=jobid, jobids=jobids, exclude_nodes=exclude_nodes,
+                           estimate_minutes=estimate_minutes, margin_minutes=margin_minutes,
                            shared_cache_dir=CACHE, cache_sha256=PIN, dry_run=False))
 
 

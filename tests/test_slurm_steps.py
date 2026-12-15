@@ -166,6 +166,12 @@ def test_split_restart_and_provenance(tmp_path, monkeypatch):
     raw = dict(slurm=read(tmp_path / "slurm.json"), jobid="11", fault_rank=9,
                attempts=[dict(nodes=hosts), dict(nodes=post)])
     assert component_results.slurm_provenance(raw)["steps"][-1]["attempt"] == 1
+    raw["slurm"]["plan"]["excluded_nodes"] = ["z"]
+    assert component_results.slurm_provenance(raw)["excluded_nodes"] == ["z"]
+    raw["slurm"]["plan"]["excluded_nodes"] = ["a"]
+    with pytest.raises(ValueError, match="excluded node"):
+        component_results.slurm_provenance(raw)
+    raw["slurm"]["plan"]["excluded_nodes"] = []
     raw["slurm"]["steps"][-1]["nodes"] = ["b"]
     with pytest.raises(ValueError, match="Slurm step placement"):
         component_results.slurm_provenance(raw)

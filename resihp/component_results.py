@@ -226,6 +226,7 @@ def slurm_provenance(raw):
     plan = record["plan"]
     hosts = raw["attempts"][0]["nodes"]
     owners, jobs = plan["owners"], plan["jobids"]
+    require(not set(hosts).intersection(plan.get("excluded_nodes", ())), "excluded node in Slurm measurements")
     require(record["status"] == "finished" and record["checked_at_ns"] > 0
             and hosts == plan["nodes"] == sorted(owners) and owners[hosts[0]] == raw["jobid"]
             and len(set(jobs)) == len(jobs) and set(owners.values()).issubset(jobs)
@@ -247,7 +248,10 @@ def slurm_provenance(raw):
         seen.add((job, step))
         compare("Slurm step placement", expected.pop((row["role"], row["attempt"], job), None), row["nodes"])
     require(not expected, "missing Slurm step")
-    return dict(checked_at_ns=record["checked_at_ns"], jobids=jobs, steps=record["steps"])
+    result = dict(checked_at_ns=record["checked_at_ns"], jobids=jobs, steps=record["steps"])
+    if plan.get("excluded_nodes"):
+        result["excluded_nodes"] = plan["excluded_nodes"]
+    return result
 
 
 def node_changes(raw):
@@ -402,7 +406,7 @@ def attribute_load(summary, m2):
 
 
 def assemble(root, *, small=False):
-    from .component_run import NATIVE_COMMIT, check_routes, check_source_commit, measurement
+    from .component_run import REFERENCE_COMMITS, check_routes, check_source_commit, measurement
     raw, summaries, sources = {}, {}, {}
     routes = read(measurement(root, "m5"))
     world = routes["world_size"]
@@ -419,7 +423,7 @@ def assemble(root, *, small=False):
                               run=data.get("source_run", "CPU"), commit=data["commit"])
         if stage == "m5":
             continue
-        if commit is None or (small and commit == NATIVE_COMMIT and "slurm" in data):
+        if commit is None or (small and commit in REFERENCE_COMMITS and "slurm" in data):
             commit = data["commit"]
         compare("initial world", world, data["contract"]["world_size"])
         raw[stage] = data

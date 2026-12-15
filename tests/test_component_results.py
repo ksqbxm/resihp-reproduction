@@ -94,7 +94,7 @@ def events_for(c, spec, generation, data, clock):
 
 
 def measured(root, stage, shared, monkeypatch, commit=SHA):
-    run = root / stage
+    run = component_run._new_trial(root, stage) if stage == "m1" else root / stage
     c, spec, evidence = cc.build(stage, shared, verify_sources=False)
     m3 = "fault_rank" in spec
     if m3:
@@ -146,8 +146,12 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
     root = tmp_path/"trial"
     baseline = component_run.BASELINE_COMMIT
     write(component_run.measurement(root, "m5"), dict(stage="m5", commit=baseline, **cc.routes()))
+    write(root / "m1/status.json", dict(status="failed", exit_code=125))
     for stage in cc.STAGES:
         measured(root, stage, shared, monkeypatch, baseline if stage == "m1" else SHA)
+    assert read(root / "m1/status.json")["exit_code"] == 125
+    with pytest.raises(RuntimeError, match="already finished"):
+        component_run._new_trial(root, "m1")
     output = capsys.readouterr().out
     for i in (4, 5, 6):
         assert f"[m2 step={i}] minimum_free_bytes=266863985664 available_bytes=266863985664" in output
@@ -174,6 +178,7 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
     from resihp.component_cleanup import verified_archive
     assert verified_archive(root, SHA) == file_hash(root/"ckpt_components.tar.gz")
     assert result["provenance"]["sources"]["m1"]["commit"] == baseline
+    assert result["provenance"]["sources"]["m1"]["file"] == "m1_retry1/measurements/measurements.json"
     assert result["provenance"]["commit"] == SHA
     assert result["provenance"]["slurm"]["m2"]["steps"][1]["nodes"] == [f"n{k:02}" for k in range(1, 32, 2)]
     assert result["provenance"]["node_changes"][0]["reference"] == "m3b/1"
@@ -212,6 +217,7 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
         assert sum(s["phase_ns"].values()) == s["wall_s"]*SECOND
     with tarfile.open(root/"ckpt_components.tar.gz") as archive:
         assert len(archive.getnames()) == 10
+        assert "m1_retry1/measurements/measurements.json" in archive.getnames()
         assert all(p.endswith(".json") for p in archive.getnames())
     with pytest.raises(FileExistsError):
         verify(root, True)
@@ -254,6 +260,16 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
     raw["steps"] = []
     with pytest.raises(ValueError,match="committed steps"):
         audit(raw)
+
+
+@pytest.mark.parametrize("commit", component_run.REFERENCE_COMMITS)
+def test_prior_references_only(commit):
+    component_run.check_routes(dict(stage="m5", commit=commit, **cc.routes()), SHA)
+    for stage in ("m1", *component_run.NATIVE):
+        component_run.check_source_commit(stage, SHA, commit)
+    for stage in ("m2", "m3a", "m3b", "m4dp1"):
+        with pytest.raises(ValueError, match="source commit"):
+            component_run.check_source_commit(stage, SHA, commit)
 
 
 def test_reject_pre_upgrade_receipts(tmp_path, monkeypatch):

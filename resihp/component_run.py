@@ -19,7 +19,12 @@ from scripts.run_ckpt_matrix import RUNS, verify_checkout
 
 BASELINE_COMMIT = "731d83ddc7b918071187bdd6aa04f4dd9159fdae"
 DISK_COMMIT = "dd6b0a1ea1db0f1c49207a51a0352cc71fd46dc3"
-NATIVE_COMMIT = "2eb75132b175ec77a88021f28cf3506c07229bcd"
+REFERENCE_COMMITS = (
+    "2eb75132b175ec77a88021f28cf3506c07229bcd",
+    "82e1a2d8cab3827a8627e59d6f9b4daae435c2cd",
+    "46cbee1855a68d6b4eb339f41ad35f36a458c36a",
+)
+RETRYABLE = (*NATIVE, "m1")
 SERIES = "ckpt14-scale-731d83dd-w"
 ESTIMATES = dict(smoke=5, native_tp4=18, native_tp1=30, m1=15, m2=20, m3a=25, m3b=30,
                  m4dp4=12, m4dp2=18, m4dp1=25)
@@ -29,6 +34,8 @@ def allocation_args(parser):
     jobs = parser.add_mutually_exclusive_group()
     jobs.add_argument("--jobid", help="one running Slurm job")
     jobs.add_argument("--jobids", help="comma-separated running Slurm jobs in priority order")
+    parser.add_argument("--exclude-nodes", default=os.getenv("CK14_EXCLUDE_NODES"),
+                        help="comma-separated exact Slurm hostnames to skip (default CK14_EXCLUDE_NODES)")
     parser.add_argument("--estimate-minutes", type=int, help="expected duration per independent stage")
     parser.add_argument("--margin-minutes", type=int, default=30)
 
@@ -47,9 +54,9 @@ def preferred_nodes(root, count):
 
 
 def check_source_commit(stage, expected, actual):
-    if stage in ("m5", "m1") and actual in (BASELINE_COMMIT, DISK_COMMIT, NATIVE_COMMIT):
+    if stage in ("m5", "m1") and actual in (BASELINE_COMMIT, DISK_COMMIT):
         return
-    if stage in NATIVE and actual == NATIVE_COMMIT:
+    if stage in ("m5", "m1", *NATIVE) and actual in REFERENCE_COMMITS:
         return
     compare(f"{stage} source commit", expected, actual)
 
@@ -61,23 +68,23 @@ def check_routes(receipt, sha, world_size=256):
     return receipt["commit"]
 
 
-def _native_runs(root, stage):
+def _stage_runs(root, stage):
     for run in root.glob(stage + "*"):
         match = re.fullmatch(stage + r"(?:_retry([1-9][0-9]*))?", run.name)
         if match:
             if run.is_symlink() or not run.is_dir():
-                raise ValueError(f"unsafe native run: {run}")
+                raise ValueError(f"unsafe {stage} run: {run}")
             yield int(match[1] or 0), run
 
 
-def _new_native_run(root, stage):
+def _new_trial(root, stage):
     # Never write into a prior attempt, even when it stopped before launch.json.
     number = 0
-    for i, old in _native_runs(root, stage):
+    for i, old in _stage_runs(root, stage):
         status = old / "status.json"
         if ((old / "measurements/measurements.json").exists()
                 or status.is_file() and read(status).get("status") == "finished"):
-            raise RuntimeError(f"native stage already finished: {old}")
+            raise RuntimeError(f"{stage} already finished: {old}")
         number = max(number, i + 1)
     run = root / (f"{stage}_retry{number}" if number else stage)
     run.mkdir(mode=0o700)
@@ -85,8 +92,8 @@ def _new_native_run(root, stage):
 
 
 def measurement(root, stage):
-    if stage in NATIVE:
-        results = [run / "measurements/measurements.json" for _, run in _native_runs(root, stage)]
+    if stage in RETRYABLE:
+        results = [run / "measurements/measurements.json" for _, run in _stage_runs(root, stage)]
         found = [p for p in results if p.is_file()]
         if len(found) > 1 or (found and found[0].resolve() != found[0]):
             raise ValueError(f"ambiguous or linked {stage} measurements")
@@ -195,7 +202,7 @@ def validate_inputs(run, train, faults, world):
     """Revalidate the submitted documents inside launch_dcu before the first srun."""
     info = read(run / "launch.json")
     stage = info["stage"]
-    retry = stage in NATIVE and re.fullmatch(stage + r"_retry[1-9][0-9]*", run.name)
+    retry = stage in RETRYABLE and re.fullmatch(stage + r"_retry[1-9][0-9]*", run.name)
     if (not run.is_relative_to(RUNS.resolve()) or (run.name != stage and not retry)
             or os.environ.get("RESIHP_METHOD") != "ckpt_restart"):
         raise ValueError("invalid component launch")
@@ -257,15 +264,17 @@ def run_stage(root, stage, args):
     count = c.world_size // 8
     preferred = preferred_nodes(root, count)
     estimate = ESTIMATES[stage] if args.estimate_minutes is None else args.estimate_minutes
-    allocation = select_jobs(args.jobids or args.jobid, count, estimate, args.margin_minutes, preferred=preferred)
+    allocation = select_jobs(args.jobids or args.jobid, count, estimate, args.margin_minutes,
+                             preferred=preferred, exclude_nodes=args.exclude_nodes)
     nodes = allocation["nodes"]
     job = allocation["owners"][nodes[0]]
     if preferred and preferred != nodes:
         print(f"WARNING node combination changed: {preferred} -> {nodes}", flush=True)
-    if stage in NATIVE:
-        run = _new_native_run(root, stage)
+    if stage in RETRYABLE:
+        run = _new_trial(root, stage)
         print(f"[{stage}] output={run}", flush=True)
-        unpack_native(run)
+        if stage in NATIVE:
+            unpack_native(run)
     else:
         run = root / stage
         run.mkdir(mode=0o700)
