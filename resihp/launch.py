@@ -115,7 +115,11 @@ def launch(config_path: Path, failures_path: Path, *, timeout: float = DEFAULT_T
             supervisor.register(rank, child)
         if loaded.train.model_family == "qwen3":
             from .observe import ControllerClock
-            clock = ControllerClock(loaded.failures, loaded.train.iterations)
+            if loaded.train.chain:
+                from .membership import ChainClock
+                clock = ChainClock(loaded)
+            else:
+                clock = ControllerClock(loaded.failures, loaded.train.iterations)
             codes = supervisor.serve(timeout=timeout, clock=clock)
             clock.events.write("exit_codes", codes=codes)
             return codes, clock.targets

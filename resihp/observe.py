@@ -8,15 +8,20 @@ from pathlib import Path
 
 
 def root():
-    return Path(os.environ["RESIHP_RUN_DIR"])
+    return Path(os.environ.get("RESIHP_CHAIN_RUN") or os.environ["RESIHP_RUN_DIR"])
 
 
 class Events:
     def __init__(self, rank):
         self.rank, self.sequence = rank, 0
-        directory = root() / "attempts/0/events"
-        directory.mkdir(parents=True, exist_ok=True)
-        self.fp = (directory / f"rank-{rank}.jsonl").open("x", encoding="utf-8")
+        if os.environ.get("RESIHP_CHAIN_RUN"):
+            path = (root() / "logs/controller.jsonl" if rank == "controller" else
+                    root() / "measurements" / f"rank_{rank}.jsonl")
+        else:
+            directory = root() / "attempts/0/events"
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"rank-{rank}.jsonl"
+        self.fp = path.open("x", encoding="utf-8")
         self.generation = 0
 
     def write(self, event, **data):
@@ -33,8 +38,13 @@ class Events:
             host=socket.gethostname(),
             **data,
         )
+        if os.environ.get("RESIHP_CHAIN_RUN"):
+            row["clock_id"] = f"{row['host']}:{row['pid']}"
         self.fp.write(json.dumps(row, allow_nan=False) + "\n")
         self.fp.flush()
+
+    def close(self):
+        self.fp.close()
 
 
 class ControllerClock:

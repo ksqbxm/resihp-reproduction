@@ -69,6 +69,49 @@ def boundary(store, iteration: int, *, timeout: timedelta = DEFAULT_TIMEOUT):
     return tuple(json.loads(store.get(key)))
 
 
+class ChainClock:
+    """Authorize just the active victims after the entire prefix has drained.
+
+    A chain ends on its last CV cut. The maximum iteration count is only
+    the training schedule horizon, not proof that a worker may exit.
+    """
+    def __init__(self, loaded):
+        from .observe import Events
+
+        self.events = Events("controller")
+        self.schedule = loaded.failures
+        self.targets = []
+        self.index = 0
+        self.last = 0
+        self.done = False
+
+    def poll(self, store):
+        if self.done:
+            return
+        if self.index < len(self.schedule):
+            key = f"chain/cut/{self.index + 1}"
+            if not store.check([key]):
+                return
+            event = self.schedule[self.index]
+            step, victims = json.loads(store.get(key))
+            low, high = (20, 20) if not self.index else (self.last + 6, self.last + 9)
+            if not low <= step <= high or not set(victims) <= set(event.failed_ranks) or 0 in victims:
+                raise ValueError("chain cut differs from the frozen schedule")
+            self.targets.extend(victims)
+            self.last = step
+            self.index += 1
+            self.events.write("cut", fault_index=self.index, iteration=step+1, targets=victims)
+            store.set(key + "/release", "1")
+        elif store.check(["chain/done"]):
+            step = int(store.get("chain/done"))
+            low, high = (self.last + 6, self.last + 9) if self.index else (20, 20)
+            if not low <= step <= high:
+                raise ValueError("incomplete final chain window")
+            self.done = True
+            self.events.write("last_commit", iteration=step)
+            store.set("chain/finish", "1")
+
+
 class Supervisor:
     """Parent-side process manager, store server, and liveness authority.
 
@@ -160,9 +203,11 @@ class Supervisor:
             if clock:
                 clock.poll(self.store)
             self._reap()
+            premature = (not clock.done if isinstance(clock, ChainClock)
+                         else clock is not None and iteration <= clock.iterations)
             if clock and any(
                 code != (-9 if rank in clock.targets else 0)
-                or (code == 0 and iteration <= clock.iterations)
+                or (code == 0 and premature)
                 for rank, code in self.exit_codes.items()
             ):
                 clock.events.write("exit_codes", codes=dict(self.exit_codes))

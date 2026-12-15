@@ -53,6 +53,10 @@ def placement(log, plan, run):
 
 
 def train(loaded, path, device):
+    if loaded.train.chain:
+        from .chain_worker import train as train_chain
+        return train_chain(loaded, device)
+
     from .qwen_state import commit_progress
     from .train import runtime_identity, terminate_worker
     from .eval import ATOMIC, check_allocator, read, compare

@@ -308,7 +308,11 @@ class ControlPlane:
                 if self.rank in members:
                     self.gradient_groups[members] = group
             if self.training_backend == "nccl" and plan.version > 0:
-                self.migration_group = self._new_group(plan.live_ranks)
+                group = self._new_group(plan.live_ranks)
+                # An idle-only loss can leave a control process, but its
+                # retired device must never warm up a new communicator.
+                if self.rank in plan.live_ranks:
+                    self.migration_group = group
         self._warm_up_groups()
 
     def _warm_up_groups(self) -> None:

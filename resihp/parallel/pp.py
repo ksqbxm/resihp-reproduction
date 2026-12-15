@@ -339,7 +339,7 @@ class PipelineRuntime:
 
     # --- the iteration -------------------------------------------------------------
 
-    def train_step(self, tokens):
+    def train_step(self, tokens, *, prefix_count=None):
         """Run this rank's 1F1B schedule over ``tokens``; the loss on the last stage.
 
         ``tokens`` is the full global batch, and a micro-batch's slice is indexed by its
@@ -416,9 +416,10 @@ class PipelineRuntime:
             self.activation_log.release(index)
             return None if self.stage.is_first else received.grad
 
-        warmup, steady = pipeline_phases(
-            len(self.micro_batches), stage_index=self.stage_index, num_stages=self.num_stages
-        )
+        count = len(self.micro_batches) if prefix_count is None else prefix_count
+        if prefix_count is not None and not 0 < count <= len(self.micro_batches):
+            raise ValueError("invalid uncommitted pipeline prefix")
+        warmup, steady = pipeline_phases(count, stage_index=self.stage_index, num_stages=self.num_stages)
         for _ in range(warmup):
             self._send_forward(forward(self._recv_forward(shape, device)))
 
@@ -434,6 +435,12 @@ class PipelineRuntime:
         for _ in range(warmup):
             self._send_backward(backward(self._recv_backward(shape, device)))
 
+        if prefix_count is not None:
+            # Gradients have only accumulated locally. In particular do not enter
+            # the DP reductions or change the last completed optimizer step.
+            self.optimizer.zero_grad(set_to_none=True)
+            self.sample_witnesses = []
+            return None
         self.schedule.append("W")
         if batch is None:
             self._combine_and_step(device)

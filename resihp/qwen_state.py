@@ -370,6 +370,8 @@ def restore(
     direct, links = rank_work(plan, rank, [h for h, _ in reports])
     # A single missing shard forces all ranks to use the same older generation.
     if any(gather(bool(direct["checkpoint"]), world)):
+        if plan.config.chain:
+            raise ReshardError("no healthy donor for a chain without disk checkpoints")
         return _restore_disk(old, plan, previous, rank, path, world, tp, executor, boundaries,
                              device, gradient_groups=gradient_groups)
     advances = {p for _, p in reports if p is not None}
@@ -384,7 +386,7 @@ def restore(
 
     sources = {"local": 0, "peer": 0, "checkpoint": 0}
     gpu = torch.device(device).type == "cuda"
-    if gpu and migration_group is None:
+    if gpu and migration_group is None and rank in plan.live_ranks:
         raise ReshardError("device migration requires a survivor NCCL/RCCL group")
     transport = migration_group if gpu else world
     issue = None
@@ -394,7 +396,7 @@ def restore(
         )
         schedule = [(pair, list(packets(links[pair]))) for pair in sorted(links)]
         capacity = max((size for _, batches in schedule for _, size in batches), default=0)
-        buffer = torch.empty(capacity, dtype=torch.uint8, device=device)
+        buffer = torch.empty(capacity, dtype=torch.uint8, device=device) if capacity else None
         for source, blocks in direct.items():
             for block in blocks:
                 _install(new, block, _source_bytes(old, block))
@@ -407,7 +409,9 @@ def restore(
 
     # Every endpoint visits a subsequence of the same pair/packet order.
     # Once communication begins, drain it even if packing or installation fails.
-    group_rank = {owner: i for i, owner in enumerate(plan.live_ranks)}
+    # P2POp takes a WORLD rank, even when transport is a subgroup. Control
+    # members parked after idle-only failures may still occupy WORLD slots.
+    group_rank = {held[0]: i for i, (held, _) in enumerate(reports)}
     for (donor, target), batches in schedule:
         for batch, size in batches:
             payload = buffer[:size]
@@ -430,7 +434,7 @@ def restore(
                 if issue is not None:
                     payload.zero_()
                 _exchange(payload, group_rank[target], True, transport)
-    if gpu:
+    if gpu and rank in plan.live_ranks:
         torch.cuda.synchronize(device)
     issues = [x for x in gather(issue, world) if x]
     if issues:

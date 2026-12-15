@@ -1,0 +1,250 @@
+"""Measure an uninterrupted Qwen chain, including real discarded 1F1B prefixes."""
+
+import json
+import math
+import os
+import statistics
+import threading
+import time
+
+import torch
+
+from .chain_contract import plan_layout, rank_mapping, train_config
+from .control import ControlPlane
+from .memory import RECOVERY_LIMIT_BYTES, STEADY_LIMIT_BYTES, common_device_runtime, plan_memory
+from .observe import Events, root
+from .plan import build_plan
+from .qwen_state import gather
+from .recovery import initial_run
+from .sample_cache import verify_batch
+from .train import terminate_worker
+
+
+def _commit(ctl, layout, step, gbs, hashes, contribution):
+    """Commit the optimizer and ordered input evidence together, once per logical update."""
+    run = ctl.training_run
+    progress = (run.cursor, run.runtime.optimizer.completed, run.effective_tokens) if run else None
+    local = run.runtime.sample_witnesses if run else []
+    records = dict(zip(ctl.members, gather((progress, local, contribution), ctl.world_group), strict=True))
+    states = {p for p, _, _ in records.values() if p is not None}
+    if len(states) != 1 or next(iter(states))[:2] != (step, step):
+        raise RuntimeError("inconsistent committed sample/Adam cursor")
+    rows, terms = [], []
+    for replica in layout["replicas"]:
+        first, last = replica["stages"][0], replica["stages"][-1]
+        witnesses = records[first["ranks"][0]][1]
+        if len(witnesses) != replica["num_microbatches"]:
+            raise RuntimeError("committed witnesses disagree with the actual placement")
+        rows.extend(witnesses)
+        # Each last-stage TP slot holds its own copy of the DP contribution.
+        # Use this slot's value locally so a disagreement stays visible.
+        source = ctl.rank if ctl.rank in last["ranks"] else last["ranks"][0]
+        terms.append(records[source][2])
+    if not all(math.isfinite(t) for t in terms):
+        raise FloatingPointError("non-finite loss")
+    checksum = verify_batch(rows, step, gbs, hashes)
+    if run:
+        run.effective_tokens += sum(row[1] for row in rows)
+    return checksum, math.fsum(terms) if contribution is not None else None
+
+
+def _prefix(run, count, device):
+    """Do F/B work only. The next full update will read exactly the same batch."""
+    state = (run.cursor, run.runtime.optimizer.completed, run.effective_tokens)
+    if state[0] != state[1] or run.runtime.optimizer.grad:
+        raise RuntimeError("fault prefix did not start at a completed update")
+    with torch.random.fork_rng(devices=[device.index] if device.type == "cuda" else []):
+        run.runtime.train_step(run.samples.batch(run.cursor), prefix_count=count)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+    if state != (run.cursor, run.runtime.optimizer.completed, run.effective_tokens) or run.runtime.optimizer.grad:
+        raise RuntimeError("uncommitted prefix modified training progress or left gradients")
+
+
+def _window(ctl, step, durations, final):
+    """Only the protected clock rank chooses when the SOFT window closes."""
+    key = f"chain/window/{step}"
+    if ctl.rank == 0:
+        more = len(durations) < 6 and statistics.pstdev(durations) > .03 * statistics.mean(durations)
+        answer = 0 if more else -1 if final else statistics.median(durations)
+        ctl.store.set(key, str(answer))
+    return float(ctl.store.get(key))
+
+
+def _cut(ctl, spec, event, step, reference, plan, failed, device, log):
+    k = event.event_id + 1
+    offset = spec["faults"][k-1]["offset"]
+    victims = sorted(set(event.failed_ranks).intersection(plan.active_ranks))
+    signal = []
+    timer = threading.Timer(offset * reference, lambda: signal.append(time.perf_counter()))
+    start = time.perf_counter()
+    timer.start()
+    count = 0
+    if victims and ctl.training_run is not None:
+        count = max(1, int(len(ctl.training_run.runtime.micro_batches) * offset))
+        _prefix(ctl.training_run, count, device)
+    failed.update(event.failed_ranks)
+    key = f"chain/cut/{k}"
+
+    def publish():
+        timer.join()
+        log.write("chain_fault", fault_index=k, iteration=step, reference_step_s=reference,
+                  injection_s=signal[0], requested_offset=offset, actual_offset_s=signal[0]-start,
+                  prefix_microbatches=count, exit_ready_s=time.perf_counter())
+
+    if not victims:
+        # No active computation is interrupted. Park the process in Gloo and
+        # exclude its device from every future TP and migration group.
+        if ctl.rank == 0:
+            ctl.store.set(key, json.dumps([step-1, victims]))
+        return plan, None, publish
+
+    publish()
+    # The last arrival authorizes the cut, never the timer thread. All GPU
+    # operations and gradients must drain before any worker can disappear.
+    if ctl.store.add(key + "/ready", 1) == ctl.world_size:
+        ctl.store.set(key, json.dumps([step-1, victims]))
+    ctl.store.get(key + "/release")
+    if ctl.rank in victims:
+        log.write("victim", fault_index=k, iteration=step)
+        terminate_worker()
+    lost = ctl.observe()
+    if sorted(lost) != victims:
+        raise RuntimeError(f"expected {victims}, lost {lost}")
+    timings = {}
+    ctl.phase_observer = timings.__setitem__
+    detect = time.perf_counter() - signal[0]
+    previous = plan
+    plan, _ = ctl.safe_point(plan.config, plan, tuple(failed), lost, next_step=step-1)
+    log.generation = plan.version
+    run = ctl.training_run
+    if run and (run.cursor != step-1 or run.runtime.optimizer.completed != step-1
+                or run.rollback_steps or run.sources["checkpoint"]):
+        raise RuntimeError("peer recovery did not restore the last committed step")
+    log.write("restored", fault_index=k, cursor=run.cursor if run else None,
+              sources=run.sources if run else {}, state_digest=ctl.state_digest)
+    phases = dict(detect_s=detect, decide_s=timings["decision"], abort_s=timings["comm_abort"],
+                  world_rebuild_s=timings["world_init"], group_build_s=timings["training_groups"],
+                  state_transfer_s=timings["state_transfer_and_verify"],
+                  barrier_s=timings["state_agreement"] + timings["plan_agreement"])
+    if ctl.rank == 0:
+        estimates = plan_memory(plan, previous)
+        log.write("memory_plan", fault_index=k,
+                  steady_bytes=max(m.steady_bytes for m in estimates.values()),
+                  recovery_bytes=max(m.recovery_bytes for m in estimates.values()))
+    return plan, phases, None
+
+
+def _run(loaded, device, spec, log, hashes):
+    c, rank = loaded.train, log.rank
+    gpu = device.type == "cuda"
+    ctl = ControlPlane.initialize(vocab_size=c.vocab, sequence_length=c.seq, memory_budget=c.memory_budget_bytes)
+    capacity = None
+    if gpu:
+        if train_config(spec["case_id"], os.path.dirname(c.cache)) != c:
+            raise ValueError("training options differ from the frozen chain contract")
+        for name, value in spec["env"].items():
+            if os.environ.get(name) != value:
+                raise ValueError(f"chain environment mismatch: {name}")
+        properties = torch.cuda.get_device_properties(device)
+        actual = dict(torch=str(torch.__version__), hip=torch.version.hip, device_name=properties.name,
+                      memory_bytes=properties.total_memory, image=os.environ["RESIHP_IMAGE"])
+        capacity = common_device_runtime(gather(actual, ctl.world_group), spec["image"])["memory_bytes"]
+        if capacity < RECOVERY_LIMIT_BYTES:
+            raise ValueError("physical capacity below the frozen recovery budget")
+    log.write("runtime", memory_bytes=capacity, runtime=actual if gpu else {"device": "cpu"},
+              overlap_grad_reduce=False, checkpoint_interval=0, detection_poll_ms=20)
+    plan = build_plan(c, step=0, version=0)
+    layout = plan_layout(plan)
+    mapping = rank_mapping(layout, c.world_size)
+    if layout != spec["initial_layout"]:
+        raise ValueError("initial v2 layout differs from SOFT")
+    ctl.build_training_groups(plan)
+    ctl.attach_run(initial_run(plan, rank=rank, vocab_size=c.vocab, sequence_length=c.seq,
+                              tp_group=ctl.tp_group, executor_group=ctl.executor_group,
+                              gradient_groups=ctl.gradient_groups, boundary_groups=ctl.boundary_groups,
+                              device=device), checkpoint_path=None, device=device)
+    if gpu:
+        torch.cuda.synchronize(device)
+    torch.distributed.barrier(group=ctl.world_group)
+    log.write("train_ready")
+    last = time.perf_counter()
+    failed, durations = set(), []
+    reference, index, injected = 0., 0, None
+    for step in range(1, c.iterations + 1):
+        recovery = pending_signal = None
+        if gpu and rank not in failed:
+            torch.cuda.reset_peak_memory_stats(device)
+        if reference > 0:
+            event = loaded.failures[index]
+            plan, recovery, pending_signal = _cut(
+                ctl, spec, event, step, reference, plan, failed, device, log)
+            injected, index, reference = step, index+1, 0.
+            durations.clear()
+            layout = plan_layout(plan)
+            mapping = rank_mapping(layout, c.world_size)
+            if rank == 0:
+                log.write("chain_layout", fault_index=index, layout=layout, rank_mapping=mapping,
+                          active_ranks=list(plan.active_ranks),
+                          idle_ranks=sorted(set(range(c.world_size))-failed-set(plan.active_ranks)),
+                          failed_ranks=list(event.failed_ranks), status="ok" if recovery else "idle_only",
+                          strategy="tp_pp_static_dp" if recovery else "idle_only")
+        compute_start = time.perf_counter()
+        contribution = ctl.training_step()
+        if gpu and rank not in failed:
+            torch.cuda.synchronize(device)
+        batch_hash, loss = _commit(ctl, layout, step, c.batch_size, hashes, contribution)
+        if pending_signal is not None:
+            pending_signal()
+        now = time.perf_counter()
+        if recovery:
+            log.write("chain_recovery", fault_index=index, recovery_step_wall_s=now-compute_start,
+                      recovery_start_s=compute_start, recovery_end_s=now, **recovery)
+        allocated = reserved = None
+        if gpu and rank not in failed:
+            allocated = torch.cuda.max_memory_allocated(device)
+            reserved = torch.cuda.max_memory_reserved(device)
+            limit = RECOVERY_LIMIT_BYTES if recovery else STEADY_LIMIT_BYTES
+            if allocated > limit:
+                raise MemoryError(f"step {step}: allocated {allocated} bytes exceeds {limit}")
+        if ctl.training_run is not None:
+            log.write("commit", iteration=step, interval_start_s=last, interval_end_s=now,
+                      commit_interval_s=now-last, consumed_samples=step*c.batch_size,
+                      sample_start=(step-1)*c.batch_size, samples=ctl.training_run.runtime.sample_witnesses,
+                      effective_tokens=ctl.training_run.effective_tokens, adam_step=ctl.training_run.runtime.optimizer.completed,
+                      batch_sha256=batch_hash, batch_verified=True, loss=loss, local_loss=contribution,
+                      rank_location=mapping[rank], padded_vocab_size=c.vocab, recovery=bool(recovery),
+                      skipped=False, peak_allocated_bytes=allocated, peak_reserved_bytes=reserved)
+        if step <= 20:
+            durations.append(now-last)
+            if step == 20:
+                log.write("chain_t0_verified", steps=20, samples=20*c.batch_size)
+                reference = _window(ctl, step, durations[3:], not loaded.failures)
+        elif step >= injected + 3:
+            durations.append(now-last)
+            if len(durations) >= 3:
+                reference = _window(ctl, step, durations, index == len(loaded.failures))
+        last = now
+        if reference < 0:
+            break
+    else:
+        raise RuntimeError("chain ended before closing the final measurement window")
+    if rank == 0:
+        ctl.store.set("chain/done", str(step))
+    ctl.store.get("chain/finish")
+    ctl.shutdown()
+    log.write("finished", iteration=step)
+
+
+def train(loaded, device):
+    log = Events(int(os.environ["RANK"]))
+    try:
+        spec = json.loads((root() / "spec.json").read_bytes())
+        receipt = json.loads((root() / "measurements/shared_samples.json").read_bytes())
+        _run(loaded, device, spec, log, receipt["batch_sha256"])
+    except BaseException as exc:
+        log.write("error", status="oom" if isinstance(exc, (MemoryError, torch.OutOfMemoryError)) else "failed",
+                  message=repr(exc))
+        raise
+    finally:
+        log.close()
