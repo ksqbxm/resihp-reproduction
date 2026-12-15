@@ -19,7 +19,7 @@
 
 **C3** agent 对真实子进程调用 poll，首次读到目标进程退出即为检测，轮询周期 20 ms，实际延迟还含调度和轮询开销。无需等待 NCCL 超时。通知控制器和清理另计。第 0 节点的 rank 7 通过本地 CPU/Gloo 双进程测试覆盖，正式 M3 对应 rank 9、17、33。
 
-**C4** 14,774,860,800 个独立参数，每参数 2+4+4+4 字节，共 206,848,051,200 字节。索引记录与块尾预算 15,934,464 字节，合计估算 206,863,985,664。加 200,000,000,000 预留后，M2 每次写入前要求至少 406,863,985,664 字节。M3a、M3b、M4 各需至少 200,000,000,000 字节。准备、M5、M1、原生参考和两类测量打包均需 30,000,000,000 字节。每份实际字节用实测分片加索引，空间检查不保证其他作业不会同时占用空间。
+**C4** 14,774,860,800 个独立参数，每参数 2+4+4+4 字节，共 206,848,051,200 字节。索引记录与块尾预算 15,934,464 字节，合计估算 206,863,985,664。加本轮 60,000,000,000 字节预留，M2 每次写入前要求至少 266,863,985,664 字节。M3a、M3b、M4 各需至少 60,000,000,000 字节。准备、M5、M1、原生参考和两类测量打包均需 30,000,000,000 字节。每份实际字节用实测分片加索引，空间检查不保证其他作业不会同时占用空间。
 
 ## 数据结构
 
@@ -28,10 +28,10 @@
 | 字段 | 含义与约束 |
 |---|---|
 | schema_version、method、runtime | 2、ckpt_restart、resihp |
-| provenance | commit 为本规模各分项共用的 SHA-40，soft_commit 为冻结故障来源。sources 按分项记录实际 commit、原始运行目录、相对文件和 SHA-256。不接受旧合同的分项。faults_sha256 含v2 完整清单的十份 JSON。evidence 保留输入和有效模型身份。|
+| provenance | 完整包 commit 为 M2–M4 共用的 SHA-40，小包为 M5 的提交。M5、原生参考、M1 必须来自同一提交，允许沿用 731d83ddc7b918071187bdd6aa04f4dd9159fdae。soft_commit 为冻结故障来源。sources 按分项记录实际 commit、原始运行目录、相对文件和 SHA-256。不接受旧合同的分项。faults_sha256 含v2 完整清单的十份 JSON。evidence 保留输入和有效模型身份。|
 | training_contract、training_fingerprint | 初始公共训练合同及其与输入哈希、有效模型、样本锚点的联合 SHA-256。rank_map 按逻辑 rank 列出 [副本, PP 段, TP 内序号]，另存映射与 layout v2 的 SHA-256。每次启动的实际 DP、节点、physical_ranks 和 microbatch 数见 attempts，M2 对应 checkpoint_attempt。|
 | baseline | M1 训练 20 步共 20 × GBS 条样本，batch_sha256 为首批完整摘要，step_2_20_s 为第 2–20 步原始时长。windows.all_20、from_2、steady 分别为 1–20、2–20、4–20 步。与 SOFT 比较用 from_2，故障注入用 steady。|
-| scaled_training.m4dp4 / m4dp2 / m4dp1 | 只测小于初始 DP 的档位，每项 8 步共 8 × GBS 条样本。windows.all_8 含原始 8 步统计，steady 为第 4–8 步。|
+| scaled_training.m4dp4 / m4dp2 / m4dp1 | 只测小于初始 DP 的档位，每项 8 步共 8 × GBS 条样本。windows.all_8 含原始 8 步统计，from_2 为第 2–8 步，steady 为第 4–8 步。|
 | windows | n、iterations、median_s、mean_s、std_s、cv。samples_per_s 为 GBS 除以中位数，window_samples_per_s 为总样本除以总时间。t0_s 使用 steady 的中位数。|
 | steps、checkpoint_training | 第一步从 rank 0 的 step_start 至 commit，此后 duration_s 从上次 commit 至本次 commit，含步间间隙。interval_start_ns、start_ns、end_ns 和 train_step_s 同时给出。另有 commit_wall_ns（Unix 时间）、active_gpus、lr、learning_rate、loss、consumed_samples、effective_tokens、samples_sha256、GBS/duration_s 和按逻辑 rank 排列的峰值显存 peak_bytes_by_rank。显存取 torch.cuda.max_memory_allocated。M2 训练步含保存，不能代替 t0。|
 | checkpoint_saves | 依次为 M2 第 4、5、6 步，前三步训练后连续同步保存，累计 6 × GBS 样本。disk_space 保存两次 df 的结果与预算。retained 只有末次为真，记录 index_sha256。前两次另存 cleanup 计时及文件数，清理在保存计时外。|

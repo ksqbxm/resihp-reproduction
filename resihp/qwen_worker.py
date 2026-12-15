@@ -217,7 +217,7 @@ def train(loaded, path, device):
             if ckpt and checkpoint_saved and rank == 0:
                 phase = "disk_space"
                 if components:
-                    space = ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.M2_MIN_FREE)
+                    space = ckpt_io.check_space(c, m2=True)
                     slot = ckpt_io.reserve_slot(root(), step)
                 else:
                     space = ckpt_io.check_space(c)

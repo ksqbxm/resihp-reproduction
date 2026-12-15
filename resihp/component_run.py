@@ -17,29 +17,40 @@ from .sample_cache import file_hash
 from scripts.run_ckpt_matrix import RUNS, verify_checkout
 
 
+BASELINE_COMMIT = "731d83ddc7b918071187bdd6aa04f4dd9159fdae"
+SERIES = "ckpt14-scale-731d83dd-w"
+
+
 def check_source_commit(stage, expected, actual):
-    """All measurements, including the CPU routes, must come from one checkout."""
     compare(f"{stage} source commit", expected, actual)
 
 
 def check_routes(receipt, sha, world_size=256):
-    check_source_commit("m5", sha, receipt["commit"])
-    compare("M5 sequence receipt", dict(stage="m5", commit=sha, **component_contract.routes(world_size)), receipt)
+    # The approved M5, native references and M1 may already be complete.
+    if receipt["commit"] != BASELINE_COMMIT:
+        check_source_commit("m5", sha, receipt["commit"])
+    compare("M5 sequence receipt", dict(stage="m5", commit=receipt["commit"],
+                                        **component_contract.routes(world_size)), receipt)
+    return receipt["commit"]
 
 
 def measurement(root, stage):
     return root / stage / "measurements/measurements.json"
 
 
+def free_bytes():
+    home = ckpt_io.HOME
+    subprocess.run(["df", "-h", home], check=True, stdin=subprocess.DEVNULL)
+    return int(subprocess.check_output(["df", "-B1", "--output=avail", home],
+                                       stdin=subprocess.DEVNULL, text=True).splitlines()[-1])
+
+
 def check_disk(stage):
     if stage in ("prepare", "m5", "m1", *NATIVE, "pack-small", "pack"):
         minimum = 30_000_000_000
     else:
-        minimum = ckpt_io.M2_MIN_FREE if stage == "m2" else ckpt_io.RESERVE_BYTES
-    home = ckpt_io.HOME
-    subprocess.run(["df", "-h", home], check=True, stdin=subprocess.DEVNULL)
-    free = int(subprocess.check_output(["df", "-B1", "--output=avail", home],
-                                       stdin=subprocess.DEVNULL, text=True).splitlines()[-1])
+        minimum = ckpt_io.M2_MIN_FREE if stage == "m2" else ckpt_io.M2_RESERVE_BYTES
+    free = free_bytes()
     print(f"[{stage}] minimum_free_bytes={minimum} available_bytes={free}", flush=True)
     if free < minimum:
         raise OSError(f"{stage} insufficient free space: shortfall={minimum-free} bytes")
@@ -53,6 +64,31 @@ def previous(root, name, sha, config_id):
     check_source_commit(name, sha, data["commit"])
     compare("source training identity", config_id, data["config_id"])
     return audit(data)
+
+
+def check_order(root, stage, sha, world):
+    """The three approved roots share one disk slot. Never probe a future index."""
+    compare("experiment root", RUNS / f"{SERIES}{world}", root)
+    if stage == "m2":
+        if world > 64:
+            prior = RUNS / f"{SERIES}{world // 2}"
+            receipt = prior / "m2/checkpoints/cleanup.json"
+            if receipt.resolve(strict=True) != receipt:
+                raise ValueError("unsafe previous cleanup receipt")
+            compare("previous scale cleanup", dict(root=str(prior), commit=sha, files=33,
+                    archive_sha256=file_hash(prior / "ckpt_components.tar.gz")), read(receipt))
+            if any((receipt.parent / "iter_0000006").iterdir()):
+                raise ValueError("previous scale still holds checkpoint files")
+        baseline = check_routes(read(measurement(root, "m5")), sha, world)
+        required = (*NATIVE, "m1") if world < 256 else ("m1",)
+    else:
+        baseline = sha
+        order = list(component_contract.stages(world))
+        required = (order[order.index(stage)-1],)
+    for name in required:
+        data = read(measurement(root, name))
+        compare("previous stage", (name, baseline, str(root / name), world),
+                (data["stage"], data["commit"], data["source_run"], data["contract"]["world_size"]))
 
 
 def snapshot(root, source, config_id, gbs):
@@ -88,7 +124,8 @@ def inputs(root, stage, cache, expected_cache, sha, *, world_size=256, dry_run=F
     if stage in ("m3a", "m3b"):
         faults = [dict(event_id=0, after_iteration=6, failed_ranks=[spec["fault_rank"]])]
         if not dry_run:
-            m1 = previous(root, "m1", sha, c.config_id)
+            baseline = check_routes(read(measurement(root, "m5")), sha, world_size)
+            m1 = previous(root, "m1", baseline, c.config_id)
             m2 = previous(root, "m2", sha, c.config_id)
             spec.update(checkpoint_path=snapshot(root, m2, c.config_id, c.batch_size),
                         reference_step_s=m1["windows"]["steady"]["median_s"],
@@ -135,6 +172,8 @@ def run_stage(root, stage, args):
     verify_checkout(sha)
     if not args.dry_run:
         check_disk(stage)
+        if stage not in ("m5", "m1", *NATIVE):
+            check_order(root, stage, sha, args.world_size)
     if stage == "m5":
         data = component_contract.routes(args.world_size)
         if not args.dry_run:
@@ -158,7 +197,7 @@ def run_stage(root, stage, args):
     write(run / "configs/train.json", asdict(c))
     write(run / "configs/faults.json", faults)
     if stage == "m2":
-        space = ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.M2_MIN_FREE)
+        space = ckpt_io.check_space(c, m2=True)
         print(f"[m2 prelaunch] minimum_free_bytes={space['minimum_free_bytes']} "
               f"available_bytes={space['available_bytes']}", flush=True)
     # The gap applies to independent trials only, never between restart attempts.

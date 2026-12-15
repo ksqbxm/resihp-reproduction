@@ -14,7 +14,8 @@ from .qwen_layout import tiles, weights
 HOME = "/public/home/qianyj1"
 RESERVE_BYTES = 200_000_000_000
 M2_CHECKPOINT_BYTES = 206_863_985_664  # TP4 × PP8, including the index and file block allowance
-M2_MIN_FREE = M2_CHECKPOINT_BYTES + RESERVE_BYTES
+M2_RESERVE_BYTES = 60_000_000_000
+M2_MIN_FREE = M2_CHECKPOINT_BYTES + M2_RESERVE_BYTES
 
 
 def checkpoint_size(config):
@@ -30,7 +31,7 @@ def checkpoint_size(config):
     return tensor_bytes, required
 
 
-def check_space(config, *, minimum_free_bytes=0):
+def check_space(config, *, minimum_free_bytes=0, m2=False):
     tensor_bytes, required = checkpoint_size(config)
     try:
         human = subprocess.check_output(["df", "-h", HOME], stdin=subprocess.DEVNULL, text=True)
@@ -40,15 +41,16 @@ def check_space(config, *, minimum_free_bytes=0):
     except (subprocess.SubprocessError, OSError, ValueError, IndexError) as exc:
         raise OSError(f"cannot confirm free space at {HOME}: {exc}") from exc
     remaining = available - required
-    threshold = max(minimum_free_bytes, required + RESERVE_BYTES)
+    reserve = M2_RESERVE_BYTES if m2 else RESERVE_BYTES
+    threshold = max(minimum_free_bytes, M2_MIN_FREE if m2 else 0, required + reserve)
     if available < threshold:
         raise OSError(
             f"{human}checkpoint blocked: available={available}, required={required}, "
-            f"remaining={remaining}, reserve={RESERVE_BYTES}, minimum_free={threshold}, "
+            f"remaining={remaining}, reserve={reserve}, minimum_free={threshold}, "
             f"shortfall={threshold-available} bytes"
         )
     return dict(df_h=human, available_bytes=available, tensor_bytes=tensor_bytes,
-                required_bytes=required, remaining_bytes=remaining, reserve_bytes=RESERVE_BYTES,
+                required_bytes=required, remaining_bytes=remaining, reserve_bytes=reserve,
                 minimum_free_bytes=threshold)
 
 
@@ -145,7 +147,7 @@ def save(run, path, plan, group, writer, *, slot=None, reserved=False):
             with tmp.open("xb") as stream:
                 entries = write_shard(run, plan.config, stream, shard.name)
                 tensor_bytes = stream.tell()
-                if run.cursor in (4, 5):
+                if run.cursor in (4, 5, 6):
                     shard_identity = _file_identity(os.fstat(stream.fileno()))
             os.replace(tmp, shard)
             shard_end = time.monotonic_ns()
@@ -164,7 +166,7 @@ def save(run, path, plan, group, writer, *, slot=None, reserved=False):
                 index_bytes = stream.write(json.dumps(payload).encode())
                 stream.flush()
                 os.fsync(stream.fileno())
-                if slot is not None and slot.step in (4, 5):
+                if slot is not None:
                     index_identity = _file_identity(os.fstat(stream.fileno()))
             os.replace(tmp, path)
             published = time.monotonic_ns()
@@ -175,16 +177,19 @@ def save(run, path, plan, group, writer, *, slot=None, reserved=False):
     end = time.monotonic_ns()
     if outcome[0]:
         raise CheckpointError(outcome[0])
-    if slot is not None and slot.step in (4, 5):
+    ownership = {}
+    if slot is not None:
         slot.files = {"index.json": index_identity}
         slot.files.update({f"step-{run.cursor}-rank-{r}.bin": identity
                            for r, (_, _, identity) in enumerate(records) if identity is not None})
+        if slot.step == 6:
+            ownership = dict(directory_inode=slot.identity.st_ino, written_files=slot.files)
     elapsed = (end - started) / 1e9
     return dict(duration_s=elapsed, bytes=tensor_bytes + index_bytes, tensor_bytes=tensor_bytes,
                 writer_active=active, fields=len(entries), step=run.cursor,
                 start_ns=started, shard_end_ns=shard_end, published_ns=published, end_ns=end,
                 published_unix_ns=published_unix,
-                blocking_s=elapsed, index_bytes=index_bytes,
+                blocking_s=elapsed, index_bytes=index_bytes, **ownership,
                 shard_write_s=(shard_end - started) / 1e9 if active else 0.0)
 
 

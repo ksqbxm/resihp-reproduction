@@ -26,7 +26,7 @@ def test_14b_space_gate(monkeypatch):
     c = TrainConfig(5120, 40, 40, 1024, 1, 1234, 4, 8, 8, 20, ffn=17408, groups=8, kv=128,
                     vocab=152576, dtype="bfloat16")
     assert ckpt_io.checkpoint_size(c) == (206_848_051_200, 206_863_985_664)
-    available = 406_863_985_664
+    available = 266_863_985_664
     calls = []
 
     def df(cmd, **kwargs):
@@ -35,19 +35,19 @@ def test_14b_space_gate(monkeypatch):
         return "Disk report" if cmd[1] == "-h" else f"Avail\n{available}"
 
     monkeypatch.setattr(subprocess, "check_output", df)
-    info = ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.M2_MIN_FREE)
+    info = ckpt_io.check_space(c, m2=True)
     assert info["minimum_free_bytes"] == available
-    assert info["remaining_bytes"] == 200_000_000_000
+    assert info["remaining_bytes"] == info["reserve_bytes"] == 60_000_000_000
     available -= 1
     with pytest.raises(OSError, match="shortfall=1 bytes"):
-        ckpt_io.check_space(c, minimum_free_bytes=ckpt_io.M2_MIN_FREE)
+        ckpt_io.check_space(c, m2=True)
     assert calls == ["-h", "-B1", "-h", "-B1"]
 
 
 @pytest.mark.parametrize("stage,minimum", [
     *((s, 30_000_000_000) for s in ("prepare", "m5", "m1", "native_tp4", "native_tp1", "pack-small", "pack")),
-    ("m2", 406_863_985_664),
-    *((s, 200_000_000_000) for s in ("m3a", "m3b", "m4dp4", "m4dp2", "m4dp1")),
+    ("m2", 266_863_985_664),
+    *((s, 60_000_000_000) for s in ("m3a", "m3b", "m4dp4", "m4dp2", "m4dp1")),
 ])
 def test_stage_disk_thresholds(stage, minimum, monkeypatch, capsys):
     from resihp.component_run import check_disk
@@ -123,10 +123,10 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
     c = _model(workspace)
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("RESIHP_METHOD", "ckpt_restart")
-    def check_rotated(c, minimum_free_bytes):
-        assert minimum_free_bytes == 406_863_985_664
+    def check_rotated(c, m2):
+        assert m2 and ckpt_io.M2_MIN_FREE == 266_863_985_664
         assert not list((workspace / "checkpoints").glob("iter_*"))
-        return dict(minimum_free_bytes=minimum_free_bytes, available_bytes=minimum_free_bytes)
+        return dict(minimum_free_bytes=ckpt_io.M2_MIN_FREE, available_bytes=ckpt_io.M2_MIN_FREE)
 
     monkeypatch.setattr(ckpt_io, "check_space", check_rotated)
     marks = []
@@ -158,6 +158,10 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
     assert [e["iteration"] for e in saved["disk_space"]] == [4, 5, 6]
     assert [e["step"] for e in saved["checkpoint_save"]] == [4, 5, 6]
     assert [e["step"] for e in saved["checkpoint_cleanup"]] == [4, 5]
+    final = saved["checkpoint_save"][-1]
+    folder = workspace / "checkpoints/iter_0000006"
+    assert final["directory_inode"] == folder.stat().st_ino
+    assert final["written_files"] == {p.name: [p.stat().st_ino, p.stat().st_size] for p in folder.iterdir()}
     meta = dict(saves=[dict(ranks=saved["checkpoint_save"][-1:])], steps=saved["commit"])
     path = workspace / "checkpoints/iter_0000006/index.json"
     with pytest.raises(ValueError, match="invalid M2"):

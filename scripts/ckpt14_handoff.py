@@ -10,7 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from resihp.component_contract import GENERATOR, SCALES, STAGES
 from resihp.native_components import NATIVE
-from resihp.component_run import RUNS, check_disk, check_routes, measurement, run, verify_checkout
+from resihp.component_run import RUNS, check_disk, check_routes, check_source_commit, measurement, run, verify_checkout
 from resihp.eval import compare, read
 from resihp.sample_cache import file_hash
 
@@ -28,13 +28,26 @@ def main(stage, world_size=256):
         raise SystemExit("expected one experiment root directly under e2e_runs")
     verify_checkout(sha)
     if stage != "m5":
-        check_routes(read(measurement(root, "m5")), sha, world_size)
+        baseline = check_routes(read(measurement(root, "m5")), sha, world_size)
+        if stage in (*NATIVE, "m1"):
+            check_source_commit(stage, baseline, sha)
+    if stage in ("pack", "cleanup-ckpt"):
+        check_source_commit("m2", sha, read(measurement(root, "m2"))["commit"])
+    if stage == "cleanup-ckpt":
+        from resihp.component_cleanup import cleanup
+        return cleanup(root, sha, world_size)
     if stage in ("pack-small", "pack"):
+        from resihp.component_results import print_cv
         from scripts.validate_ckpt_components import archive_dir, verify
 
         check_disk(stage)
         proof = verify(root, publish=True, small=stage == "pack-small")
         output = archive_dir(root, proof)
+        packet = read(output / "ckpt_components.json")
+        for trial in [*packet["native_references"].values(), packet.get("baseline"),
+                      *packet.get("scaled_training", {}).values()]:
+            if trial:
+                print_cv(trial)
         print(json.dumps(proof), flush=True)
         subprocess.run(["sha256sum", "-c", "ckpt_components.tar.gz.sha256"],
                        check=True, cwd=output, stdin=subprocess.DEVNULL)
@@ -53,7 +66,7 @@ def main(stage, world_size=256):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["m5", *NATIVE, *STAGES, "m4", "pack-small", "pack"])
+    parser.add_argument("stage", choices=["m5", *NATIVE, *STAGES, "m4", "pack-small", "pack", "cleanup-ckpt"])
     parser.add_argument("--world-size", type=int, choices=SCALES, default=256)
     args = parser.parse_args()
     main(args.stage, args.world_size)

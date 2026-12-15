@@ -6,7 +6,7 @@ import re
 from statistics import mean, median, pstdev
 
 from . import component_contract as cc
-from .ckpt_io import M2_CHECKPOINT_BYTES, M2_MIN_FREE, RESERVE_BYTES
+from .ckpt_io import M2_CHECKPOINT_BYTES, M2_MIN_FREE, M2_RESERVE_BYTES
 from .ckpt_measurements import io_summary
 from .component_clock import PHASES
 from .component_layout import layout_fields
@@ -149,7 +149,8 @@ def saves(raw):
         require(space["available_bytes"] >= M2_MIN_FREE and space["df_h"]
                 and space["required_bytes"] == M2_CHECKPOINT_BYTES
                 and space["available_bytes"] - space["required_bytes"] == space["remaining_bytes"]
-                and space["remaining_bytes"] >= RESERVE_BYTES, "disk reserve violated")
+                and space["minimum_free_bytes"] == M2_MIN_FREE and space["reserve_bytes"] == M2_RESERVE_BYTES
+                and space["remaining_bytes"] >= M2_RESERVE_BYTES, "disk reserve violated")
         group = [e for e in store["saves"] if e["step"] == step]
         report = io_details(group, attempt, attempt["nodes"], step, raw["contract"], saving=True)
         compare("step blocking times", [w["save_s"] for w in raw["steps"][step-1]["workers"]],
@@ -286,20 +287,32 @@ def audit(raw):
     elif stage == "m2":
         summary.update(saves=saves_measured)
     else:
-        windows = {f"all_{end}": window(steps, gbs), "steady": window(steps[3:], gbs)}
+        windows = {f"all_{end}": window(steps, gbs), "steady": window(steps[3:], gbs),
+                   "from_2": window(steps[1:], gbs)}
+        summary.update(windows=windows, t0_s=windows["steady"]["median_s"])
         if stage == "m1" or native:
-            windows["from_2"] = window(steps[1:], gbs)
             summary["t0_all_20_s"] = windows["all_20"]["median_s"]
             summary.update(batch_sha256=steps[0]["batch_sha256"], step_2_20_s=[s["duration_s"] for s in steps[1:]])
             if "t0" in raw:
                 compare("t0 measurements", t0_fields(summary), raw["t0"])
-        summary.update(windows=windows, t0_s=windows["steady"]["median_s"])
+        elif "windows" in raw:
+            compare("M4 windows", windows, raw["windows"])
     return summary
 
 
 def t0_fields(summary):
     return {k: summary[k] for k in ("stage", "completed_updates", "consumed_samples", "batch_sha256",
                                     "step_2_20_s", "windows", "peak_bytes_by_rank")}
+
+
+def print_cv(summary):
+    if summary["stage"].startswith("m4"):
+        print(f"[{summary['stage']}] steps=2-20 CV=N/A (8 steps total)", flush=True)
+    for name in ("from_2", "steady"):
+        stats = summary["windows"][name]
+        steps, cv = stats["iterations"], stats["cv"]
+        flag = " !!! WARNING CV > 5% !!!" if cv > 0.05 else ""
+        print(f"[{summary['stage']}] steps={steps[0]}-{steps[-1]} CV={cv:.3%}{flag}", flush=True)
 
 
 def export(run):
@@ -313,6 +326,10 @@ def export(run):
     if "step_2_20_s" in summary:
         raw["t0"] = t0_fields(summary)
         print(json.dumps(raw["t0"]), flush=True)
+    elif "windows" in summary:
+        raw["windows"] = summary["windows"]
+    if "windows" in summary:
+        print_cv(summary)
     # Metadata only. Never include model shards or raw launcher logs in a result.
     write(run / "measurements/measurements.json", raw)
 
@@ -343,8 +360,9 @@ def assemble(root, *, small=False):
     from .component_run import check_routes, check_source_commit, measurement
     raw, summaries, sources = {}, {}, {}
     routes = read(measurement(root, "m5"))
-    commit, world = routes["commit"], routes["world_size"]
-    check_routes(routes, commit, world)
+    world = routes["world_size"]
+    commit = routes["commit"] if small else read(measurement(root, "m2"))["commit"]
+    baseline = check_routes(routes, commit, world)
     native = NATIVE if world in (64, 128) else ()
     planned = (*native, "m1") if small else (*native, *cc.stages(world))
     for stage in ("m5", *planned):
@@ -357,7 +375,7 @@ def assemble(root, *, small=False):
                               run=data.get("source_run", "CPU"), commit=data["commit"])
         if stage == "m5":
             continue
-        check_source_commit(stage, commit, data["commit"])
+        check_source_commit(stage, baseline if stage in (*native, "m1") else commit, data["commit"])
         compare("initial world", world, data["contract"]["world_size"])
         raw[stage] = data
         summaries[stage] = audit(data)

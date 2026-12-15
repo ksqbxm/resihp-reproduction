@@ -63,8 +63,9 @@ def events_for(c, spec, generation, data, clock):
         start = now + 1
         now += SECOND * (10 if i-initial <= 3 else 4)
         if save:
-            emit(0, "disk_space", iteration=i, df_h="mock", available_bytes=406_863_985_664,
-                 minimum_free_bytes=406_863_985_664, required_bytes=TENSORS+15934464, remaining_bytes=200*SECOND,
+            emit(0, "disk_space", iteration=i, df_h="mock", available_bytes=266_863_985_664,
+                 minimum_free_bytes=266_863_985_664, required_bytes=TENSORS+15934464, remaining_bytes=60*SECOND,
+                 reserve_bytes=60*SECOND,
                  tensor_bytes=TENSORS)
             if i < 6:
                 emit(0, "checkpoint_cleanup", step=i, start_ns=now, end_ns=now+1,
@@ -134,12 +135,15 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
 
     shared = cache(tmp_path/"cache")
     root = tmp_path/"trial"
-    write(component_run.measurement(root, "m5"), dict(stage="m5", commit=SHA, **cc.routes()))
+    baseline = component_run.BASELINE_COMMIT
+    write(component_run.measurement(root, "m5"), dict(stage="m5", commit=baseline, **cc.routes()))
     for stage in cc.STAGES:
-        measured(root, stage, shared, monkeypatch)
+        measured(root, stage, shared, monkeypatch, baseline if stage == "m1" else SHA)
     output = capsys.readouterr().out
     for i in (4, 5, 6):
-        assert f"[m2 step={i}] minimum_free_bytes=406863985664 available_bytes=406863985664" in output
+        assert f"[m2 step={i}] minimum_free_bytes=266863985664 available_bytes=266863985664" in output
+    assert "[m1] steps=2-20 CV=" in output and "!!! WARNING CV > 5% !!!" in output
+    assert "[m4dp1] steps=2-8 CV=" in output and "[m4dp1] steps=4-8 CV=0.000%" in output
     monkeypatch.setattr(cli, "RUNS", tmp_path)
     monkeypatch.setattr(cli, "PIN", file_hash(shared / "cache.json"))
     monkeypatch.setenv("CK14_ROOT", root.name)
@@ -148,12 +152,20 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(cli, "check_disk", lambda stage: calls.append(stage))
     monkeypatch.setattr(cli.subprocess, "run", lambda argv, **kw: calls.append(argv[0]))
+    small = cli.main("pack-small")
+    assert small["commit"] == baseline and small["included"] == ["m5", "m1"]
+    assert "!!! WARNING CV > 5% !!!" in capsys.readouterr().out
+    calls.clear()
     assert cli.main("pack")["status"] == "ok"
     assert calls == ["pack", "sha256sum"]
     assert (root/"ckpt_components.tar.gz.sha256").read_text().split()[0] == file_hash(root/"ckpt_components.tar.gz")
     proof = verify(root)
     assert proof["status"] == "ok" and proof["events"] == 114
     result = read(root/"ckpt_components.json")
+    from resihp.component_cleanup import verified_archive
+    assert verified_archive(root, SHA) == file_hash(root/"ckpt_components.tar.gz")
+    assert result["provenance"]["sources"]["m1"]["commit"] == baseline
+    assert result["provenance"]["commit"] == SHA
     assert result["schema_version"] == 2
     base = result["baseline"]
     assert base["consumed_samples"] == 20480 and base["steps"][0]["loss"] == 1.
@@ -171,6 +183,7 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
         assert scaled["new_samples"] == scaled["consumed_samples"] == 8192
         assert scaled["attempts"][0]["microbatches"] == 1024//dp
         assert scaled["windows"]["all_8"]["n"] == 8
+        assert scaled["windows"]["from_2"]["iterations"] == list(range(2, 9))
         assert scaled["windows"]["steady"]["iterations"] == list(range(4, 9))
         assert scaled["windows"]["steady"]["cv"] == 0
         assert "all_20" not in scaled["windows"]
