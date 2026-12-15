@@ -1,5 +1,6 @@
 """Recompute measured costs on CPU. No projections, cache reads or device imports."""
 
+import json
 import math
 import re
 from statistics import mean, median, pstdev
@@ -10,6 +11,7 @@ from .ckpt_measurements import io_summary
 from .component_clock import PHASES
 from .component_layout import layout_fields
 from .eval import compare, digest, read, write
+from .native_components import NATIVE, native_contract
 from .sample_cache import committed_batch, file_hash, verify_source_batches
 
 
@@ -28,6 +30,7 @@ def window(steps, gbs):
 def verified_steps(raw, initial, size, tokens):
     """Require all physical work, but count each batch and each final TP contribution once."""
     stage = raw["stage"]
+    native = stage in NATIVE
     contract, evidence = raw["contract"], raw["evidence"]
     gbs, tp, decay = contract["gbs"], contract["tp"], contract["lr_decay_iters"]
     lr, minimum = contract["optimizer"]["lr"], contract["optimizer"]["min_lr"]
@@ -35,7 +38,7 @@ def verified_steps(raw, initial, size, tokens):
     per_dp = gbs // (size // width)
     cycle, batches = evidence["sample_cycle_size"], evidence["batch_sha256"]
     require(cycle == cc.SAMPLE_COUNT == len(batches) * cc.EXPORT_GBS, "wrong source batch count")
-    compare("committed steps", list(range(initial + 1, cc.STAGES[stage][1] + 1)),
+    compare("committed steps", list(range(initial + 1, contract["stage_end_steps"][stage] + 1)),
             [s["iteration"] for s in raw["steps"]])
     result, last = [], {}
     for step in raw["steps"]:
@@ -51,32 +54,44 @@ def verified_steps(raw, initial, size, tokens):
             compare("first eight sample anchors", raw["evidence"]["sample_anchors"],
                     {str(k): h for k, _, h in rows[:8]})
         expected_lr = minimum + (lr - minimum) / 2 * (1 + math.cos(math.pi * min(i - 1, decay) / decay))
+        next_lr = minimum + (lr - minimum) / 2 * (1 + math.cos(math.pi * min(i, decay) / decay))
         saving = stage == "m2" and i >= 4
         for w in workers:
             r = w["rank"]
             start = gbs * (i - 1) + (r // width) * per_dp
             ids = [j % cycle for j in range(start, start + per_dp)] if r % width == 0 else []
             compare("input TP leader rows", ids, [s[0] for s in w["samples"]])
-            require(w["consumed_samples"] == gbs*i and w["effective_tokens"] == tokens
+            require(w["consumed_samples"] == gbs*i and (native or w["effective_tokens"] == tokens)
                     and w["optimizer_step"] == i and math.isclose(w["lr"], expected_lr, rel_tol=1e-10),
                     f"wrong sample count, optimizer step or LR at {i} rank {r}")
             require(last.get(r, 0) < w["start_ns"] < w["end_ns"] and w["peak_bytes"] > 0
-                    and 0 < w["compute_only_s"] <= (w["end_ns"] - w["start_ns"])/1e9,
+                    and w["commit_wall_ns"] > 0,
                     f"invalid timing or peak at {i} rank {r}")
-            require(w["checkpoint_saved"] is saving and (w["save_s"] > 0 if saving else w["save_s"] == 0),
-                    "unexpected save")
+            if native:
+                require(w["active_gpus"] == size and math.isclose(w["learning_rate"], next_lr, rel_tol=1e-9),
+                        "native active ranks or post-commit LR mismatch")
+            else:
+                require(0 < w["compute_only_s"] <= (w["end_ns"] - w["start_ns"])/1e9
+                        and w["checkpoint_saved"] is saving and (w["save_s"] > 0 if saving else w["save_s"] == 0),
+                        "unexpected compute or save time")
             if r % width >= width - tp:
                 require(w["loss"] is not None and math.isfinite(w["loss"]), "missing final-stage loss")
             else:
                 require(w["loss"] is None, "unexpected loss before final stage")
         head = workers[0]
-        begin = last.get(0, head["start_ns"])
+        begin = last.get(0, head["interval_start_ns"] if native else head["start_ns"])
+        if native:
+            compare("native commit interval", begin, head["interval_start_ns"])
         elapsed = (head["end_ns"] - begin) / 1e9
+        checksum = digest(rows)
+        losses = [w["loss"] for w in workers[width-tp::width]]
         result.append(dict(iteration=i, start_ns=head["start_ns"], end_ns=head["end_ns"],
                            interval_start_ns=begin, duration_s=elapsed, samples_per_s=gbs/elapsed,
                            train_step_s=(head["end_ns"] - head["start_ns"])/1e9,
-                           lr=head["lr"], consumed_samples=gbs*i, effective_tokens=tokens,
-                           loss=sum(w["loss"] for w in workers[width-tp::width]), samples_sha256=digest(rows),
+                           commit_wall_ns=head["commit_wall_ns"], active_gpus=size,
+                           lr=head["lr"], learning_rate=head["learning_rate"] if native else next_lr,
+                           consumed_samples=gbs*i, effective_tokens=tokens,
+                           loss=losses[0] if native else sum(losses), samples_sha256=checksum, batch_sha256=checksum,
                            peak_bytes_by_rank=[w["peak_bytes"] for w in workers]))
         last = {w["rank"]: w["end_ns"] for w in workers}
     return result
@@ -161,14 +176,13 @@ def saves(raw):
 def restart(raw, steps):
     clock = raw["clock"]
     timeline = clock["stages_ns"]
-    event = cc.routes()
-    fault = event["paths"]["A-11"][0]
-    compare("frozen sequence", event["sha256"]["A-11.json"], raw["sequence_sha256"])
+    fault = cc.first_fault(raw["contract"]["world_size"])
+    compare("frozen fault", fault, {key: raw[key] for key in fault})
+    victim = fault["fault_rank"]
     first = raw["attempts"][0]
-    require(raw["sequence"] == "A-11.json" and raw["offset"] == fault["offset"]
-            and raw["fault_rank"] == clock["fault_rank"] == first["agent"]["rank"] == 34
+    require(clock["fault_rank"] == first["agent"]["rank"] == victim
             and first["agent"]["code"] == clock["exit_code"] == -9
-            and first["nodes"][4] == clock["host"] and clock["clock_id"], "wrong fault or timebase")
+            and first["nodes"][victim//8] == clock["host"] and clock["clock_id"], "wrong fault or timebase")
     compare("victim timebase", clock["clock_id"], first["agent"]["clock_id"])
     for name in PHASES[:3]:
         compare("agent timestamps", first["agent"][name], timeline[name])
@@ -197,7 +211,10 @@ def restart(raw, steps):
                 wall_s=total/1e9, detection_s=spans["detection"]/1e9, cleanup_s=spans["cleanup"]/1e9,
                 restart_init_s=sum(spans[k] for k in names[3:7])/1e9,
                 time_to_first_commit_s=(timeline["commit_7"]-timeline["injected"])/1e9,
-                fault_rank=34, sequence="A-11.json", sequence_sha256=raw["sequence_sha256"],
+                fault_rank=victim, sequence=fault["sequence"], sequence_sha256=raw["sequence_sha256"],
+                restart_mode="original_size" if raw["stage"] == "m3a" else "shrink",
+                recovered_gpus=len(raw["attempts"][1]["physical"]),
+                wasted_steps=0, rolled_back_s=0., interrupted_step=7, interrupted_s=actual, wasted_s=actual,
                 reference_step_s=reference, target_fraction=fault["offset"], actual_fraction=actual/reference,
                 offset_error_s=actual-fault["offset"]*reference, steady=steady, warmup=warmup,
                 same_node_replacement=raw["stage"] == "m3a", checkpoint_path=raw["checkpoint_path"])
@@ -206,11 +223,13 @@ def restart(raw, steps):
 def audit(raw):
     """Validate the portable measurements and derive a stage without the cluster cache."""
     stage = raw["stage"]
-    dp, end = cc.STAGES[stage]
+    world_size = raw["contract"]["world_size"]
+    native = stage in NATIVE
+    dp, end = (world_size//32, 20) if native else cc.stages(world_size)[stage]
     m3 = stage in ("m3a", "m3b")
     require(raw["schema_version"] == 2 and re.fullmatch("[0-9a-f]{40}", raw["commit"])
             and raw["source_run"] and str(raw["jobid"]).isdecimal(), "invalid provenance")
-    compare("frozen contract", cc.contract(), raw["contract"])
+    compare("frozen contract", native_contract(world_size, stage) if native else cc.contract(world_size), raw["contract"])
     contract = raw["contract"]
     gbs, width = contract["gbs"], contract["tp"] * contract["pp"]
     compare("training fingerprint", cc.identity(raw["contract"], raw["evidence"]), raw["config_id"])
@@ -221,7 +240,7 @@ def audit(raw):
     for n, a in enumerate(raw["attempts"]):
         physical = list(range(dp*width))
         if stage == "m3b" and n:
-            physical = [r for r in physical if r//8 != 4][:128]
+            physical = cc.routes(world_size)["paths"][raw["sequence"].removesuffix(".json")][0]["active_ranks"]
         compare("physical placement", physical, a["physical"])
         compare("node placement", [hosts[r//8] for r in physical[::8]], a["nodes"])
         size = len(physical)
@@ -229,7 +248,7 @@ def audit(raw):
         require(set(codes) == set(map(str, range(size))) and all(type(v) is int for v in codes.values()),
                 "incomplete worker exits")
         if m3 and not n:
-            require(codes["34"] == -9 and all(codes.values()), "generation did not fully stop")
+            require(codes[str(raw["fault_rank"])] == -9 and all(codes.values()), "generation did not fully stop")
         else:
             require(not any(codes.values()), "abnormal worker termination")
         endpoint = a["endpoint"]
@@ -237,7 +256,7 @@ def audit(raw):
                 and 0 < endpoint["bootstrap_port"] <= 65535 and 0 <= endpoint["exchange_s"] <= 120,
                 "incomplete TCP bootstrap evidence")
         require(0 < endpoint["port"] <= 65535 and a["runtime"]["hip"]
-                and a["runtime"]["image"] == raw["contract"]["image"] and a["budget_bytes"] > 0,
+                and a["runtime"]["image"] == raw["contract"]["image"] and (native or a["budget_bytes"] > 0),
                 "missing launch evidence")
         compare("initial cursor", 6 if m3 else 0, a["initial_step"])
         if m3:
@@ -250,9 +269,10 @@ def audit(raw):
         elif a["loads"] or a["restored"]:
             raise ValueError("unplanned checkpoint load")
         live_dp = size // width
+        layout = dict(rank_map=contract["rank_map"]) if native else layout_fields(live_dp, gbs)
         attempts.append(dict(nodes=a["nodes"], dp=live_dp, microbatches=gbs//(live_dp * contract["mbs"]),
                              physical_ranks=physical, endpoint=a["endpoint"], runtime=a["runtime"],
-                             memory_budget_bytes=a["budget_bytes"], **layout_fields(live_dp)))
+                             memory_budget_bytes=a.get("budget_bytes"), **layout))
     require(len(tokens) == int(m3), "disagreement on restored tokens")
     initial = 6 if m3 else 0
     steps = verified_steps(raw, initial, size, next(iter(tokens), 0))
@@ -267,11 +287,19 @@ def audit(raw):
         summary.update(saves=saves_measured)
     else:
         windows = {f"all_{end}": window(steps, gbs), "steady": window(steps[3:], gbs)}
-        if stage == "m1":
+        if stage == "m1" or native:
             windows["from_2"] = window(steps[1:], gbs)
             summary["t0_all_20_s"] = windows["all_20"]["median_s"]
+            summary.update(batch_sha256=steps[0]["batch_sha256"], step_2_20_s=[s["duration_s"] for s in steps[1:]])
+            if "t0" in raw:
+                compare("t0 measurements", t0_fields(summary), raw["t0"])
         summary.update(windows=windows, t0_s=windows["steady"]["median_s"])
     return summary
+
+
+def t0_fields(summary):
+    return {k: summary[k] for k in ("stage", "completed_updates", "consumed_samples", "batch_sha256",
+                                    "step_2_20_s", "windows", "peak_bytes_by_rank")}
 
 
 def export(run):
@@ -281,7 +309,10 @@ def export(run):
     for space in raw["storage"]["disk"]:
         print(f"[m2 step={space['iteration']}] minimum_free_bytes={space['minimum_free_bytes']} "
               f"available_bytes={space['available_bytes']}", flush=True)
-    audit(raw)
+    summary = audit(raw)
+    if "step_2_20_s" in summary:
+        raw["t0"] = t0_fields(summary)
+        print(json.dumps(raw["t0"]), flush=True)
     # Metadata only. Never include model shards or raw launcher logs in a result.
     write(run / "measurements/measurements.json", raw)
 
@@ -308,30 +339,55 @@ def attribute_load(summary, m2):
     return dict(writer_nodes=writers, preloaded_nodes=sorted(preloaded))
 
 
-def assemble(root):
+def assemble(root, *, small=False):
     from .component_run import check_routes, check_source_commit, measurement
     raw, summaries, sources = {}, {}, {}
-    for stage in ("m5", *cc.STAGES):
+    routes = read(measurement(root, "m5"))
+    commit, world = routes["commit"], routes["world_size"]
+    check_routes(routes, commit, world)
+    native = NATIVE if world in (64, 128) else ()
+    planned = (*native, "m1") if small else (*native, *cc.stages(world))
+    for stage in ("m5", *planned):
         path = measurement(root, stage)
-        data = read(path)
+        if small and stage != "m5" and not path.is_file():
+            continue
+        data = routes if stage == "m5" else read(path)
         compare("stage", stage, data["stage"])
         sources[stage] = dict(file=path.relative_to(root).as_posix(), sha256=file_hash(path),
                               run=data.get("source_run", "CPU"), commit=data["commit"])
         if stage == "m5":
-            routes = data
             continue
+        check_source_commit(stage, commit, data["commit"])
+        compare("initial world", world, data["contract"]["world_size"])
         raw[stage] = data
         summaries[stage] = audit(data)
-    base, m2 = summaries["m1"], summaries["m2"]
-    commit = raw["m2"]["commit"]
-    config_id = raw["m1"]["config_id"]
-    check_routes(routes, commit)
-    all_samples = {s["iteration"]: s["samples_sha256"] for s in base["steps"]}
+    evidence = next((r["evidence"] for r in raw.values()), None)
+    work = cc.contract(world)
+    config_id = cc.identity(work, evidence) if evidence else None
+    all_samples = {}
     for stage, data in raw.items():
-        check_source_commit(stage, commit, data["commit"])
-        compare("same training identity", config_id, data["config_id"])
+        compare("shared training inputs", evidence, data["evidence"])
+        if stage not in NATIVE:
+            compare("same training identity", config_id, data["config_id"])
         for step in summaries[stage]["steps"]:
-            compare("same global sample order", all_samples[step["iteration"]], step["samples_sha256"])
+            checksum = step["batch_sha256"]
+            compare("same global sample order", all_samples.setdefault(step["iteration"], checksum), checksum)
+    rows = [r for path in routes["paths"].values() for r in path]
+    result = dict(schema_version=2, method="ckpt_restart", runtime="resihp",
+                  provenance=dict(commit=commit, sources=sources, soft_commit=cc.SOFT_COMMIT,
+                                  faults_sha256=routes["sha256"], evidence=evidence),
+                  training_contract=work, training_fingerprint=config_id, shrink_paths=routes["paths"],
+                  native_references={s: dict(summaries[s], contract=raw[s]["contract"],
+                                             config_id=raw[s]["config_id"]) for s in native if s in raw},
+                  validation=dict(status="ok", scope="small" if small else "full", stages=len(sources),
+                                  included=list(sources), events=len(rows),
+                                  mapped=sum(r["status"] != "not_run" for r in rows),
+                                  infeasible=sum(r.get("dp") == 0 for r in rows)))
+    if "m1" in summaries:
+        result["baseline"] = summaries["m1"]
+    if small:
+        return result
+    base, m2 = summaries["m1"], summaries["m2"]
     effects = {}
     for stage in ("m3a", "m3b"):
         s = summaries[stage]
@@ -341,15 +397,10 @@ def assemble(root):
         compare("M2 snapshot", raw["m2"]["source_run"] + "/checkpoints/iter_0000006/index.json",
                 s["checkpoint_path"])
         effects[stage] = attribute_load(s, m2)
-    return dict(schema_version=2, method="ckpt_restart", runtime="resihp",
-                provenance=dict(commit=commit, sources=sources, soft_commit=cc.SOFT_COMMIT,
-                                faults_sha256=routes["sha256"], evidence=raw["m1"]["evidence"]),
-                training_contract=cc.contract(), training_fingerprint=config_id,
-                baseline=base, checkpoint_saves=m2["saves"], checkpoint_training=m2["steps"],
+    return dict(result, checkpoint_saves=m2["saves"], checkpoint_training=m2["steps"],
                 checkpoint_attempt=m2["attempts"][0],
                 restarts={k:summaries[k] for k in ("m3a","m3b")},
                 cache_effects=dict(stages=effects, note="两个变体复用 M2 最近写出的 checkpoint，且故障前已预读。"
                                    "节点页缓存或共享文件系统缓存可能使加载偏快，偏差对 checkpoint 基线有利。"
                                    "有效带宽按累计应用读取字节计，不能代表底层物理流量。"),
-                scaled_training={k:summaries[k] for k in ("m4dp4","m4dp2","m4dp1")},
-                shrink_paths=routes["paths"], validation=dict(status="ok", events=114, stages=8))
+                scaled_training={k:v for k,v in summaries.items() if k.startswith("m4dp")})

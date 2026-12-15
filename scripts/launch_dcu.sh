@@ -190,7 +190,7 @@ if [[ "$PHASE" == login ]]; then
         # The observer has no GPU and survives both generations. Place it
         # beside the old target so kill/poll and receipts use one host clock.
         RESIHP_FAULT_RANK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fault_rank"])' "$RUN_DIR/configs/soft-spec.json")
-        [[ "$RESIHP_FAULT_RANK" == 34 ]] || exit 2
+        [[ "$RESIHP_FAULT_RANK" =~ ^[1-9][0-9]*$ ]] && (( RESIHP_FAULT_RANK < SCALE )) || exit 2
         export RESIHP_FAULT_RANK
         IFS=',' read -ra hosts <<<"$NODELIST"
         # Receive the observer address over Slurm stdout. No NFS poll.

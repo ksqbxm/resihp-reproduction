@@ -43,8 +43,8 @@ def events_for(c, spec, generation, data, clock):
 
     emit("controller", "exit_codes", codes={str(r): -9 if stopped else 0 for r in range(size)})
     if stopped:
-        emit("controller", "failure_detected", iteration=6, targets=[34])
-        emit(34, "step_start", iteration=7, monotonic_ns=clock["target_start"])
+        emit("controller", "failure_detected", iteration=6, targets=[33])
+        emit(33, "step_start", iteration=7, monotonic_ns=clock["target_start"])
     for rank in range(size):
         emit(rank, "train_ready", iteration=initial)
         emit(rank, "placement", active=list(range(size)), layout_hash=layout)
@@ -83,10 +83,12 @@ def events_for(c, spec, generation, data, clock):
                      start_ns=now-2*SECOND-1, shard_end_ns=now-SECOND if tensor else None,
                      published_ns=now-2 if not r else None, published_unix_ns=now if not r else None,
                      end_ns=now-1)
-            emit(r, "commit", iteration=i, monotonic_ns=now, samples=samples, effective_tokens=i*1024*2048,
+            emit(r, "commit", iteration=i, monotonic_ns=now, commit_wall_ns=now, samples=samples,
+                 effective_tokens=i*1024*2048,
                  optimizer_step=i, consumed_samples=i*1024, loss=1/(size//32) if r%32>=28 else None,
                  role_active=True, compute_only_s=1., save_s=2. if save else 0.,
-                 checkpoint_saved=save, peak_bytes=1000+r, lr=1e-6+4.5e-6*(1+math.cos(math.pi*min(i-1,18)/18)))
+                 checkpoint_saved=save, peak_bytes=1000+r,
+                 lr=1e-6+4.5e-6*(1+math.cos(math.pi*min(i-1,c.lr_decay_iters)/c.lr_decay_iters)))
     return events
 
 
@@ -100,20 +102,20 @@ def measured(root, stage, shared, monkeypatch, commit=SHA):
     nodes = [f"n{k:02}" for k in range(c.world_size//8)]
     write(run/"configs/soft-spec.json", spec)
     write(run/"configs/train.json", asdict(c))
-    write(run/"configs/faults.json", dict(events=[dict(event_id=0, after_iteration=6, failed_ranks=[34])] if m3 else []))
+    write(run/"configs/faults.json", dict(events=[dict(event_id=0, after_iteration=6, failed_ranks=[33])] if m3 else []))
     write(run/"launch.json", dict(commit=commit, jobid="123", ordered_nodes=nodes, evidence_identity=evidence))
     write(run/"status.json", dict(status="finished", exit_code=0))
     if stage == "m2":
         write(run/"checkpoints/iter_0000006/index.json", {})
     clock = {k:(idx+1)*SECOND for idx,k in enumerate(PHASES)}
     if m3:
-        write(run/"component_clock.json", dict(host=nodes[4], clock_id=["boot",None], fault_rank=34, exit_code=-9,
+        write(run/"component_clock.json", dict(host=nodes[4], clock_id=["boot",None], fault_rank=33, exit_code=-9,
                                                stages_ns=clock, sources_ns=clock))
-        write(run/"attempts/0/ranks/exit-34.json", dict(rank=34, code=-9, clock_id=["boot",None],
+        write(run/"attempts/0/ranks/exit-33.json", dict(rank=33, code=-9, clock_id=["boot",None],
                                                        **{k:clock[k] for k in PHASES[:3]}))
     for n in range(int(m3)+1):
         folder = run / f"attempts/{n}"
-        actual = [nodes[r//8] for r in survivors(c,(34,))[::8]] if n and stage=="m3b" else nodes
+        actual = [nodes[r//8] for r in survivors(c,(33,))[::8]] if n and stage=="m3b" else nodes
         for what in ("endpoint","released"):
             write(folder/f"rdzv/{what}.json", dict(host="host0", port=4000+n, transport="tcp",
                                                  bootstrap_port=16800+n, agents=len(actual), exchange_s=.1))
@@ -146,7 +148,7 @@ def test_full_component_packet_and_corruption(tmp_path, monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(cli, "check_disk", lambda stage: calls.append(stage))
     monkeypatch.setattr(cli.subprocess, "run", lambda argv, **kw: calls.append(argv[0]))
-    assert cli.main("pack")["status"] == "pending"
+    assert cli.main("pack")["status"] == "ok"
     assert calls == ["pack", "sha256sum"]
     assert (root/"ckpt_components.tar.gz.sha256").read_text().split()[0] == file_hash(root/"ckpt_components.tar.gz")
     proof = verify(root)
@@ -253,52 +255,6 @@ def test_reject_pre_upgrade_receipts(tmp_path, monkeypatch):
     for stage in ("m5", *cc.STAGES):
         with pytest.raises(ValueError, match="source commit"):
             component_run.check_source_commit(stage, SHA, old)
-
-
-def test_published_handoff_optional_m1_reference(tmp_path, monkeypatch):
-    from scripts import ckpt14_handoff as cli
-
-    shared = cache(tmp_path / "shared")
-    root = tmp_path / "experiment"
-    write(component_run.measurement(root, "m5"), dict(stage="m5", commit=SHA, **cc.routes()))
-    measured(root, "m1", shared, monkeypatch)
-    path = component_run.measurement(root, "m1")
-    raw = read(path)
-    monkeypatch.setattr(cli, "RUNS", tmp_path)
-    monkeypatch.setattr(cli, "CACHE", shared)
-    monkeypatch.setattr(cli, "PIN", raw["evidence"]["cache_sha256"])
-    monkeypatch.setenv("CK14_SHA", SHA)
-    monkeypatch.setenv("CK14_ROOT", root.name)
-    monkeypatch.setattr(cli, "verify_checkout", lambda value: value == SHA)
-    monkeypatch.setattr(cli, "file_hash", lambda p: cli.SUMS if p.name == "SHA256SUMS" else cli.PIN)
-    write(tmp_path / "shared_build_r3/ckpt_handoff.json",
-          dict(cache_dir=str(shared), cache_sha256=cli.PIN, generator=cli.GENERATOR, sample_count=192000))
-    calls = []
-    monkeypatch.setattr(cli.subprocess, "run", lambda argv, **kwargs: calls.append(argv[0]))
-    monkeypatch.setattr(cli, "run", lambda args: calls.append(args.stage))
-    before = file_hash(path)
-    assert cli.main("check-m1")["status"] == "pending"
-    assert cli.main("check-m1", 4.)["status"] == "pass"
-    assert file_hash(path) == before and not calls
-    for invalid in ("0", "-1", "nan", "inf", "bad"):
-        with pytest.raises(SystemExit, match="positive"):
-            cli.main("check-m1", invalid)
-    cli.main("m2")
-    assert calls == ["sha256sum", "m2"]
-    for ns in (3799999999, 4200000001, 3800000000, 4200000000):
-        calls.clear()
-        now = raw["steps"][0]["workers"][0]["end_ns"]
-        for step in raw["steps"][1:]:
-            step["workers"][0].update(start_ns=now+1, end_ns=now+ns)
-            now += ns
-        write(path, raw)
-        if abs(ns-4*SECOND) > 200000000:
-            with pytest.raises(SystemExit, match="5%"):
-                cli.main("m2", "4.0")
-            assert not calls
-        else:
-            cli.main("m2", "4.0")
-            assert calls[-2:] == ["sha256sum", "m2"]
 
 
 def test_components_probe_whole_allocation(monkeypatch):

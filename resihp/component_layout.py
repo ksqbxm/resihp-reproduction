@@ -11,8 +11,8 @@ def _sha(value):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _layout(dp):
-    if dp not in (1, 2, 4, 8):
+def _layout(dp, gbs):
+    if dp not in (1, 2, 4, 8) or gbs % dp:
         raise ValueError("unsupported checkpoint DP")
     replicas = []
     for d in range(dp):
@@ -20,21 +20,21 @@ def _layout(dp):
         for p in range(8):
             start = d * 32 + p * 4
             stages.append(dict(layers=[p * 5, p * 5 + 5], tp_size=4, ranks=list(range(start, start + 4))))
-        replicas.append(dict(replica_id=d, num_microbatches=1024 // dp, stages=stages))
+        replicas.append(dict(replica_id=d, num_microbatches=gbs // dp, stages=stages))
     return dict(version=2, replicas=replicas)
 
 
-def layout_fields(dp=8):
+def layout_fields(dp=8, gbs=1024):
     """Index rank_map by logical rank. Each entry is [replica, PP stage, TP index]."""
     ranks = [[r // 32, r % 32 // 4, r % 4] for r in range(dp * 32)]
-    return dict(rank_map=ranks, rank_map_sha256=_sha(ranks), layout_v2_sha256=_sha(_layout(dp)),
+    return dict(rank_map=ranks, rank_map_sha256=_sha(ranks), layout_v2_sha256=_sha(_layout(dp, gbs)),
                 pp_boundaries=dict(in_node=4 * dp, cross_node=3 * dp))
 
 
 def check_plan_layout(plan, physical):
     """Check the actual stages, microbatch routes and node boundaries after a step."""
-    dp = plan.config.dp
-    layout = _layout(dp)
+    dp, gbs = plan.config.dp, plan.config.batch_size
+    layout = _layout(dp, gbs)
     if (len(physical) != 32 * dp or len(plan.stages) != 8 * dp
             or tuple(range(len(physical))) != plan.active_ranks):
         raise ValueError("unexpected checkpoint layout size")
@@ -49,11 +49,11 @@ def check_plan_layout(plan, physical):
                 or dict(layers=list(stage.layer_range), tp_size=stage.tp_degree,
                         ranks=list(stage.tp_members)) != expected):
             raise ValueError(f"stage differs from layout v2 at replica {d}, stage {p}")
-    if len(plan.placements) != 1024 * 8:
+    if len(plan.placements) != gbs * 8:
         raise ValueError("incomplete checkpoint microbatch placements")
     for i, row in enumerate(plan.placements):
         mb, p = divmod(i, 8)
-        d = mb // (1024 // dp)
+        d = mb // (gbs // dp)
         if ((row.micro_batch, row.stage_id, row.replica_id) != (mb, p, d)
                 or row.executor_ranks != plan.stages[d * 8 + p].tp_members):
             raise ValueError(f"invalid microbatch route at batch {mb}, stage {p}")

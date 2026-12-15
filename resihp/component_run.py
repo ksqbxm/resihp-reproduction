@@ -12,6 +12,7 @@ from . import ckpt_io, component_contract
 from .eval import ROOT, check_allocator, check_environment, compare, external, read, write
 from .eval_contract import RUN_ENV
 from .eval_nodes import checkpoint_nodes
+from .native_components import NATIVE, native_inputs, unpack_native
 from .sample_cache import file_hash
 from scripts.run_ckpt_matrix import RUNS, verify_checkout
 
@@ -21,9 +22,9 @@ def check_source_commit(stage, expected, actual):
     compare(f"{stage} source commit", expected, actual)
 
 
-def check_routes(receipt, sha):
+def check_routes(receipt, sha, world_size=256):
     check_source_commit("m5", sha, receipt["commit"])
-    compare("M5 sequence receipt", dict(stage="m5", commit=receipt["commit"], **component_contract.routes()), receipt)
+    compare("M5 sequence receipt", dict(stage="m5", commit=sha, **component_contract.routes(world_size)), receipt)
 
 
 def measurement(root, stage):
@@ -31,8 +32,10 @@ def measurement(root, stage):
 
 
 def check_disk(stage):
-    minimum = {"m5": 410_000_000_000, "m1": 410_000_000_000,
-               "m2": ckpt_io.M2_MIN_FREE}.get(stage, ckpt_io.RESERVE_BYTES)
+    if stage in ("prepare", "m5", "m1", *NATIVE, "pack-small", "pack"):
+        minimum = 30_000_000_000
+    else:
+        minimum = ckpt_io.M2_MIN_FREE if stage == "m2" else ckpt_io.RESERVE_BYTES
     home = ckpt_io.HOME
     subprocess.run(["df", "-h", home], check=True, stdin=subprocess.DEVNULL)
     free = int(subprocess.check_output(["df", "-B1", "--output=avail", home],
@@ -52,7 +55,7 @@ def previous(root, name, sha, config_id):
     return audit(data)
 
 
-def snapshot(root, source, config_id):
+def snapshot(root, source, config_id, gbs):
     # Check only the published index and file lengths, without pre-reading tensor data.
     folder = root / "m2/checkpoints/iter_0000006"
     path = folder / "index.json"
@@ -60,7 +63,7 @@ def snapshot(root, source, config_id):
         raise ValueError("checkpoint path contains a symbolic link")
     meta = read(path)
     last = source["saves"][-1]
-    if (meta["version"] != 4 or meta["step"] != 6 or meta["cursor"] != 6 * component_contract.GBS
+    if (meta["version"] != 4 or meta["step"] != 6 or meta["cursor"] != 6 * gbs
             or meta["config_id"] != config_id or meta["effective_tokens"] != source["steps"][-1]["effective_tokens"]
             or file_hash(path) != last["index_sha256"]
             or path.stat().st_size != last["ranks"][0]["index_bytes"]):
@@ -73,8 +76,11 @@ def snapshot(root, source, config_id):
     return str(path)
 
 
-def inputs(root, stage, cache, expected_cache, sha, *, dry_run=False):
-    c, spec, evidence = component_contract.build(stage, cache, verify_sources=not dry_run)
+def inputs(root, stage, cache, expected_cache, sha, *, world_size=256, dry_run=False):
+    if stage in NATIVE:
+        c, spec, evidence = native_inputs(world_size, stage, cache, verify_sources=not dry_run)
+    else:
+        c, spec, evidence = component_contract.build(stage, cache, world_size=world_size, verify_sources=not dry_run)
     check_environment(spec)
     check_allocator(os.environ)
     compare("trusted shared cache.json SHA-256", expected_cache, evidence["cache_sha256"])
@@ -84,7 +90,7 @@ def inputs(root, stage, cache, expected_cache, sha, *, dry_run=False):
         if not dry_run:
             m1 = previous(root, "m1", sha, c.config_id)
             m2 = previous(root, "m2", sha, c.config_id)
-            spec.update(checkpoint_path=snapshot(root, m2, c.config_id),
+            spec.update(checkpoint_path=snapshot(root, m2, c.config_id, c.batch_size),
                         reference_step_s=m1["windows"]["steady"]["median_s"],
                         sources={s: file_hash(measurement(root, s)) for s in ("m1", "m2")})
     return c, spec, evidence, {"events": faults}
@@ -99,7 +105,7 @@ def validate_inputs(run, train, faults, world):
         raise ValueError("invalid component launch")
     verify_checkout(info["commit"])
     c, spec, evidence, events = inputs(run.parent, stage, Path(info["cache_dir"]),
-                                      info["cache_sha256"], info["commit"])
+                                      info["cache_sha256"], info["commit"], world_size=info["initial_world_size"])
     compare("world", world, c.world_size)
     compare("worker contract", spec, read(run / "configs/soft-spec.json"))
     compare("worker configuration", asdict(c), read(train))
@@ -130,20 +136,24 @@ def run_stage(root, stage, args):
     if not args.dry_run:
         check_disk(stage)
     if stage == "m5":
-        data = component_contract.routes()
+        data = component_contract.routes(args.world_size)
         if not args.dry_run:
             root.mkdir(mode=0o700, parents=True)
             write(measurement(root, stage), dict(stage=stage, commit=sha, **data))
-        print("Verified frozen events:", sum(map(len, data["paths"].values())), flush=True)
+        for name, rows in data["paths"].items():
+            print(name, "DP", [r.get("dp", "not_run") for r in rows], flush=True)
         return
     cache = args.shared_cache_dir.resolve(strict=True)
-    c, spec, evidence, faults = inputs(root, stage, cache, args.cache_sha256, sha, dry_run=args.dry_run)
+    c, spec, evidence, faults = inputs(root, stage, cache, args.cache_sha256, sha,
+                                       world_size=args.world_size, dry_run=args.dry_run)
     if args.dry_run:
         print(stage, "world", c.world_size, "steps", c.iterations, "training identity", c.config_id)
         return
-    check_routes(read(measurement(root, "m5")), sha)
+    check_routes(read(measurement(root, "m5")), sha, args.world_size)
     run = root / stage
     run.mkdir(mode=0o700)
+    if stage in NATIVE:
+        unpack_native(run)
     write(run / "configs/soft-spec.json", spec)
     write(run / "configs/train.json", asdict(c))
     write(run / "configs/faults.json", faults)
@@ -166,7 +176,8 @@ def run_stage(root, stage, args):
            "PYTHONDONTWRITEBYTECODE": "1"}
     for key in ("RESIHP_ATTEMPT", "SOFT_REPO", "RESIHP_VERIFY_CHECKPOINT", "NCCL_DEBUG_SUBSYS"):
         env.pop(key, None)
-    write(run / "launch.json", dict(stage=stage, commit=sha, argv=cmd, ordered_nodes=nodes, jobid=job,
+    write(run / "launch.json", dict(stage=stage, initial_world_size=args.world_size, commit=sha,
+          argv=cmd, ordered_nodes=nodes, jobid=job,
           preflight_argv=probe, evidence_identity=evidence, cache_dir=str(cache), cache_sha256=args.cache_sha256))
     with (run / "launcher.log").open("x", encoding="utf-8") as log:
         with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, env=env, stdout=log,
@@ -200,6 +211,7 @@ def run(args):
             raise ValueError("provide --shared-cache-dir, --cache-sha256 and a running --jobid")
         if root.is_relative_to(args.shared_cache_dir.resolve()) or args.shared_cache_dir.resolve().is_relative_to(root):
             raise ValueError("the shared cache must be independent of the experiment root")
-    stages = ("m4dp4", "m4dp2", "m4dp1") if args.stage == "m4" else (args.stage,)
+    stages = ([s for s in component_contract.stages(args.world_size) if s.startswith("m4dp")]
+              if args.stage == "m4" else (args.stage,))
     for stage in stages:
         run_stage(root, stage, args)

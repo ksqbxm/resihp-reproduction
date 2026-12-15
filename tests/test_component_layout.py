@@ -30,7 +30,7 @@ def test_real_layout(stage, dp):
 
 def test_shrunk_layout_and_bad_routes():
     c = train_config("m3b", Path("."))
-    ranks = survivors(c, (34,))
+    ranks = survivors(c, (33,))
     assert [r // 8 for r in ranks[::8]] == [0, 1, 2, 3, *range(5, 17)]
     plan = fixed_plan(c, len(ranks), 6)
     check_plan_layout(plan, ranks)

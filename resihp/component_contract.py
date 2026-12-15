@@ -1,65 +1,45 @@
 """Frozen 14B training identity and CPU-only paths for checkpoint component trials."""
 
 from dataclasses import asdict, replace
-import hashlib
-import json
 from pathlib import Path
 import re
 
+from .component_faults import SOFT_COMMIT, first_fault, routes
 from .component_layout import layout_fields
 from .config import TrainConfig, _parse_train
-from .eval import COMPONENT_ENV, DATA, IMAGE, ROOT, TOKENIZER, check_environment, compare, digest, effective_model, read
+from .eval import COMPONENT_ENV, DATA, IMAGE, TOKENIZER, check_environment, compare, digest, effective_model, read
 from .eval_inputs import LAYERNORM_EPSILON, shared_inputs
 from .sample_cache import Samples, file_hash, witness
 
 
-SOFT_COMMIT = "75c136c733e0a659442d044837e0457e4e921e1e"
 GENERATOR = "802b46c593d0e05c087e4d5462f6e2a329569555"
-GBS, EXPORT_GBS, SAMPLE_COUNT = 1024, 128, 192000
-FAULTS = ROOT / "contracts/ckpt_components/faults"
-SUMS_SHA256 = "2eed744377899dec917d4099c1db0948f7a21ba6be6bf1b204be5191dd5039fb"
-STAGES = {"m1": (8, 20), "m2": (8, 6), "m3a": (8, 14), "m3b": (8, 14),
-          "m4dp4": (4, 8), "m4dp2": (2, 8), "m4dp1": (1, 8)}
+EXPORT_GBS, SAMPLE_COUNT = 128, 192000
+# Initial world size -> (MTTI seconds, LR decay in committed steps).
+SCALES = {64: (2400, 92), 128: (1200, 164), 256: (600, 308)}
 
 
-def routes():
-    """Keep original physical IDs. The first complete nodes form dense DP replicas."""
-    manifest = (FAULTS / "SHA256SUMS").read_bytes()
-    compare("SOFT frozen manifest", SUMS_SHA256, hashlib.sha256(manifest).hexdigest())
-    hashes, paths = {}, {}
-    for line in manifest.decode().splitlines():
-        expected, name = line.split()
-        raw = (FAULTS / name).read_bytes()
-        compare(name, expected, hashlib.sha256(raw).hexdigest())
-        hashes[name] = expected
-        if name not in ("A-11.json", "A-22.json", "A-33.json", "B-11.json"):
-            continue
-        sequence = json.loads(raw)
-        rows = paths[sequence["sequence_id"]] = []
-        active = list(range(32))
-        damaged = set()
-        for event in sequence["events"]:
-            hit = {rank // 8 for rank in event["failed_ranks"]}
-            idle = hit.isdisjoint(active)
-            repeated = hit <= damaged
-            damaged.update(hit)
-            intact = sorted(set(range(32)) - damaged)
-            dp = max(d for d in range(1, 9) if 4*d <= len(intact) and GBS % d == 0)
-            active = intact[:4*dp]
-            rows.append(dict(event, damaged_nodes=sorted(damaged), intact_nodes=len(intact),
-                             dp=dp, active_gpus=32*dp, active_nodes=active,
-                             idle_hit=idle, repeated_node_hit=repeated))
-    return dict(schema_version=2, soft_commit=SOFT_COMMIT, sha256=hashes, paths=paths,
-                topology=dict(tp=4, pp=8, dp=8, nodes_per_replica=4, gbs=GBS))
+def stages(world_size=256):
+    if world_size not in SCALES:
+        raise ValueError(f"unsupported checkpoint world size {world_size}")
+    dp = world_size // 32
+    return {"m1": (dp, 20), "m2": (dp, 6), "m3a": (dp, 14), "m3b": (dp, 14),
+            **{f"m4dp{d}": (d, 8) for d in (4, 2, 1) if d < dp}}
 
 
-def contract():
+STAGES = stages()
+
+
+def contract(world_size=256):
     """The measured workload, independent of the historical cache export layout."""
+    trials = stages(world_size)
+    dp = world_size // 32
+    gbs = 128 * dp
+    mtti_s, decay = SCALES[world_size]
     return dict(
-        faults_commit=SOFT_COMMIT, model_name="14b", world_size=256,
+        faults_commit=SOFT_COMMIT, model_name="14b", world_size=world_size, mtti_s=mtti_s,
         model=dict(layers=40, hidden=5120, ffn=17408, heads=40, groups=8, kv=128),
-        tp=4, pp=8, dp=8, initial_layer_ranges=[[5*p, 5*p+5] for p in range(8)],
-        **layout_fields(), gbs=GBS, mbs=1, seq_length=2048, dtype="bf16", padded_vocab_size=152576,
+        tp=4, pp=8, dp=dp, initial_layer_ranges=[[5*p, 5*p+5] for p in range(8)],
+        **layout_fields(dp, gbs), gbs=gbs, mbs=1, seq_length=2048, dtype="bf16", padded_vocab_size=152576,
         vocab_policy="explicit", make_vocab_size_divisible_by=256,
         sampling=dict(generator=GENERATOR, export_gbs=EXPORT_GBS, cycle_size=SAMPLE_COUNT,
                       sample_id="(committed_steps * gbs + global_batch_offset) % cycle_size"),
@@ -73,10 +53,10 @@ def contract():
                        init_std=0.02, hidden_dropout=0.1, attention_dropout=0.1),
         use_distributed_optimizer=False, optimizer_impl="torch.optim.AdamW", decoupled_weight_decay=True,
         main_params_dtype="fp32", main_grads_dtype="fp32", exp_avg_dtype="fp32", exp_avg_sq_dtype="fp32",
-        lr_decay_iters=18, lr_after_decay="min_lr", stage_end_steps={k: v[1] for k, v in STAGES.items()},
+        lr_decay_iters=decay, lr_after_decay="min_lr", stage_end_steps={k: v[1] for k, v in trials.items()},
         implementation=dict(runtime="resihp", comparison_runtime="SOFT Megatron",
                             pipeline="fixed 1F1B", loss="gathered logits", gradient_sync="post-backward",
-                            optimizer="torch.optim.AdamW with FP32 masters", lr_horizon="fixed 18 updates",
+                            optimizer="torch.optim.AdamW with FP32 masters", lr_horizon=f"fixed {decay} updates",
                             data="read-only SOFT row cache", recovery="full process restart"),
         overlap_grad_reduce=False, timing_log_level=0, nonuniform_parallel_profile_timers=False,
         TORCH_COMPILE_DISABLE="1", NCCL_DEBUG=COMPONENT_ENV["NCCL_DEBUG"], image=IMAGE,
@@ -99,9 +79,9 @@ def _cache(spec, c, verify_sources):
     batches = exported["batch_sha256"]
     if len(batches) != count // EXPORT_GBS or any(not re.fullmatch("[0-9a-f]{64}", h) for h in batches):
         raise ValueError("invalid published GBS128 batch digests")
-    # The r3 export describes the producer, including its original GBS128.
-    # Do not round a half-full GBS1024 batch down or rewrite signed metadata.
-    origin = dict(spec["contract"], gbs=EXPORT_GBS, dataset_iters=count // EXPORT_GBS)
+    # The signed r3 metadata pins the producer's scale and original scheduler.
+    origin = dict(spec["contract"], world_size=256, gbs=EXPORT_GBS, lr_decay_iters=18,
+                  dataset_iters=count // EXPORT_GBS)
     evidence, effective = shared_inputs(dict(spec, contract=origin), cache, padded_vocab=c.vocab)
     compare("shared architecture", origin["architecture"], exported["reference_contract"]["architecture"])
     for key in ("tokenizer", "data_path", "padded_vocab_size"):
@@ -112,7 +92,7 @@ def _cache(spec, c, verify_sources):
                  weight_decay=0.01, decoupled_weight_decay=True, apply_wd_to_qk_layernorm=False,
                  lr=1e-5, min_lr=1e-6, lr_decay_style="cosine", lr_warmup_iters=0, clip_grad=1.,
                  init_method_std=0.02, reset_position_ids=False, reset_attention_mask=False,
-                 lr_decay_iters=c.lr_decay_iters)
+                 lr_decay_iters=origin["lr_decay_iters"])
     for key, expected in fixed.items():
         compare(key, expected, effective[key])
     args = exported["generator_argv"]
@@ -145,12 +125,13 @@ def _cache(spec, c, verify_sources):
     return evidence
 
 
-def train_config(stage, cache_dir):
+def train_config(stage, cache_dir, world_size=256):
     """Build the exact layout for CPU comparison without opening the sample cache."""
-    if stage not in STAGES:
-        raise ValueError(f"unknown checkpoint stage {stage}")
-    dp, steps = STAGES[stage]
-    work = contract()
+    trials = stages(world_size)
+    if stage not in trials:
+        raise ValueError(f"unknown checkpoint stage {stage} for world size {world_size}")
+    dp, steps = trials[stage]
+    work = contract(world_size)
     model = work["model"]
     return TrainConfig(model["hidden"], model["layers"], model["heads"], work["gbs"], work["mbs"],
                     work["seed"], work["tp"], work["pp"], dp, steps, model_family="qwen3",
@@ -161,10 +142,10 @@ def train_config(stage, cache_dir):
                     sample_cycle_size=SAMPLE_COUNT)
 
 
-def build(stage, cache_dir, verify_sources=True):
+def build(stage, cache_dir, verify_sources=True, world_size=256):
     """Verify exported arrays even offline. Real launches also hash all source files."""
-    c = train_config(stage, cache_dir)
-    work = contract()
+    c = train_config(stage, cache_dir, world_size)
+    work = contract(world_size)
     spec = dict(mode="ckpt_components", method="ckpt_restart", runtime="resihp", stage=stage,
                 world_size=c.world_size, dp=c.dp, model_name="14b", model=dict(work["model"], tp=c.tp, pp=c.pp),
                 train_iters=c.iterations, gbs=c.batch_size, seed=c.seed, recompute=True, contract=work,
@@ -172,10 +153,7 @@ def build(stage, cache_dir, verify_sources=True):
                 _source=dict(commit=SOFT_COMMIT), image=IMAGE, env=dict(COMPONENT_ENV))
     check_environment(spec)
     if stage in ("m3a", "m3b"):
-        frozen = routes()
-        event = frozen["paths"]["A-11"][0]
-        spec.update(fault_rank=event["failed_ranks"][0], offset=event["offset"],
-                    sequence="A-11.json", sequence_sha256=frozen["sha256"]["A-11.json"])
+        spec.update(first_fault(world_size))
     evidence = _cache(spec, c, verify_sources)
     spec["config_id"] = identity(work, evidence)
     c = replace(c, config_id=spec["config_id"])

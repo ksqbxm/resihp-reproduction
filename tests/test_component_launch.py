@@ -19,7 +19,7 @@ from resihp.observe import ControllerClock
 def test_frozen_component_attempts(tmp_path, monkeypatch, stage, size):
     c = TrainConfig(5120, 40, 40, 1024, 1, 1234, 4, 8, 8, 14,
                     model_family="qwen3", ffn=17408, groups=8, kv=128, vocab=152576)
-    loaded = LoadedConfig(c, (FailureEvent(6, 34),))
+    loaded = LoadedConfig(c, (FailureEvent(6, 33),))
     monkeypatch.setenv("RESIHP_METHOD", "ckpt_restart")
     monkeypatch.setenv("RESIHP_COMPONENT_STAGE", stage)
     monkeypatch.setenv("RESIHP_ATTEMPT", "0")
@@ -34,7 +34,7 @@ def test_frozen_component_attempts(tmp_path, monkeypatch, stage, size):
     (previous / "nodelist.txt").write_text("\n".join(nodes))
     codes = {str(r): -9 for r in range(256)}
     codes["35"] = -6
-    events = [dict(event="failure_detected", targets=[34]), dict(event="exit_codes", codes=codes)]
+    events = [dict(event="failure_detected", targets=[33]), dict(event="exit_codes", codes=codes)]
     (previous / "events/rank-controller.jsonl").write_text("\n".join(map(json.dumps, events)))
     monkeypatch.setattr(ckpt_launch, "load_config", lambda *_: loaded)
     expected = nodes if stage == "m3a" else nodes[:4] + nodes[5:17]
@@ -162,7 +162,7 @@ def test_component_clock_launch_step(tmp_path):
     hosts = [f"n{i:02}" for i in range(32)]
     post = hosts[:4] + hosts[5:17]
     (tmp_path / "configs").mkdir()
-    for name, obj in (("soft-spec", dict(mode="ckpt_components", stage="m3b", fault_rank=34)),
+    for name, obj in (("soft-spec", dict(mode="ckpt_components", stage="m3b", fault_rank=33)),
                       ("train", {}), ("faults", {})):
         (tmp_path / f"configs/{name}.json").write_text(json.dumps(obj))
     (tmp_path / "launch.json").write_text(json.dumps(dict(jobid="9", ordered_nodes=hosts)))
@@ -204,7 +204,7 @@ source "$0" "$@" --output-dir "$PWD"
     proc = subprocess.run(command, cwd=tmp_path, env=env, input="not stdin", text=True,
                           capture_output=True, timeout=45)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert (tmp_path / "observer").read_text().strip() == "34"
+    assert (tmp_path / "observer").read_text().strip() == "33"
     assert (tmp_path / "steps").read_text().splitlines() == ["0 256 32 0", "restart", "1 128 16 0"]
     assert (tmp_path / "attempts/1/nodelist.txt").read_text().splitlines() == post
 

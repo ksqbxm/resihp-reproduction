@@ -24,7 +24,9 @@ def attempt(loaded):
         return loaded.train.world_size, loaded.failures
     component = os.environ.get("RESIHP_COMPONENT_STAGE")
     if component in ("m3a", "m3b"):
-        if (len(loaded.failures) != 1 or loaded.failures[0].failed_ranks != (34,)
+        from .component_faults import first_fault
+        expected = first_fault(loaded.train.world_size)["fault_rank"]
+        if (len(loaded.failures) != 1 or loaded.failures[0].failed_ranks != (expected,)
                 or loaded.failures[0].after_iteration != 6):
             raise ValueError("invalid component restart fault")
         index = int(os.environ.get("RESIHP_ATTEMPT", 0))

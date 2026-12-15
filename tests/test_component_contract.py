@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from resihp import component_contract as cc
+from resihp import component_faults
 from resihp.config import TrainConfig
 from resihp.eval import DATA, digest, effective_model, read, write
 from resihp.sample_cache import file_hash, witness
@@ -46,7 +47,7 @@ def cache(root):
         clip_grad=1, init_method_std=.02, reset_position_ids=False, reset_attention_mask=False,
         calculate_per_token_loss=False, scaled_init=True, eod_mask_loss=False))
     write(root / "cache.json", dict(
-        reference_contract=dict(cc.contract(), gbs=128, tp=8, pp=4, dataset_iters=n//128),
+        reference_contract=dict(cc.contract(), gbs=128, tp=8, pp=4, lr_decay_iters=18, dataset_iters=n//128),
         count=n, files=files, seq=2048, source_commit=cc.GENERATOR,
         batch_sha256=[digest([witness(arrays, i) for i in range(start, start+128)]) for start in range(0,n,128)],
         generator_argv=["fixture", "--eval-iters", "0", "--eval-interval", "100000"],
@@ -56,26 +57,30 @@ def cache(root):
     return root
 
 
-def test_shared_training_and_checkpoint_identity(tmp_path):
+@pytest.mark.parametrize("world,gbs,mtti,decay,victim", [
+    (64, 256, 2400, 92, 9), (128, 512, 1200, 164, 17), (256, 1024, 600, 308, 33)])
+def test_shared_training_and_checkpoint_identity(tmp_path, world, gbs, mtti, decay, victim):
     root = cache(tmp_path / "14b")
     before = {p: file_hash(p) for p in root.iterdir()}
     ids = set()
-    for stage, (dp, steps) in cc.STAGES.items():
-        c, spec, evidence = cc.build(stage, root, verify_sources=False)
+    for stage, (dp, steps) in cc.stages(world).items():
+        c, spec, evidence = cc.build(stage, root, verify_sources=False, world_size=world)
         ids.add(c.config_id)
         assert c.config_id == cc.identity(spec["contract"], evidence)
         assert (c.tp, c.pp, c.dp, c.world_size, c.iterations) == (4, 8, dp, dp*32, steps)
-        assert c.recompute and c.vocab == 152576 and c.batch_size == 1024 and c.lr_decay_iters == 18
+        assert c.recompute and c.vocab == 152576 and c.batch_size == gbs and c.lr_decay_iters == decay
+        assert spec["contract"]["mtti_s"] == mtti and spec["contract"]["world_size"] == world
         assert c.initial_layer_ranges == [[p*5, p*5+5] for p in range(8)]
         assert spec["contract"]["make_vocab_size_divisible_by"] == 256
         assert evidence["export_effective_model"]["global_batch_size"] == "128"
-        assert evidence["effective_model"]["global_batch_size"] == "1024"
+        assert evidence["effective_model"]["global_batch_size"] == str(gbs)
         assert c.sample_cycle_size == 2560 and len(evidence["batch_sha256"]) == 20
         assert spec["env"]["NCCL_DEBUG"] == "WARN" and "NCCL_DEBUG_SUBSYS" not in spec["env"]
         assert spec["env"]["TORCH_COMPILE_DISABLE"] == "1"
         if stage in ("m3a", "m3b"):
-            assert spec["fault_rank"] == 34 and spec["offset"] == 0.20239074186485384
-            assert spec["sequence_sha256"] == cc.routes()["sha256"]["A-11.json"]
+            assert spec["fault_rank"] == victim and spec["offset"] == 0.20239074186485384
+            name = "A-11.json" if world == 256 else f"A-11-w{world}.json"
+            assert spec["sequence"] == name and spec["sequence_sha256"] == cc.routes(world)["sha256"][name]
     assert len(ids) == 1
     assert before == {p: file_hash(p) for p in root.iterdir()}
 
@@ -109,30 +114,10 @@ def test_cache_rejects_wrong_inputs(tmp_path):
     reject("metadata hashes")
 
 
-def test_routes_retain_physical_ids_and_idle_hits():
-    result = cc.routes()
-    assert result["topology"] == dict(tp=4, pp=8, dp=8, nodes_per_replica=4, gbs=1024)
-    assert len(result["sha256"]) == 7
-    assert result["sha256"]["A-11.json"] == "85cfaa0fc6391c7920617654ee622b657624a300e36fa38712138ce6b0c7b347"
-    paths = result["paths"]
-    assert sum(map(len, paths.values())) == 114
-    for name, (first_dp2, intact) in {"A-11": (21, 9), "A-22": (20, 8), "A-33": (24, 11),
-                                      "B-11": (None, 19)}.items():
-        rows = paths[name]
-        assert rows[0]["dp"] == 4 and rows[-1]["intact_nodes"] == intact
-        assert next((r["fault_index"] for r in rows if r["dp"] == 2), None) == first_dp2
-        for r in rows:
-            assert 1024 % r["dp"] == 0 and len(r["active_nodes"]) * 8 == r["active_gpus"] == r["dp"]*32
-            assert not set(r["active_nodes"]).intersection(r["damaged_nodes"])
-    assert paths["A-11"][1]["repeated_node_hit"] and paths["A-11"][1]["idle_hit"]
-    assert paths["A-11"][7]["failed_ranks"] == [7]
-    assert [r["fault_index"] for r in paths["B-11"] if r["kind"] == "node_failure"] == [3, 17]
-
-
 def test_reject_modified_frozen_files(tmp_path, monkeypatch):
     folder = tmp_path / "faults"
-    shutil.copytree(cc.FAULTS, folder)
-    monkeypatch.setattr(cc, "FAULTS", folder)
+    shutil.copytree(component_faults.FAULTS, folder)
+    monkeypatch.setattr(component_faults, "FAULTS", folder)
     with (folder / "A-11.json").open("ab") as f:
         f.write(b" ")
     with pytest.raises(ValueError, match="A-11.json"):

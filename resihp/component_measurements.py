@@ -8,6 +8,7 @@ from .config import load_config
 from .eval import compare, read
 from .measurements import events_by_kind
 from .memory import common_device_runtime, qwen_memory_budget
+from .native_components import NATIVE, native_attempt
 from .sample_cache import Samples, file_hash, witness
 
 
@@ -27,6 +28,8 @@ def _attempt(run, spec, config, attempt, physical, hosts, data, issues):
             raise ValueError("missing container cleanup evidence")
     if issues or any(e["generation"] != attempt for group in events.values() for e in group):
         raise ValueError(f"invalid generation or log: {issues}")
+    if spec["stage"] in NATIVE:
+        return native_attempt(events, spec, nodes, endpoint)
     codes = one(events, "exit_codes", attempt)["codes"]
     plan = fixed_plan(config, len(ranks), initial)
     check_plan_layout(plan, physical)
@@ -75,7 +78,7 @@ def _attempt(run, spec, config, attempt, physical, hosts, data, issues):
         i, r = e["iteration"], e["rank"]
         if not e["role_active"] or any(row != witness(data.arrays, row[0]) for row in e["samples"]):
             raise ValueError("inactive worker or sample differs from verified input")
-        worker = {key: e[key] for key in ("rank", "optimizer_step", "lr", "consumed_samples", "effective_tokens",
+        worker = {key: e[key] for key in ("rank", "optimizer_step", "lr", "commit_wall_ns", "consumed_samples", "effective_tokens",
                   "samples", "loss", "peak_bytes", "checkpoint_saved", "save_s", "compute_only_s")}
         worker.update(start_ns=starts.pop((i, r)), end_ns=e["monotonic_ns"])
         steps[i].append(worker)
@@ -92,7 +95,7 @@ def collect(run):
     if status["status"] != "finished" or status["exit_code"] != 0:
         raise ValueError("launcher did not finish successfully")
     config = load_config(run / "configs/train.json", run / "configs/faults.json").train
-    data = Samples(config, verify=True)
+    data = None if spec["stage"] in NATIVE else Samples(config, verify=True)
     hosts = info["ordered_nodes"]
     mappings = [list(range(config.world_size))]
     if spec["stage"] in ("m3a", "m3b"):

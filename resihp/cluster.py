@@ -152,17 +152,18 @@ def agent(
             if os.environ.get("RESIHP_RUN_DIR"):
                 cache_env = {"TRITON_CACHE_DIR": f"/tmp/resihp-rank-{rank}/triton",
                              "TORCHINDUCTOR_CACHE_DIR": f"/tmp/resihp-rank-{rank}/inductor"}
+            worker = ["resihp.train", "--config", str(config_path), "--failures", str(failures_path)]
+            if (os.environ.get("RESIHP_METHOD") == "ckpt_restart"
+                    and os.environ.get("RESIHP_COMPONENT_STAGE") in ("native_tp4", "native_tp1")):
+                # env:// must connect to the live controller store, including on rank 0.
+                worker = ["resihp.native_reference"]
+                # DataLoader worker sockets need a short node-local path, not the NFS attempt path.
+                cache_env.update(TMPDIR="/tmp", MASTER_ADDR=host, MASTER_PORT=str(port), LOCAL_WORLD_SIZE=str(len(ranks)),
+                                 TORCHELASTIC_USE_AGENT_STORE="True", TORCHELASTIC_RESTART_COUNT="0",
+                                 CK14_NATIVE_DIR=str(config_path.parent.parent / "native_src"))
             with (log_dir / f"rank_{rank}.out").open("w", encoding="utf-8") as stream:
                 children[rank] = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-m",
-                        "resihp.train",
-                        "--config",
-                        str(config_path),
-                        "--failures",
-                        str(failures_path),
-                    ],
+                    [sys.executable, "-m", *worker],
                     env={
                         **os.environ,
                         **cache_env,

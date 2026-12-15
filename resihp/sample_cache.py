@@ -46,13 +46,14 @@ def committed_batch(rows, step, gbs, seq, cycle_size=None):
 
 
 def verify_source_batches(rows, step, hashes):
-    """Check a committed 1024-row batch against eight original 128-row digests."""
+    """Check the committed batch against the signed 128-row cache blocks."""
     from .eval import digest
 
-    if len(rows) != 1024 or not hashes:
+    if len(rows) not in (256, 512, 1024) or not hashes:
         raise ValueError("missing 14B sample witnesses or source batch hashes")
-    for j in range(8):
-        source = (8 * (step - 1) + j) % len(hashes)
+    blocks = len(rows) // 128
+    for j in range(blocks):
+        source = (blocks * (step - 1) + j) % len(hashes)
         if digest(rows[j * 128:(j + 1) * 128]) != hashes[source]:
             raise ValueError(f"source batch hash mismatch at step {step}, block {source}")
 

@@ -45,8 +45,9 @@ def test_14b_space_gate(monkeypatch):
 
 
 @pytest.mark.parametrize("stage,minimum", [
-    ("m5", 410_000_000_000), ("m1", 410_000_000_000), ("m2", 406_863_985_664),
-    *((s, 200_000_000_000) for s in ("m3a", "m3b", "m4dp4", "m4dp2", "m4dp1", "pack")),
+    *((s, 30_000_000_000) for s in ("prepare", "m5", "m1", "native_tp4", "native_tp1", "pack-small", "pack")),
+    ("m2", 406_863_985_664),
+    *((s, 200_000_000_000) for s in ("m3a", "m3b", "m4dp4", "m4dp2", "m4dp1")),
 ])
 def test_stage_disk_thresholds(stage, minimum, monkeypatch, capsys):
     from resihp.component_run import check_disk
@@ -82,10 +83,10 @@ def test_m2_published_snapshot_cursor(tmp_path, cursor):
         ranks.append(dict(rank=rank, writer_active=True, tensor_bytes=4, index_bytes=index.stat().st_size))
     source = dict(saves=[dict(index_sha256=file_hash(index), ranks=ranks)], steps=[dict(effective_tokens=123)])
     if cursor == 6144:
-        assert snapshot(tmp_path, source, "v2") == str(index)
+        assert snapshot(tmp_path, source, "v2", 1024) == str(index)
     else:
         with pytest.raises(ValueError, match="invalid M2"):
-            snapshot(tmp_path, source, "v2")
+            snapshot(tmp_path, source, "v2", 1024)
 
 
 def _model(root, dp=1):
@@ -146,7 +147,7 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
                                                     stage=stage, env={}, **spec))
         monkeypatch.setenv("RESIHP_RUN_DIR", str(run))
         monkeypatch.setenv("RESIHP_ATTEMPT", str(attempt))
-        loaded = SimpleNamespace(train=replace(c, iterations=count), failures=[FailureEvent(6, 34)] if spec else [])
+        loaded = SimpleNamespace(train=replace(c, iterations=count), failures=[FailureEvent(6, 33)] if spec else [])
         qwen_worker.train(loaded, None, torch.device("cpu"))
         issues = []
         events = events_by_kind(run, [], issues, attempt)
@@ -160,7 +161,7 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
     meta = dict(saves=[dict(ranks=saved["checkpoint_save"][-1:])], steps=saved["commit"])
     path = workspace / "checkpoints/iter_0000006/index.json"
     with pytest.raises(ValueError, match="invalid M2"):
-        snapshot(workspace.parent, meta, c.config_id)  # toy cursor 6, production cursor 6144
+        snapshot(workspace.parent, meta, c.config_id, 1024)  # toy cursor 6, production cursor 6144
     resumed = launch("m3b", 1, 14, checkpoint_path=str(path))
     assert [e["optimizer_step"] for e in resumed["commit"]] == list(range(7, 15))
     assert resumed["commit"][0]["samples"][0][0] == 6
@@ -171,12 +172,13 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
 
 def test_three_saves_and_lr_floor(group, workspace):
     plan = fixed_plan(_model(workspace), 1, 0)
+    decay = plan.config.lr_decay_iters
     run = _run(plan, group)
     for step in range(1, 21):
         run.step()
         assert commit_progress(run, plan, group) == step
         actual = run.runtime.optimizer.adam.param_groups[0]["lr"]
-        expected = 1e-6 + 4.5e-6 * (1 + math.cos(math.pi * min(18, step - 1) / 18))
+        expected = 1e-6 + 4.5e-6 * (1 + math.cos(math.pi * min(decay, step - 1) / decay))
         assert actual == pytest.approx(expected, rel=1e-12, abs=1e-18)
         if step in (4, 5, 6):
             slot = ckpt_io.reserve_slot(workspace, step)

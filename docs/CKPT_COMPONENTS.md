@@ -1,12 +1,12 @@
-# ckpt_restart 14B 分量测量 · TP4 × PP8 × DP8
+# ckpt_restart 14B 分量测量 · TP4 × PP8 × DP2/4/8
 
-只测各分量。不运行故障链，不做投影。每个副本 32 卡，8 段各 5 层，GBS1024、mbs 1、seq 2048、bf16，词表显式锁定 152576。每个 block 全重算，关闭梯度重叠、性能计时器与 torch.compile。使用 [v2 验收口径](CKPT_COMPONENTS_SCHEMA.md)。原 TP8×PP4 的输出一律不混入。
+只测各分量。不运行故障链，不做投影。每个副本 32 卡，8 段各 5 层，每个初始副本 128 个微批、mbs 1、seq 2048、bf16，词表显式锁定 152576。每个 block 全重算，关闭梯度重叠、性能计时器与 torch.compile。使用 [v2 验收口径](CKPT_COMPONENTS_SCHEMA.md)。原 TP8×PP4 的输出一律不混入。
 
 ## ① 代码与输入
 
 在 zz-login02 按随版本交付的命令创建独立目录。使用完整历史，优先从 origin 获取 codex/ckpt-restart-v1，仅在获取失败时回退到同一提交的离线 bundle。回退前验证 bundle SHA-256 和 Git 完整性。两种来源都要运行 `python3 -B scripts/verify_ckpt_source.py --commit <SHA40> --sha256 <SOURCE_SHA256>`，检查 HEAD、跟踪引用、工作树、动态端口修复祖先和源码。Git 获取成功但校验失败时停下。
 
-源码摘要按 Git 的 ls-tree -rz 顺序累积各文件的模式、空格、原始相对路径、NUL 和 blob 的 32 字节 SHA-256，再计算整体 SHA-256。发布后提供实际摘要，Windows 的换行转换不影响结果。若 ResiHP 恢复分支超出 0c9dd09ef8b1bfd4a037c106431e47a7fff1bc2f，先核对共用底座改动。
+源码摘要按 Git 的 ls-tree -rz 顺序累积各文件的模式、空格、原始相对路径、NUL 和 blob 的 32 字节 SHA-256，再计算整体 SHA-256。发布后提供实际摘要，Windows 的换行转换不影响结果。
 
 交付命令会导出 CK14_SHA 为完整提交，CK14_ROOT 为 /public/home/qianyj1/harry/lxh/e2e_runs 下全新目录名，CK14_JOB 为已授权的 RUNNING 数字作业号。M5 自动建根目录，不要预建或复用。训练时每项用 check_idle.py 复测，独立试验间留 15 秒，M3 重启内部不额外等待。
 
@@ -17,39 +17,27 @@
 | cache.json | 5c28ae97ac8bf63256b82b6b42c1e42cea077f61414d31083e8b523b01e9a064 |
 | SHA256SUMS | 58edbe72621edfe326393524939bdda1e2e88db2e330dc6749f0844694822a13 |
 
-每项先显示 df，并打印 minimum_free_bytes（门槛）和 available_bytes（实际空闲）。①–③ 维持 410,000,000,000 字节。④ M2 启动及第 4、5、6 步写入前各需 406,863,985,664 字节，包含一份快照预算和 200,000,000,000 字节预留。前两份在本次保存完成并核实归属后即移除，下一次写入前重新检查。M2 结束时回显三次写前实测。⑤–⑧ 的 M3a、M3b、M4 各分项及打包只需 200,000,000,000 字节。等于门槛即可通过，低于门槛时停止。不得删除 iter_0000002、measurements 或其他运行目录。
+每项先显示 df，并打印 minimum_free_bytes（门槛）和 available_bytes（实际空闲）。①、②、原生参考、③、pack-small 和 pack 都要求 30,000,000,000 字节。④ M2 启动及第 4、5、6 步写前都要求 406,863,985,664 字节。⑤–⑦ M3a、M3b、M4 各分项保留 200,000,000,000 字节。低于门槛即停。前两次保存后仅移除本次已核实归属的快照。不得删除 iter_0000002、measurements 或其他运行目录。
 
 ## ②–⑧ 逐项执行
 
-| 顺序 | 分配与实际训练 | 估计分钟 | 输出相对实验根 |
-|---|---|---:|---|
-| ② M5 | 登录节点 CPU | 1 | m5 |
-| ③ M1 | 32 节点，20 步 | 7–15 | m1 |
-| ④ M2 | 32 节点，6 步 | 10–20 | m2 |
-| ⑤ M3a | 32→32 节点，恢复 8 步 | 10–25 | m3a |
-| ⑥ M3b | 32→16 节点，恢复 8 步 | 12–30 | m3b |
-| ⑦ M4 | 至少 16 节点，依次用 16、8、4 节点，各 8 步 | 30–50 | m4dp4、m4dp2、m4dp1 |
-| ⑧ 打包 | 登录节点 CPU | 1–3 | 实验根 |
+| --world-size | 节点 | DP | GBS | MTTI 秒 | LR 衰减步数 | M3b 恢复卡数 | M4 各档 DP |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 64 | 8 | 2 | 256 | 2400 | 92 | 32 | 1 |
+| 128 | 16 | 4 | 512 | 1200 | 164 | 64 | 2、1 |
+| 256 | 32 | 8 | 1024 | 600 | 308 | 128 | 4、2、1 |
 
-估计未含排队、验签、并发存储争用。按顺序逐条执行，上一条出错时先停下。各运行目录仅新建一次。
+使用 `python3 -uB scripts/ckpt14_handoff.py m5 --world-size 64 < /dev/null` 这一格式指定阶段和初始卡数。每个规模设置不同的 CK14_ROOT，M4 也传初始规模。M5 在 CPU 上回放对应的 SOFT v2 序列。正式命令和估时见交付运行单。
 
-```bash
-df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m5 < /dev/null
-df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m1 < /dev/null
-df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m2 < /dev/null
-df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m3a < /dev/null
-df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m3b < /dev/null
-df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py m4 < /dev/null
-df -h /public/home/qianyj1 && python3 -uB scripts/ckpt14_handoff.py pack < /dev/null
-```
-
-M1 没有新 SOFT 参考时报告 REFERENCE_PENDING，可继续运行。拿到同一合同的第 2–20 步中位数后，设置 CK14_SOFT_T0_S 让后续阶段都检查，或单独调用 `check-m1 --soft-t0-s` 加秒数。只读复核已完成的 M1，不需要训练或加载大数组。相对差值绝对值大于 5% 时停下报告。显存仅报告。没有独立的反向结束和 AdamW 开始时间戳，不估算梯度同步暴露时间。
-
-M2 第 4、5、6 步各同步保存，前两份只在核实本次创建的文件和目录身份后轮换。两个 M3 变体都使用第 6 步快照并预读。刚写入及节点缓存可能使加载偏快，偏差有利于 ckpt。第 7 步 A-11 首事件仅杀物理 rank 34。M3a 用原节点模拟换机，M3b 排除物理节点 4。M4 可分别用 m4dp4、m4dp2、m4dp1 独立执行，已完成的分项不覆盖。
+1. ② 先为三档运行 m5。原生参考仅在 64 和 128 卡依次执行 native_tp4、native_tp1。每项 20 步，不保存。CK14_NATIVE_ARCHIVE 指向单独交付的 megatron-dcu-5358fc6.tar.gz，SHA-256 为 b0caa3734ff43625ed73facc75ff4185724639031f92c87f660c8eec25b41c5e。入口先验签再解包到本次独立目录。
+2. ③ 各规模 m1 无故障 20 步，结果交由用户离线比较。pack-small 随时汇总已完成的 M5、原生参考和 M1，写入 small- 加阶段列表的独立子目录。可在 M2 尚未运行时回传。
+3. 空间足够后依次完成各规模的 ④ m2、⑤ m3a、⑥ m3b、⑦ m4。M2 第 4、5、6 步同步保存，最后一份留存。两个 M3 都预读同规模第 6 步快照，在第 7 步按 A-11 首事件杀物理 rank 9、17 或 33。近期写入和节点缓存可能使加载偏快，偏差有利于 ckpt。
+4. M3a 测原规模重启，原节点模拟备用节点，规模保持 64、128、256 卡，用于后续可持续训练的拼接。M3b 测缩容重启，取完整健康节点恢复至 32、64、128 卡。M5 出现 DP=0 时记录无法继续。M4 每档 8 步统计第 4–8 步。可用 m4dp4、m4dp2、m4dp1 单独运行本规模尚未开始的缩容档。
+5. ⑧ 各规模 pack 汇总全部测量。两类包只收 JSON 证据，不读写 checkpoint 文件。
 
 所有节点需要能解析首节点并连接 TCP 端口，观察 step 需要 Slurm --overlap --gres=none 和登录节点到目标节点 eno1 的 TCP 连接。运行期间勿提前查询未来的索引、分片或完成标记。出错时保留现场，只停自己的子进程或 step，不取消共享作业。回传阶段、作业号、step、df 输出、launcher.log、controller.log 和有关 rank 的短片段。
 
-⑧ 从原始分项重建、复核并校验压缩包。回传 ckpt_components.tar.gz 和 ckpt_components.tar.gz.sha256，内含 ckpt_components.json、validation.json 及八份 measurements/measurements.json。接收端用同版本 `scripts/validate_ckpt_components.py --output-root` 加解压目录复核，不依赖训练缓存或设备。
+⑧ 从原始分项重建、复核并校验压缩包。回传 ckpt_components.tar.gz 和 ckpt_components.tar.gz.sha256，内含 ckpt_components.json、validation.json 及各阶段的 measurements/measurements.json。接收端用同版本 `scripts/validate_ckpt_components.py --output-root` 加解压目录复核，不依赖训练缓存或设备。
 
 ## 附录 · 独立的 8B C1 量级对照
 

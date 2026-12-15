@@ -246,7 +246,7 @@ def train(loaded, path, device):
                 iteration=step,
                 compute_only_s=compute_only_s,
                 checkpoint_saved=checkpoint_saved,
-                **(dict(lr=run.runtime.optimizer.adam.param_groups[0]["lr"],
+                **(dict(commit_wall_ns=time.time_ns(), lr=run.runtime.optimizer.adam.param_groups[0]["lr"],
                         optimizer_step=run.runtime.optimizer.completed) if components else {}),
                 save_s=save_s,
                 role_active=run is not None,
