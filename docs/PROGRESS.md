@@ -2260,16 +2260,37 @@ TP 取原组健康卡数以内最大的 2 的幂，备用卡只能在原组启�
 ### 运行单
 
 在 zz-login02 使用本次交付的独立干净 checkout。登录端使用 Python 3.10+，每项均在 tmux 中运行。
-新提交使用独立输出根目录。冒烟必须重跑，目标仍为 rank 7、10，但正式偏移由 0.25、0.6 改为
-0.010934867946951088、0.5095994253516087，首个故障前缀从 32 个微批变为 1 个。
+新提交使用独立输出根目录。先跑跨作业冒烟，强制两个作业各出一个节点。正式偏移为
+0.010934867946951088、0.5095994253516087，故障目标仍为 rank 7、10。
 各阶段沿用冒烟命令中的完整 `--expected-commit` 和同一 `--output-root`，按下表选择规模及序列。
-指定 `--jobid` 或按提示输入本人已有的 RUNNING 分配。脚本检查 `df -h /public/home/qianyj1` 和 30 GB 门槛，
-核验共享缓存和所有载荷，实跑 check_idle.py，预建共写目录，仅在指定分配上启动 step。
+指定 `--jobids J1,J2,J3`（按优先级填写实际数字），或用 `--jobid J1` 指定单个作业。省略时手动输入，
+不扫描账号，也不自动使用外层作业。脚本检查 `df -h /public/home/qianyj1` 和 30 GB 门槛，
+核验共享缓存和所有载荷，预建共写目录，仅在指定分配上启动 step。
 srun 标准输入为 /dev/null，端口经 TCP 交换，不依靠 NFS 文件会合。
+
+在 zz-login02 上将下例中的 FULL_SHA、OUT 和 J1,J2 替换为完整提交号、独立输出路径及两个实际作业号。
+从已检出的仓库根目录执行。后续每阶段换一个 tmux 会话名，去掉 `--split-smoke`，按表替换运行选项，
+作业列表可以更换。普通单作业冒烟用 `--jobid J1 --only smoke`，若也要跑须另选输出根目录。
+
+```bash
+tmux new-session -s rh14-split 'python3 -uB scripts/run_resihp_chain.py --expected-commit FULL_SHA --output-root OUT --jobids J1,J2 --only smoke --split-smoke
+exec bash'
+```
+
+每项启动前重新核查 RUNNING 和剩余时间，按作业展开节点并逐节点实跑 check_idle.py，只收 TRUE_IDLE。
+默认预计冒烟 20 分钟、t0 30 分钟、各链 30 分钟加每次故障 6 分钟，另留 30 分钟。
+这些是选点预算，尚无实测依据。`--estimate-minutes` 可覆盖每项预计时间，`--margin-minutes` 可调整余量。
+时间或空闲节点不足会跳过相应作业或停止，不能自动借用未列出的作业。
+
+优先复用同规模 t0（缺失时取首个完成项）和上次成功使用的空闲主机，再按作业顺序补齐，最后按主机名排序。
+主机索引 i 对应物理 rank 8i 到 8i+7。各作业并发起一个训练 step，全体使用全局首节点会合。
+provenance.json 的 placement 记录各节点 jobid、step_id、remaining_s（无限为 null）和 node_index。
+report.md 标注与同规模基准和前次运行相比变动的节点。中断时只取消本次已核实的数字型 job.step，
+尚未回传 step 号时仅终止对应本地 srun。各节点按本次专属标签清理容器，缺少清理回执时仅在缺失节点补做清理。
 
 | 顺序 | 选项 | 节点 | DP / GBS | LR 衰减步数 | 执行顺序 |
 |---|---|---:|---|---:|---|
-| 1 | `--only smoke` | 2 | 2 / 256 | 38 | 8 层 TP4×PP2，依次命中 rank 7、10，归档后打印 SMOKE OK |
+| 1 | `--only smoke --split-smoke` | 2 | 2 / 256 | 38 | 两个作业各 1 个节点，8 层 TP4×PP2，归档后打印 SMOKE OK |
 | 2 | `--world-size 64` | 8 | 2 / 256 | 92 | t0 → A-11-w64 → B-11-w64 |
 | 3 | `--world-size 128` | 16 | 4 / 512 | 164 | t0 → A-11-w128 → B-11-w128 |
 | 4 | `--world-size 256 --only t0,A-11,B-11` | 32 | 8 / 1024 | 308 | 第一组，t0 → A-11 → B-11 |

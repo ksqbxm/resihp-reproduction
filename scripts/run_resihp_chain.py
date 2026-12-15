@@ -1,4 +1,4 @@
-"""Run ResiHP smoke, T0 and segmented 14B chains in an existing Slurm allocation."""
+"""Run ResiHP smoke, T0 and segmented 14B chains in specified Slurm allocations."""
 
 import argparse
 import json
@@ -11,12 +11,12 @@ import subprocess
 import sys
 import tarfile
 import time
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from resihp import chain_contract, chain_report
-from resihp.eval_nodes import requested_nodes, select_nodes
+from resihp import chain_contract, chain_nodes, chain_report, chain_steps
 from resihp.sample_cache import file_hash
 
 
@@ -64,20 +64,32 @@ def archive(run, suffix=""):
     return dict(archive=path.name, sha256=sha)
 
 
-def launch(cmd, log):
-    with subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
-                          stderr=subprocess.STDOUT, start_new_session=True) as child:
-        try:
-            return child.wait()
-        except KeyboardInterrupt:
-            # Forward to this step's node handlers only. The allocation may be shared.
-            if child.poll() is None:
-                try:
-                    child.send_signal(signal.SIGUSR1)
-                except ProcessLookupError:
-                    pass
-            child.wait()
-            raise
+def references(root, world, sha):
+    """Compare against t0 (or first successful case) and the latest run even across sessions."""
+    history = {}
+    for path in sorted(root.glob("*.complete.json"), key=lambda p: p.stat().st_mtime_ns):
+        marker = json.loads(path.read_bytes())
+        nodes = marker["ordered_nodes"]
+        if marker["commit"] == sha and len(nodes) * 8 == world:
+            history[marker["run"]] = nodes
+    if not history:
+        return {}
+    base = next((k for k in history if k.split(".")[0] == "t0"), next(iter(history)))
+    last = next(reversed(history))
+    return {base: history[base], last: history[last]}
+
+
+def report_nodes(run, nodes, refs):
+    with (run / "report.md").open("a", encoding="utf-8") as fp:
+        print("\n## 节点组合\n", file=fp)
+        print("按全局 rank 顺序排列的主机为 " + ", ".join(nodes) + "。", file=fp)
+        for case, old in refs.items():
+            if nodes == old:
+                print(f"与 {case} 的节点组合相同。", file=fp)
+            else:
+                removed = ", ".join(sorted(set(old) - set(nodes)))
+                added = ", ".join(sorted(set(nodes) - set(old)))
+                print(f"**节点组合变化**，相对 {case} 移出 {removed}，加入 {added}。", file=fp)
 
 
 def collect(run, count):
@@ -105,7 +117,7 @@ def collect(run, count):
         raise RuntimeError(result.get("failure_reason", result["status"]))
 
 
-def execute(run, case, args, allocation):
+def execute(run, case, args):
     sha = args.expected_commit
     for name in ("nodes", "logs", "rdzv", "measurements"):
         (run / name).mkdir()
@@ -115,36 +127,62 @@ def execute(run, case, args, allocation):
     count = spec["world_size"] // 8
     last = max((f.stat().st_mtime for pattern in ("*/status.json", "w*/*/status.json")
                 for f in args.output_root.glob(pattern)), default=0)
-    if allocation is not None or run.name != case:
+    if run.name != case or case != args.only.split(",")[0]:
         # An interrupted attempt may have died before recording its end time.
         time.sleep(15)
     elif last:
         time.sleep(max(0, min(15, 15 - (time.time() - last))))
     checkout(sha)
     space(run)
-    if allocation is None:
-        job, nodes, probe = select_nodes(required_nodes=count, jobid=args.jobid)
-    else:
-        job, nodes, probe = requested_nodes(allocation[0], ",".join(allocation[1]), count)
-    hosts = ",".join(nodes)
-    cmd = ["srun", "--kill-on-bad-exit=1", f"--jobid={job}", "--overlap", "--export=ALL",
-           "-w", hosts, "-N", str(count), "--ntasks-per-node=1", "python3", "-uB",
-           str(ROOT / "resihp/chain_launch.py"), "host", str(run), hosts, chain_contract.IMAGE,
-           json.dumps(chain_contract.ENV)]
-    write(run / "provenance.json", dict(case=case, source=dict(commit=sha, dirty=False),
-          jobid=job, ordered_nodes=nodes, argv=cmd, preflight_argv=probe,
-          **{k: spec[k] for k in ("world_size", "stream_source", "config_id", "soft_commit", "image", "cache_sha256",
-                                  "sha256sums_sha256", "sequence_sha256", "calibration_sha256")}))
-    print(case, "job", job, "nodes", hosts, "launcher log", run / "launcher.log", flush=True)
+    refs = references(run.parent, spec["world_size"], sha)
+    preferred = list(dict.fromkeys(n for group in refs.values() for n in group))
+    estimate = args.estimate_minutes or (20 if case == "smoke" else 30 + 6 * len(spec["faults"]))
+    print(f"{case}: {count} nodes, estimate {estimate} min + margin {args.margin_minutes} min", flush=True)
+    selected, remaining, probes = chain_nodes.select(
+        args.jobids, count, (estimate + args.margin_minutes) * 60, preferred, split_smoke=args.split_smoke)
+    nodes = list(selected)
+    placement = {}
+    for i, (node, job) in enumerate(selected.items()):
+        placement[node] = dict(jobid=job, step_id=None, remaining_s=remaining[job], node_index=i)
+        print(f"{node} -> job {job}, ranks {8*i}-{8*i+7}", flush=True)
+    token = uuid.uuid4().hex
+    commands = {}
+    for job in args.jobids:
+        local = [n for n in nodes if selected[n] == job]
+        if local:
+            commands[job] = chain_steps.command(run, placement, job, token, local,
+                                                image=chain_contract.IMAGE, environment=chain_contract.ENV)
+    info = dict(
+        case=case, source=dict(commit=sha, dirty=False),
+        jobid=next(iter(commands)) if len(commands) == 1 else None, jobids=list(commands),
+        ordered_nodes=nodes, placement=placement, argv=commands, preflight_argv=probes,
+        estimate_minutes=estimate, margin_minutes=args.margin_minutes, remaining_s=remaining,
+        reference_nodes=refs, nodes_changed={k: v != nodes for k, v in refs.items()},
+        **{k: spec[k] for k in ("world_size", "stream_source", "config_id", "soft_commit", "image", "cache_sha256",
+                                "sha256sums_sha256", "sequence_sha256", "calibration_sha256")})
+
+    def save():
+        tmp = run / "provenance.tmp"
+        tmp.write_text(json.dumps(info, indent=2), encoding="utf-8")
+        tmp.replace(run / "provenance.json")
+
+    save()
+    print(case, "launcher log", run / "launcher.log", flush=True)
     with (run / "launcher.log").open("x", encoding="utf-8") as log:
         try:
-            code = launch(cmd, log)
-        finally:
-            collect(run, count)
-    if code:
-        raise subprocess.CalledProcessError(code, cmd)
+            chain_steps.launch(commands, placement, token, log, save)
+        except BaseException:
+            chain_steps.recover_cleanup(run, placement, token, log)
+            save()
+            try:
+                collect(run, count)
+            except Exception as exc:
+                print("Incomplete run:", exc, flush=True)
+            raise
+    collect(run, count)
+    report_nodes(run, nodes, refs)
     checkout(sha)
-    return job, nodes
+    return nodes
 
 
 def completed(root, case, sha):
@@ -159,8 +197,8 @@ def completed(root, case, sha):
     return run
 
 
-def record(run, case, sha):
-    marker = dict(commit=sha, run=run.name, summary_sha256=file_hash(run / "chain_summary.json"),
+def record(run, case, sha, nodes):
+    marker = dict(commit=sha, run=run.name, ordered_nodes=nodes, summary_sha256=file_hash(run / "chain_summary.json"),
                   **archive(run))
     tmp = run.parent / f"{run.name}.complete.tmp"
     write(tmp, marker)
@@ -174,7 +212,6 @@ def run_cases(args, root):
         if root.is_symlink():
             raise ValueError(f"expected a real directory at {root}")
         root.mkdir(mode=0o700, exist_ok=True)
-    allocation = None
     for case in args.only.split(","):
         run = root / case
         if (root / f"{case}.complete.json").exists():
@@ -188,19 +225,15 @@ def run_cases(args, root):
                 while run.exists():
                     retry += 1
                     run = root / f"{case}.retry-{retry}"
-            if not args.jobid:
-                args.jobid = input("Enter your existing Slurm job ID: ").strip()
-            if not args.jobid.isdecimal():
-                raise ValueError("expected a numeric Slurm job ID")
             run.mkdir(mode=0o700)
             try:
-                allocation = execute(run, case, args, allocation)
+                nodes = execute(run, case, args)
             except (Exception, SystemExit, KeyboardInterrupt) as exc:
                 write(run / "status.json", dict(status="failed", error=repr(exc)))
                 archive(run, "-FAILED")
                 raise
             write(run / "status.json", dict(status="ok"))
-            record(run, case, sha)
+            record(run, case, sha, nodes)
         if case == "smoke":
             print("SMOKE OK", flush=True)
 
@@ -209,8 +242,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--output-root", type=Path, required=True)
-    parser.add_argument("--jobid", default=os.environ.get("SLURM_JOB_ID"),
-                        help="your existing RUNNING allocation (prompted outside a job)")
+    jobs = parser.add_mutually_exclusive_group()
+    jobs.add_argument("--jobid", help="one existing RUNNING allocation")
+    jobs.add_argument("--jobids", help="comma-separated allocation IDs in priority order")
+    parser.add_argument("--split-smoke", action="store_true", help="require one smoke node from each of two jobs")
+    parser.add_argument("--estimate-minutes", type=int, help="override estimated duration per case")
+    parser.add_argument("--margin-minutes", type=int, default=30, help="extra time required per job")
     parser.add_argument("--world-size", type=int, choices=tuple(chain_contract.SEQUENCES), default=256)
     parser.add_argument("--only", metavar="CASE",
                         help="smoke (16 GPUs), t0, a single sequence, a pair, or t0 plus the first pair. "
@@ -229,6 +266,18 @@ def main(argv=None):
         args.only = pair if args.world_size == 256 else first
     if args.only not in choices:
         parser.error(f"--world-size {args.world_size} expects --only from {choices}")
+    if args.margin_minutes < 0 or (args.estimate_minutes is not None and args.estimate_minutes <= 0):
+        parser.error("expected a positive estimate and nonnegative margin in minutes")
+    if args.jobids is None and args.jobid is None:
+        args.jobids = input("Enter existing Slurm job ID(s), comma-separated in priority order: ").strip()
+    if args.jobid is not None and not re.fullmatch("[1-9][0-9]*", args.jobid):
+        parser.error("expected one positive numeric --jobid")
+    args.jobids = [args.jobid] if args.jobid else args.jobids.split(",")
+    if (len(set(args.jobids)) != len(args.jobids)
+            or not all(re.fullmatch("[1-9][0-9]*", job) for job in args.jobids)):
+        parser.error("expected distinct positive numeric job IDs")
+    if args.split_smoke and (args.only != "smoke" or len(args.jobids) != 2):
+        parser.error("--split-smoke requires --only smoke and exactly two job IDs")
     root = args.output_root.resolve()
     if not ROOT.is_relative_to("/public/home/qianyj1"):
         parser.error("the checkout must be under the container mount /public/home/qianyj1")

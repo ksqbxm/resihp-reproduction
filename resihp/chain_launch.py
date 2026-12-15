@@ -8,7 +8,6 @@ import socket
 import subprocess
 import sys
 import time
-import uuid
 
 
 SCRIPT = Path(__file__).resolve()
@@ -64,10 +63,35 @@ def container(run, node, count, head, store):
         stop(children)
 
 
-def host(run, nodelist, image, environment):
+def cleanup(run, node, owner):
+    # A failed srun can leave a detached Docker container. Match only this attempt and node.
+    def owned():
+        return subprocess.check_output(["docker", "ps", "-aq", "--no-trunc", "--filter", "label=" + owner],
+                                       text=True, timeout=15).split()
+
+    ids = owned()
+    if ids:
+        subprocess.run(["docker", "rm", "-f", *ids], timeout=15)
+        if owned():
+            raise RuntimeError(f"node {node}: owned container still present")
+    with (run / "nodes" / f"{node}.cleanup").open("w") as fp:
+        print("removed" if ids else "absent", file=fp)
+
+
+def host(run, nodelist, token, expected_job, image=None, environment=None):
     nodes = nodelist.split(",")
     name = os.environ.get("SLURMD_NODENAME") or socket.gethostname().split(".")[0]
     node = str(nodes.index(name))
+    job = os.environ["SLURM_JOB_ID"]
+    step = os.environ.get("SLURM_STEP_ID") or os.environ.get("SLURM_STEPID", "")
+    if job != expected_job or not step.isascii() or not step.isdecimal():
+        raise ValueError(f"unexpected Slurm task {job}.{step} on {name}")
+    owner = f"resihp.owner={token}-{node}"
+    if image is None:
+        return cleanup(run, node, owner)
+    # The login process reads this directly from its own srun, never via NFS.
+    sys.stdout.write(f"RESIHP_STEP {token} {job} {step} {name}\n")
+    sys.stdout.flush()
     head = socket.gethostbyname(nodes[0])
     env = json.loads(environment)
     store = ""
@@ -78,7 +102,6 @@ def host(run, nodelist, image, environment):
     env.update(SLURM_NODEID=node, RESIHP_IMAGE=image, RESIHP_CHAIN_RUN=str(run),
                PYTHONDONTWRITEBYTECODE="1", XDG_CACHE_HOME="/tmp/resihp-cache",
                TORCH_EXTENSIONS_DIR="/tmp/resihp-extensions")
-    owner = "resihp.owner=" + uuid.uuid4().hex
     logs = run / "nodes"
     cmd = ["docker", "run", "--rm", "--init", "--label", owner, "--shm-size=64G", "--ipc=host",
            "--network=host", "--ulimit", "memlock=-1:-1", "--device=/dev/kfd", "--device=/dev/mkfd",
@@ -88,10 +111,6 @@ def host(run, nodelist, image, environment):
     for key, value in env.items():
         cmd.extend(["-e", f"{key}={value}"])
     cmd.extend([image, "python3", "-uB", str(SCRIPT), "container", str(run), node, str(len(nodes)), head, store])
-
-    def owned():
-        return subprocess.check_output(["docker", "ps", "-aq", "--no-trunc", "--filter", "label=" + owner],
-                                       text=True, timeout=15).split()
 
     children = []
     try:
@@ -108,14 +127,7 @@ def host(run, nodelist, image, environment):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR1):
             signal.signal(sig, signal.SIG_IGN)
         stop(children)
-        # The run label is unique to this invocation. Never remove a shared job or another container.
-        ids = owned()
-        if ids:
-            subprocess.run(["docker", "rm", "-f", *ids], timeout=15)
-            if owned():
-                raise RuntimeError(f"{name}: owned container still present")
-        with (logs / f"{node}.cleanup").open("x") as fp:
-            print("removed" if ids else "absent", file=fp)
+        cleanup(run, node, owner)
 
 
 if __name__ == "__main__":
