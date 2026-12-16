@@ -103,9 +103,12 @@ class ChainClock:
             self.targets.extend(victims)
             self.last = step
             self.index += 1
+            before_log = time.perf_counter()
             self.events.write("cut", fault_index=self.index, iteration=step+1,
                               kind=event.kind, u=event.u, **expected)
-            store.set(key + "/release", "1")
+            # This write lies inside every survivor's release wait. Return just
+            # its duration over the existing gate, never a remote timestamp.
+            store.set(key + "/release", str(time.perf_counter() - before_log))
         elif store.check(["chain/done"]):
             step = int(store.get("chain/done"))
             low, high = (self.last + 6, self.last + 9) if self.index else (20, 20)

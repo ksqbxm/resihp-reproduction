@@ -341,7 +341,8 @@ def aligned_recovery(rec, phases, events, layouts, steps, post, gbs):
     first = (commit - resumed) / 1e9
     init = phases["world_init"] + phases["training_groups"]
     comm = phases["comm_abort"] + init
-    accounted = phases["decision"] + comm + phases["state_transfer_and_verify"]
+    agreement = phases.get("plan_agreement", 0.) + phases.get("state_agreement", 0.)
+    accounted = phases["decision"] + comm + phases["state_transfer_and_verify"] + agreement
     if accounted > (end - entry) / 1e9 + 1e-6:
         raise ValueError("phase totals exceed recovery interval")
     changes = replica_changes(layouts[gen], layouts[gen + 1], gbs)
@@ -350,7 +351,9 @@ def aligned_recovery(rec, phases, events, layouts, steps, post, gbs):
         net_s=max(0.0, wall - post["t_s"]), detection_s=detection,
         comm_abort_s=phases["comm_abort"], comm_init_s=init, comm_rebuild_s=comm,
         recovery_step_s=first, first_ordinary_step_s=steps[i + 1]["compute_s"],
-        post_t_s=post["t_s"], unattributed_s=max(0.0, wall - detection - accounted - first),
+        post_t_s=post["t_s"], plan_agreement_s=phases.get("plan_agreement"),
+        state_agreement_s=phases.get("state_agreement"), return_to_step_s=(resumed - end) / 1e9,
+        unattributed_s=(end - entry) / 1e9 - accounted,
         replicas=changes, moved_microbatches=sum(row["moved_out"] for row in changes),
     )
     rec["phase_sources"].update(
@@ -360,6 +363,8 @@ def aligned_recovery(rec, phases, events, layouts, steps, post, gbs):
         comm_rebuild_s="rank 0 comm_abort + world_init + training_groups",
         state_transfer_s="rank 0 restore through device completion",
         recovery_step_s="rank 0 resumed step_start to commit",
+        return_to_step_s="rank 0 recovery_return to resumed step_start",
+        unattributed_s="rank 0 safe-point wall minus measured phases, including reported agreements",
     )
 
 

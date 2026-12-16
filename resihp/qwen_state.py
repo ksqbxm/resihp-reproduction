@@ -35,6 +35,7 @@ class Run:
         *,
         gradient_groups,
         initialize=True,
+        mark=None,
     ):
         stage = stage_of(plan, rank)
         if stage is None:
@@ -50,6 +51,11 @@ class Run:
             device,
             initialize=initialize,
         )
+        if mark:
+            mark("model_rebuild")
+        optimizer = QwenUpdate(self.stage, executor_group, plan, rank, gradient_groups)
+        if mark:
+            mark("optimizer_rebuild")
         self.runtime = PipelineRuntime(
             self.stage,
             rank=rank,
@@ -57,9 +63,13 @@ class Run:
             assignment=dp_assignment(plan),
             group=executor_group,
             boundary_groups=boundaries,
-            optimizer=QwenUpdate(self.stage, executor_group, plan, rank, gradient_groups),
+            optimizer=optimizer,
         )
+        if mark:
+            mark("pipeline_rebuild")
         self.samples = Samples(plan.config)
+        if mark:
+            mark("sample_cache_open")
         self.cursor = plan.step
         self.effective_tokens = 0
         return self
@@ -245,7 +255,7 @@ def read_index(path, plan, previous):
     return index, checksum
 
 
-def _replacement(plan, rank, tp, executor, boundaries, device, gradient_groups, effective_tokens):
+def _replacement(plan, rank, tp, executor, boundaries, device, gradient_groups, effective_tokens, mark=None):
     new = Run.build(
         plan,
         rank,
@@ -255,6 +265,7 @@ def _replacement(plan, rank, tp, executor, boundaries, device, gradient_groups, 
         device,
         gradient_groups=gradient_groups,
         initialize=False,
+        mark=mark,
     )
     if new:
         upd = new.runtime.optimizer
@@ -266,6 +277,8 @@ def _replacement(plan, rank, tp, executor, boundaries, device, gradient_groups, 
                 exp_avg=torch.empty_like(m),
                 exp_avg_sq=torch.empty_like(m),
             )
+    if mark:
+        mark("adam_state_alloc")
     return new
 
 
@@ -359,7 +372,7 @@ def _restore_disk(
 
 def restore(
     old, plan, previous, rank, path, world, tp, executor, boundaries, device, *, gradient_groups,
-    migration_group=None,
+    migration_group=None, mark=None,
 ):
     held = (
         (rank, old.stage.tp_size, old.stage.tp_rank, list(old.stage.shards))
@@ -390,17 +403,25 @@ def restore(
         raise ReshardError("device migration requires a survivor NCCL/RCCL group")
     transport = migration_group if gpu else world
     issue = None
+    if mark:
+        mark("donor_routes")
     try:
         new = _replacement(
-            plan, rank, tp, executor, boundaries, device, gradient_groups, tokens
+            plan, rank, tp, executor, boundaries, device, gradient_groups, tokens, mark
         )
         schedule = [(pair, list(packets(links[pair]))) for pair in sorted(links)]
         capacity = max((size for _, batches in schedule for _, size in batches), default=0)
+        if mark:
+            mark("packet_schedule")
         buffer = torch.empty(capacity, dtype=torch.uint8, device=device) if capacity else None
+        if mark:
+            mark("transfer_buffer_alloc")
         for source, blocks in direct.items():
             for block in blocks:
                 _install(new, block, _source_bytes(old, block))
                 sources[source] += 1
+        if mark:
+            mark("local_copy")
     except Exception as exc:
         issue = f"rank {rank}: {exc}"
     issues = [x for x in gather(issue, world) if x]
@@ -408,6 +429,8 @@ def restore(
         raise ReshardError(str(issues))
 
     # Every endpoint visits a subsequence of the same pair/packet order.
+    if mark:
+        mark("pre_transfer_agreement")
     # Once communication begins, drain it even if packing or installation fails.
     # P2POp takes a WORLD rank, even when transport is a subgroup.
     group_rank = {held[0]: i for i, (held, _) in enumerate(reports)}
@@ -433,11 +456,17 @@ def restore(
                 if issue is not None:
                     payload.zero_()
                 _exchange(payload, group_rank[target], True, transport)
+    if mark:
+        mark("peer_exchange")
     if gpu and rank in plan.live_ranks:
         torch.cuda.synchronize(device)
+    if mark:
+        mark("transfer_device_drain")
     issues = [x for x in gather(issue, world) if x]
     if issues:
         raise ReshardError(str(issues))
+    if mark:
+        mark("transfer_check")
     if new:
         new.sources = sources
         new.io_s = new.replay_s = 0.0

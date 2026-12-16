@@ -17,7 +17,7 @@ def test_worker_separates_progress_from_saves(tmp_path, monkeypatch, period, exp
     from resihp import qwen_state, qwen_worker
 
     cfg = SimpleNamespace(memory_budget_bytes=None, seq=4, vocab=8, batch_size=1,
-                          iterations=5, checkpoint_interval=period)
+                          iterations=5, checkpoint_interval=period, chain=False)
     state = SimpleNamespace(cursor=0, effective_tokens=0,
                             runtime=SimpleNamespace(optimizer=SimpleNamespace(completed=0)))
     saved = []

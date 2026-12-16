@@ -18,16 +18,19 @@ from .observe import Events, root
 from .plan import build_plan
 from .qwen_state import gather
 from .recovery import initial_run
+from .recovery_timing import RecoveryClock, totals
 from .sample_cache import verify_batch
 from .train import terminate_worker
 
 
-def _commit(ctl, layout, step, gbs, hashes, contribution):
+def _commit(ctl, layout, step, gbs, hashes, contribution, clock=None):
     """Commit the optimizer and ordered input evidence together, once per logical update."""
     run = ctl.training_run
     progress = (run.cursor, run.runtime.optimizer.completed, run.effective_tokens) if run else None
     local = run.runtime.sample_witnesses if run else []
     records = dict(zip(ctl.members, gather((progress, local, contribution), ctl.world_group), strict=True))
+    if clock:
+        clock.mark("commit_collective")
     states = {p for p, _, _ in records.values() if p is not None}
     if len(states) != 1 or next(iter(states))[:2] != (step, step):
         raise RuntimeError("inconsistent committed sample/Adam cursor")
@@ -44,7 +47,11 @@ def _commit(ctl, layout, step, gbs, hashes, contribution):
         terms.append(records[source][2])
     if not all(math.isfinite(t) for t in terms):
         raise FloatingPointError("non-finite loss")
+    if clock:
+        clock.mark("commit_checks")
     checksum = verify_batch(rows, step, gbs, hashes)
+    if clock:
+        clock.mark("sample_verify")
     if run:
         run.effective_tokens += sum(row[1] for row in rows)
     return checksum, math.fsum(terms) if contribution is not None else None
@@ -88,44 +95,54 @@ def _cut(ctl, event, step, reference, plan, failed, device, log):
     failed.update(victims)
     key = f"chain/cut/{k}"
     timer.join()
+    clock = RecoveryClock(signal[0])
+    ready = clock.mark("prefix_drain")
     log.write("chain_fault", fault_index=k, iteration=step, reference_step_s=reference,
               injection_s=signal[0], requested_offset=offset, actual_offset_s=signal[0]-start,
-              prefix_microbatches=count, exit_ready_s=time.perf_counter(),
+              prefix_microbatches=count, exit_ready_s=ready,
               kind=event.kind, u=event.u, **hit)
+    if ctl.rank in victims:
+        # Flush the victim's last evidence before the release gate, never between
+        # release and real process exit. The agent still reports the actual exit.
+        log.write("victim", fault_index=k, iteration=step, phase="awaiting_release")
+    clock.mark("fault_log")
     # The last arrival authorizes the cut, never the timer thread. All GPU
     # operations and gradients must drain before any worker can disappear.
     if ctl.store.add(key + "/ready", 1) == ctl.world_size:
         ctl.store.set(key, json.dumps([step-1, plan.active_ranks, victims]))
-    ctl.store.get(key + "/release")
+    clock.controller_log_s = float(ctl.store.get(key + "/release"))
     if ctl.rank in victims:
-        log.write("victim", fault_index=k, iteration=step)
         terminate_worker()
+    clock.mark("injection_wait")
     lost = ctl.observe()
     if sorted(lost) != victims:
         raise RuntimeError(f"expected {victims}, lost {lost}")
-    timings = {}
-    ctl.phase_observer = timings.__setitem__
-    detect = time.perf_counter() - signal[0]
+    clock.mark("observe_exit")
     previous = plan
-    plan, _ = ctl.safe_point(plan.config, plan, tuple(failed), lost, next_step=step-1)
+    ctl.recovery_mark = clock.mark
+    try:
+        plan, _ = ctl.safe_point(plan.config, plan, tuple(failed), lost, next_step=step-1)
+    finally:
+        del ctl.recovery_mark
     log.generation = plan.version
     run = ctl.training_run
     if run and (run.cursor != step-1 or run.runtime.optimizer.completed != step-1
                 or run.rollback_steps or run.sources["checkpoint"]):
         raise RuntimeError("peer recovery did not restore the last committed step")
+    if not run:
+        for name in ("model_rebuild", "optimizer_rebuild", "pipeline_rebuild", "sample_cache_open"):
+            clock.parts[name] = 0.
+    clock.mark("restored_check")
     log.write("restored", fault_index=k, cursor=run.cursor if run else None,
               sources=run.sources if run else {}, state_digest=ctl.state_digest)
-    phases = dict(detect_s=detect, decide_s=timings["decision"], planning_s=timings["decision"],
-                  abort_s=timings["comm_abort"],
-                  world_rebuild_s=timings["world_init"], group_build_s=timings["training_groups"],
-                  state_transfer_s=timings["state_transfer_and_verify"],
-                  barrier_s=timings["state_agreement"] + timings["plan_agreement"])
+    clock.mark("restored_log")
     if ctl.rank == 0:
         estimates = plan_memory(plan, previous)
         log.write("memory_plan", fault_index=k,
                   steady_bytes=max(m.steady_bytes for m in estimates.values()),
                   recovery_bytes=max(m.recovery_bytes for m in estimates.values()))
-    return plan, phases, hit
+    clock.mark("memory_report")
+    return plan, clock, hit
 
 
 def _run(loaded, device, spec, log, hashes):
@@ -168,6 +185,7 @@ def _run(loaded, device, spec, log, hashes):
     last = time.perf_counter()
     failed, durations = set(), []
     reference, index, injected = 0., 0, None
+    previous_report_s = None
     for step in range(1, c.iterations + 1):
         recovery = None
         if gpu:
@@ -179,21 +197,28 @@ def _run(loaded, device, spec, log, hashes):
             durations.clear()
             layout = plan_layout(plan)
             mapping = rank_mapping(layout, c.world_size)
+            recovery.mark("layout_prepare")
             if rank == 0:
                 log.write("chain_layout", fault_index=index, layout=layout, rank_mapping=mapping,
                           active_ranks=list(plan.active_ranks),
                           idle_ranks=sorted(set(range(c.world_size))-failed-set(plan.active_ranks)),
                           kind=event.kind, u=event.u, **hit, status="ok",
                           predicted_step_s=predicted_step_s(plan), strategy="tp_pp_static_dp")
-        compute_start = time.perf_counter()
+            compute_start = recovery.mark("layout_report")
         contribution = ctl.training_step()
+        if recovery:
+            recovery.mark("training_step")
         if gpu:
             torch.cuda.synchronize(device)
-        batch_hash, loss = _commit(ctl, layout, step, c.batch_size, hashes, contribution)
-        now = time.perf_counter()
         if recovery:
-            log.write("chain_recovery", fault_index=index, recovery_step_wall_s=now-compute_start,
-                      recovery_start_s=compute_start, recovery_end_s=now, **recovery)
+            recovery.mark("step_device_drain")
+        batch_hash, loss = _commit(ctl, layout, step, c.batch_size, hashes, contribution, recovery)
+        now = recovery.mark("commit_finish") if recovery else time.perf_counter()
+        if recovery:
+            phases = totals(recovery.parts)
+            log.write("chain_recovery", fault_index=index, recovery_start_s=compute_start,
+                      recovery_end_s=now, planning_s=phases["decide_s"], breakdown_s=recovery.parts,
+                      controller_log_s=recovery.controller_log_s, **phases)
         allocated = reserved = None
         if gpu:
             allocated = torch.cuda.max_memory_allocated(device)
@@ -203,6 +228,7 @@ def _run(loaded, device, spec, log, hashes):
                 raise MemoryError(f"step {step}: allocated {allocated} bytes exceeds {limit}")
         if ctl.training_run is not None:
             log.write("commit", iteration=step, interval_start_s=last, interval_end_s=now,
+                      previous_report_s=previous_report_s,
                       active_count=len(plan.active_ranks), idle_count=ctl.world_size-len(plan.active_ranks),
                       learning_rate=ctl.training_run.runtime.optimizer.next_learning_rate(),
                       commit_interval_s=now-last, consumed_samples=step*c.batch_size,
@@ -213,6 +239,10 @@ def _run(loaded, device, spec, log, hashes):
                       skipped=False, peak_allocated_bytes=allocated, peak_reserved_bytes=reserved)
         elif gpu:
             log.write("idle_memory", iteration=step, peak_allocated_bytes=allocated, peak_reserved_bytes=reserved)
+        # These writes follow the commit boundary and fall in the next interval.
+        # Retain both tails that enter SOFT's two aftershock measurements.
+        previous_report_s = (time.perf_counter() - now
+                             if injected is not None and step - injected in (0, 1) else None)
         if step <= 20:
             durations.append(now-last)
             if step == 20:

@@ -386,6 +386,7 @@ def recover(
     device=None,
     gradient_groups=None,
     migration_group=None,
+    mark=None,
 ):
     """Safe-point step 7: execute the new plan's state routes.
 
@@ -411,7 +412,7 @@ def recover(
         from .qwen_state import restore
         return restore(run, plan, previous, rank, checkpoint_path, world_group, tp_group,
                        executor_group, boundary_groups, device, gradient_groups=gradient_groups,
-                       migration_group=migration_group)
+                       migration_group=migration_group, mark=mark)
     anchor, completed_steps = load_anchor(checkpoint_path)
     stage = stage_of(plan, rank)
     local = {} if run is None else run.local_state()

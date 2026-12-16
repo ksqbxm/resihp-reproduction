@@ -75,5 +75,19 @@ def test_two_real_exits_with_overlap_off(tmp_path, monkeypatch):
     summary = chain_report.report(run)
     assert summary["status"] == "ok", summary.get("failure_reason")
     assert [f["active_count"] for f in summary["faults"]] == [7, 6]
+    for fault in summary["faults"]:
+        parts = fault["breakdown_s"]
+        assert math.isclose(sum(parts.values()), fault["R_wall_s"], abs_tol=1e-6)
+        assert abs(fault["wall_minus_phase_sum_s"]) <= 1e-6
+        assert all(parts[name] > 0 for name in (
+            "model_rebuild", "optimizer_rebuild", "adam_state_alloc", "sample_cache_open",
+            "install_and_release_old", "observe_exit", "training_step", "commit_collective"))
+        assert 0 < fault["harness_local_s"] < fault["R_wall_s"]
+        assert 0 < parts["injection_wait"] < fault["detect_s"]
+        assert 0 <= fault["controller_log_s"] <= parts["injection_wait"] + 1e-6
+        assert len(fault["aftershock_post_commit_s"]) == 2
+        assert all(t > 0 for t in fault["aftershock_post_commit_s"])
+        assert math.isclose(fault["wall_excluding_local_harness_s"] + fault["harness_local_s"],
+                            fault["R_wall_s"])
     assert all(s["loss_agrees"] for s in summary["steps"])
     assert not list(run.rglob("*.pt"))

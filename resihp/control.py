@@ -434,7 +434,8 @@ class ControlPlane:
         """
         from .recovery import recover
 
-        self.training_run, self.state_digest = recover(
+        mark = getattr(self, "recovery_mark", None)
+        replacement, digest = recover(
             self.training_run,
             plan=plan,
             previous=previous,
@@ -449,7 +450,12 @@ class ControlPlane:
             boundary_groups=self.boundary_groups,
             gradient_groups=self.gradient_groups,
             device=self.device,
+            mark=mark,
         )
+        if mark:
+            mark("restore_return")
+        # Dropping the last old Run reference can release tensors and close mmap files.
+        self.training_run, self.state_digest = replacement, digest
 
     def agree(self, reason: StopReason | None = None, **digests: str) -> None:
         """Reach a unanimous decision over the current world group.
@@ -514,6 +520,8 @@ class ControlPlane:
         clock = time.monotonic()
         def observed(phase):
             nonlocal clock
+            if getattr(self, "recovery_mark", None):
+                self.recovery_mark("install_and_release_old" if phase == "state_transfer_and_verify" else phase)
             if hasattr(self, "phase_observer"):
                 self.phase_observer(phase, time.monotonic() - clock)
                 # Event logging still counts in the wall clock, outside each named phase.

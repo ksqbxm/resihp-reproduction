@@ -1,11 +1,12 @@
 """Controller observations use one clock and never arm the same event twice."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from resihp.config import FailureEvent
-from resihp.membership import Supervisor
+from resihp.membership import ChainClock, Supervisor
 from resihp.observe import ControllerClock
 
 
@@ -34,6 +35,22 @@ class Child:
     def kill(self):
         self.kills += 1
         self.code = -9
+
+
+def test_chain_release_includes_controller_write_duration(tmp_path, monkeypatch):
+    monkeypatch.setenv("RESIHP_CHAIN_RUN", str(tmp_path))
+    (tmp_path / "logs").mkdir()
+    clock = ChainClock(SimpleNamespace(failures=[SimpleNamespace(kind="single_gpu", u=0.)]))
+    store = Store()
+    store.set("chain/cut/1", json.dumps([20, [0, 1], [1]]))
+    ticks = iter([9., 9.125])
+    monkeypatch.setattr("resihp.membership.time.perf_counter", lambda: next(ticks))
+    try:
+        clock.poll(store)
+    finally:
+        clock.events.close()
+    assert float(store.get("chain/cut/1/release")) == .125
+    assert json.loads((tmp_path / "logs/controller.jsonl").read_text())["event"] == "cut"
 
 
 def test_lifecycle_markers_are_observed_once_without_faults(tmp_path, monkeypatch):

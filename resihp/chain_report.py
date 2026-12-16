@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .chain_contract import events, rank_mapping, resolve_fault, stream_bytes
 from .placement_metrics import replica_changes
+from .recovery_timing import HARNESS, totals
 from .sample_cache import verify_batch
 
 
@@ -21,6 +22,27 @@ PHASES = ("detect_s", "abort_s", "decide_s", "world_rebuild_s", "group_build_s",
 def _check(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def _reconcile(timing, mark, end, phases):
+    """Check contiguous intervals against independent signal and commit timestamps."""
+    wall = end - mark["injection_s"]
+    if "breakdown_s" not in timing and "resume_setup_s" not in timing:
+        return {}  # Historical ResiHP and SOFT evidence has only the eight parents.
+    parts = timing["breakdown_s"]
+    phases["resume_setup_s"] = timing["resume_setup_s"]
+    for name, value in totals(parts).items():
+        _check(abs(value - phases[name]) <= 1e-6, f"recovery children disagree with {name}")
+    _check(abs(end - timing["recovery_end_s"]) <= 1e-6
+           and abs(end - timing["recovery_start_s"] - phases["recovery_step_wall_s"]) <= 1e-6
+           and abs(mark["exit_ready_s"] - mark["injection_s"] - parts["prefix_drain"]) <= 1e-6
+           and abs(wall - math.fsum(parts.values())) <= 1e-6
+           and abs(wall - math.fsum(phases.values())) <= 1e-6, "recovery clock does not close")
+    local = math.fsum(parts[key] for key in HARNESS)
+    controller_log = timing["controller_log_s"]
+    _check(0 <= controller_log <= parts["injection_wait"] + 1e-6, "controller log outside release wait")
+    return dict(breakdown_s=parts, harness_local_s=local, injection_wait_s=parts["injection_wait"],
+                controller_log_s=controller_log, wall_excluding_local_harness_s=wall-local)
 
 
 def _windows(steps, gbs):
@@ -293,7 +315,13 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
         _check(all(0 <= t <= cost["R_wall_s"] + 1e-6 for t in phases.values()), f"bad timing at fault {k}")
         if soft_table is None:
             _check(timings[k]["planning_s"] == phases["decide_s"], f"planning time mismatch at fault {k}")
-        residual = cost["R_wall_s"] - sum(phases.values())
+        audit = _reconcile(timings[k], mark, window[0]["end_s"], phases) if soft_table is None else {}
+        if audit:
+            tails = [commits[start+j][clock]["previous_report_s"] for j in (1, 2)]
+            _check(all(0 <= t <= window[j]["duration_s"] for j, t in enumerate(tails, 1)),
+                   f"invalid post-commit timing at fault {k}")
+            audit["aftershock_post_commit_s"] = tails
+        residual = cost["R_wall_s"] - math.fsum(phases.values())
         prefix = injection - window[0]["start_s"]
         timer = mark["actual_offset_s"]
         donors = sorted(r for r, row in commits[start].items() if row.get("donor"))
@@ -312,7 +340,7 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
             layout=layout, rank_mapping=mapping, mtti_s=spec["mtti_s"], replica_changes=changes,
             microbatches=[r["num_microbatches"] for r in layout["replicas"]],
             microbatch_deltas=[r["after_count"] - r["before_count"] for r in changes],
-            phases=phases, wall_minus_phase_sum_s=residual, unattributed_s=residual,
+            phases=phases, wall_minus_phase_sum_s=residual, unattributed_s=residual, **audit,
             donor_ranks=donors, donor_wait_by_rank_s={str(r): t for r, t in waits[start].items()},
             donor_grad_wait_s=max(waits[start].values(), default=None),
             planned_timer_s=frozen["offset"] * mark["reference_step_s"],
@@ -380,13 +408,16 @@ def _publish(run, out):
               "discarded_since_commit_s", "before_timer_s", "prefix_plus_R_eq_s", "observed_credit_s",
               "first_excess_s", "charged_aftershock_s", "unattributed_s", "donor_ranks", "donor_grad_wait_s")
     peaks = ("recovery_peak", "aftershock_peak", "steady_peak")
+    audit = ("resume_setup_s", "harness_local_s", "injection_wait_s", "controller_log_s",
+             "wall_excluding_local_harness_s")
     with (run / "faults.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow([*fields, "cv", *(k + "_reserved_bytes" for k in peaks)])
+        writer.writerow([*fields, "cv", *(k + "_reserved_bytes" for k in peaks), *audit])
         for f in out["faults"]:
             row = {**f, **f["phases"]}
             writer.writerow([*(json.dumps(row[k]) if isinstance(row[k], list) else row[k] for k in fields),
-                             f["windows"]["from_4"]["cv"], *(f[k]["max_reserved_bytes"] for k in peaks)])
+                             f["windows"]["from_4"]["cv"], *(f[k]["max_reserved_bytes"] for k in peaks),
+                             *(row.get(k) for k in audit)])
     lines = [f"# ResiHP {out.get('sequence_id', '')} · {out['status']}", "", "## 复现差异", "",
              "每次故障后先提交一步，再观察两步余震，稳态从第 4 步起取 3 至 6 步，CV 超过 3% 时顺延（1A）。"
              "整节点故障由该节点训练进程退出模拟，代理仍运行，受损副本用剩余段覆盖全部层（2B）。"
@@ -415,6 +446,20 @@ def _publish(run, out):
                          f"| {f['windows']['from_4']['cv']:.2%} | {f['R_wall_s']:.6f} | {f['R_eq_s']:.6f} "
                          f"| {f['microbatches']} | {f['microbatch_deltas']} |")
         lines += ["", "各副本的 TP、层区间和按全局样本偏移统计的迁入迁出数见 faults.csv 的 replica_changes。"]
+        lines += ["", "## 恢复墙钟对账", "",
+                  "按同一计时 rank 从注入信号到首次有效提交计时。子项已含在父项，规划与决策只算一次。"
+                  "本地测试开销仅含日志、测量元数据和样本验签。注入会合可能与其他卡排空重叠，"
+                  "控制器写日志已包含在会合内。提交集合通信同时承载进度和证据。"
+                  "两步余波里上次提交后的报告耗时见 aftershock_post_commit_s。空白表示旧记录缺项。",
+                  "", "| 事件 | R_wall (s) | 分项和 (s) | 差额 (ms) | 本地测试 (ms) | 注入会合 (ms) | 其中控制器写入 (ms) | 提交集合通信 (ms) |",
+                  "|---|---|---|---|---|---|---|---|"]
+        for f in out["faults"]:
+            items = f.get("breakdown_s", {})
+            times = [f.get("harness_local_s"), items.get("injection_wait"), f.get("controller_log_s"),
+                     items.get("commit_collective")]
+            cells = " | ".join("" if t is None else f"{1000*t:.3f}" for t in times)
+            lines.append(f"| {f['fault_index']} | {f['R_wall_s']:.6f} | {math.fsum(f['phases'].values()):.6f} "
+                         f"| {1000*f['wall_minus_phase_sum_s']:.6f} | {cells} |")
     (run / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
