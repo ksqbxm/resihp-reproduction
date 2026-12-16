@@ -403,13 +403,21 @@ if [ "$PHASE" = "container" ]; then
         export TMPDIR="$ATTEMPT_DIR/nodes/tmp-$NODE_ID"
         mkdir -p "$TMPDIR"
         export PYTHONDONTWRITEBYTECODE=1
-        python3 -c 'import torch; assert torch.cuda.device_count() == 8 and torch.version.hip, "expected eight HIP devices"'
+        # Bracket the existing imports without another interpreter or log open.
+        DEVICE_PROBE=$(python3 -c 'import time; print("probe_start_ns", time.monotonic_ns())
+import torch
+assert torch.cuda.device_count() == 8 and torch.version.hip, "expected eight HIP devices"')
         if [[ ${RESIHP_COMPONENT_STAGE:-} == smoke ]]; then
             exec python3 -uB -m resihp.slurm_smoke "$RDZV" "$HEAD_IP" "$STORE_IP" "$NODE_ID"
         fi
         [[ -r "$CONFIG" && -r "$FAILURES" && -w "$RUN_DIR" ]]
         python3 -c 'import sys,json,os; assert os.access(json.load(open(sys.argv[1]))["cache"],os.R_OK)' "$CONFIG"
-        { hostname; python3 -c 'import torch; print(torch.__version__, torch.version.hip); print(torch.cuda.nccl.version())' || true;
+        { hostname; printf '%s\n' "$DEVICE_PROBE"
+          python3 -c 'import atexit, time
+atexit.register(lambda: print("probe_end_ns", time.monotonic_ns()))
+import torch
+print(torch.__version__, torch.version.hip)
+print(torch.cuda.nccl.version())' || true
           cat /opt/dtk/version 2>/dev/null || true; ldconfig -p | grep -Ei "rccl|shca" || true; } > "$ATTEMPT_DIR/nodes/$NODE_ID.log"
     fi
     CONTROLLER_PID=""

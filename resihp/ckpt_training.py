@@ -36,14 +36,15 @@ def start_run(ctl, plan, device, path, log, restart, *, components=False):
     import torch
 
     log.write("model_start")
+    spans = getattr(log, "spans", None)
     run = Run.build(plan, log.rank, ctl.tp_group, ctl.executor_group, ctl.boundary_groups,
-                    device, gradient_groups=ctl.gradient_groups, initialize=not restart)
+                    device, gradient_groups=ctl.gradient_groups, initialize=not restart, spans=spans)
     if restart:
         log.write("load_start")
         if components:
             from .component_clock import mark
             mark(log, "load_start")
-        io = ckpt_io.load(run, path, plan, ctl.world_group, device)
+        io = ckpt_io.load(run, path, plan, ctl.world_group, device, spans=spans)
         if components:
             mark(log, "load_done")
             if run.cursor != plan.step:

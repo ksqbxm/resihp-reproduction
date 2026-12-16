@@ -23,6 +23,7 @@ def send(name, address=None, **extra):
     with socket.create_connection((host, int(port)), timeout=5) as connection:
         data = dict(name=name, source=source, **extra)
         connection.sendall((json.dumps(data) + "\n").encode())
+    return source
 
 
 def mark(log, name, step=None, store=None):
@@ -31,7 +32,10 @@ def mark(log, name, step=None, store=None):
         if name == "step_start" and step == 7 and log.rank == int(os.environ["RESIHP_FAULT_RANK"]):
             store.set(START, str(time.monotonic_ns()))
     elif log.rank == 0:
-        send(name if step is None else f"{name}_{step}")
+        key = name if step is None else f"{name}_{step}"
+        source = send(key)
+        if getattr(log, "spans", None) is not None:
+            log.spans["tcp_" + key] = [source, time.monotonic_ns()]
 
 
 def clock_id():
@@ -87,6 +91,7 @@ def observe(run, address, timeout, ready=None):
                         or agent["exit_code"] != -9):
                     raise ValueError("invalid agent or victim clock identity")
                 result["exit_code"] = agent["exit_code"]
+                result["timing_version"] = 1
                 stages.update({name: agent[name] for name in PHASES[:3]})
                 sources.update(stages)
             stages[expected] = received

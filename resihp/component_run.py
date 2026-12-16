@@ -23,6 +23,7 @@ REFERENCE_COMMITS = (
     "2eb75132b175ec77a88021f28cf3506c07229bcd",
     "82e1a2d8cab3827a8627e59d6f9b4daae435c2cd",
     "46cbee1855a68d6b4eb339f41ad35f36a458c36a",
+    "d78bcbc70d5e078a0c90f2a144e338e042c1ebc2",
 )
 RETRYABLE = (*NATIVE, "m1")
 SERIES = "ckpt14-scale-731d83dd-w"

@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -129,8 +130,15 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
         return dict(minimum_free_bytes=ckpt_io.M2_MIN_FREE, available_bytes=ckpt_io.M2_MIN_FREE)
 
     monkeypatch.setattr(ckpt_io, "check_space", check_rotated)
-    marks = []
-    monkeypatch.setattr(component_clock, "mark", lambda log, key, *args: marks.append(key))
+    sources = {}
+
+    def send(name):
+        # No per-step JSONL, even at the final marker.
+        assert not (workspace.parent / "m3b/attempts/1/events/rank-0.jsonl").exists()
+        sources[name] = time.monotonic_ns()
+        return sources[name]
+
+    monkeypatch.setattr(component_clock, "send", send)
 
     def launch(stage, attempt, count, **spec):
         # Each generation receives a fresh environment from the agent.
@@ -147,6 +155,8 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
                                                     stage=stage, env={}, **spec))
         monkeypatch.setenv("RESIHP_RUN_DIR", str(run))
         monkeypatch.setenv("RESIHP_ATTEMPT", str(attempt))
+        monkeypatch.setenv("RESIHP_COMPONENT_STAGE", stage)
+        monkeypatch.setenv("RESIHP_SPAWN_NS", str(time.monotonic_ns()))
         loaded = SimpleNamespace(train=replace(c, iterations=count), failures=[FailureEvent(6, 33)] if spec else [])
         qwen_worker.train(loaded, None, torch.device("cpu"))
         issues = []
@@ -170,8 +180,59 @@ def test_component_worker_uses_last_save_and_resumes_at_seven(group, workspace, 
     assert [e["optimizer_step"] for e in resumed["commit"]] == list(range(7, 15))
     assert resumed["commit"][0]["samples"][0][0] == 6
     assert not resumed["checkpoint_save"] and not resumed["replay"]
-    assert marks[:5] == ["worker_ready", "world_ready", "groups_ready", "load_start", "load_done"]
-    assert marks[5:] == ["step_start", "commit"] * 8
+    assert list(sources) == list(component_clock.PHASES[5:])
+    check_worker_timing(resumed, sources)
+
+
+def check_worker_timing(events, sources):
+    """Real CPU worker intervals, synthetic multi-host prefix and signed TCP jitter."""
+    from resihp.component_timing import recovery_timing
+
+    event, = events["restart_timing"]
+    spans = event["spans_ns"]
+    assert spans["optimizer_build"][1] <= spans["adam_state_alloc"][0]
+    assert spans["tcp_commit_14"][1] <= event["flush_ns"][0]
+    # CPU/Gloo skips the accelerator inventory exchange.
+    spans["device_check_sync"] = [spans["tcp_world_ready"][1]] * 2
+    first = dict(nodes=["a"], node_timing_ns=[[10, 50]],
+                 reap_timing=dict(notify_ns=[12, 20], evidence_ns=[20, 21], kill_reap_ns=[21, 45]))
+    spawn = event["spawn_ns"]
+    second = dict(nodes=["b"], node_timing_ns=[[spawn-100, spawn-80]], physical=[0],
+                  loads=events["checkpoint_load"], restart_timing=[event])
+    login = dict(cleanup_check_ns=[5, 6], prepare_ns=[6, 9], notify_ns=[9, 15])
+    observed = {key: t + 500_000 for key, t in sources.items()}
+    observed["commit_7"] -= 17
+    observed["commit_14"] += 23
+    observed.update(injected=spawn+497_000, supervisor=spawn+498_000, restart=spawn+499_000)
+    raw = dict(clock=dict(stages_ns=observed, sources_ns=dict(sources, supervisor=12, restart=9),
+                          timing_version=1), attempts=[first, second], slurm=dict(restart_timing=login),
+               steps=[dict(iteration=c["iteration"], workers=[dict(start_ns=s["monotonic_ns"],
+                           end_ns=c["monotonic_ns"], compute_only_s=c["compute_only_s"])])
+                      for s, c in zip(events["step_start"], events["commit"])])
+    timing = recovery_timing(raw)
+    assert timing["before_worker"]["probe_to_spawn_ns"] == 80
+    assert timing["before_worker"]["launch_uncovered_ns"] == 900
+    assert timing["before_worker"]["drain_uncovered_ns"] == 971
+    for name, jitter in (("commit_7", -17), ("commit_14", 23)):
+        w = timing["windows"][name]
+        assert w["worker_harness_ns"] > 0
+        assert w["receipt_delta_ns"] == jitter
+        prefix = timing["before_worker"]
+        assert w["wall_minus_timers_ns"] == (w["worker_uncovered_ns"] + jitter
+                                             + prefix["drain_uncovered_ns"] + prefix["launch_uncovered_ns"])
+        assert w["wall_ns"] == (w["prefix_ns"] + w["worker_operations_ns"] + w["worker_harness_ns"]
+                                + w["worker_uncovered_ns"] + jitter)
+        assert w["wall_ns"] == w["timers_ns"] + w["wall_minus_timers_ns"]
+    assert timing["steps"][0]["receipt_delta_ns"] == -17
+    raw["steps"][0]["workers"][0]["compute_only_s"] += .1
+    with pytest.raises(ValueError, match="compute timer"):
+        recovery_timing(raw)
+    spans["optimizer_build"][0] = spans["model_build"][0]
+    with pytest.raises(ValueError, match="overlapping"):
+        recovery_timing(raw)
+    del spans["adam_state_alloc"]
+    with pytest.raises(ValueError, match="timer names"):
+        recovery_timing(raw)
 
 
 def test_three_saves_and_lr_floor(group, workspace):

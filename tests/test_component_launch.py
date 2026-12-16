@@ -131,7 +131,10 @@ def test_node_zero_rank_seven_exit_and_restart(tmp_path, monkeypatch):
                 monitor = pool.submit(cluster.monitor, children, membership.connect(host, supervisor.port),
                                       log_dir, None if generation else 7, 40_000_000)
                 codes = supervisor.serve_checkpoint(timeout=120, clock=clock, mid_step=True)
-                monitor.result(timeout=5)
+                receipt = monitor.result(timeout=5)
+                if not generation:
+                    assert receipt[1] >= receipt[0] > 0
+                    assert clock.reap_timing["evidence_ns"][1] == clock.reap_timing["kill_reap_ns"][0]
                 assert codes == {r: 0 if generation else -9 for r in (0, 7)}
                 assert clock.targets == ([] if generation else [7])
             except BaseException:
@@ -150,6 +153,13 @@ def test_node_zero_rank_seven_exit_and_restart(tmp_path, monkeypatch):
     record = json.loads((tmp_path / "component_clock.json").read_text())
     stamps = record["stages_ns"]
     assert tuple(stamps) == component_clock.PHASES
+    assert record["timing_version"] == 1
+    for end in ("commit_7", "commit_14"):
+        src = record["sources_ns"]
+        wall = stamps[end] - stamps["injected"]
+        worker = src[end] - src["worker_ready"]
+        print(f"CPU loopback {end} wall_ns={wall} rank0_ns={worker} "
+              f"receipt_delta_ns={stamps[end] - stamps['worker_ready'] - worker}")
     assert stamps["injected"] - stamps["target_start"] >= 40_000_000
     assert record["fault_rank"] == 7 and record["exit_code"] == -9
     assert list(stamps.values()) == sorted(stamps.values())

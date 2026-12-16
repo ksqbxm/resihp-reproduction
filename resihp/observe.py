@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -11,14 +12,43 @@ def root():
     return Path(os.environ["RESIHP_RUN_DIR"])
 
 
+@contextmanager
+def timed(spans, name):
+    """Host intervals only. Never synchronize the device to take a timestamp."""
+    if spans is None:
+        yield
+        return
+    start = time.monotonic_ns()
+    yield
+    spans[name] = [start, time.monotonic_ns()]
+
+
 class Events:
-    def __init__(self, rank):
+    def __init__(self, rank, *, deferred=False):
         self.rank, self.sequence = rank, 0
         self.attempt = int(os.environ.get("RESIHP_ATTEMPT", 0))
+        self.generation = self.attempt
+        self.pending = [] if deferred else None
+        self.spans = {} if deferred else None
+        if not deferred:
+            self._open()
+
+    def _open(self):
         directory = root() / "attempts" / str(self.attempt) / "events"
         directory.mkdir(parents=True, exist_ok=True)
-        self.fp = (directory / f"rank-{rank}.jsonl").open("x", encoding="utf-8")
-        self.generation = self.attempt
+        self.fp = (directory / f"rank-{self.rank}.jsonl").open("x", encoding="utf-8")
+
+    def flush_deferred(self):
+        if self.pending is None:
+            return
+        start = time.monotonic_ns()
+        self._open()
+        for row in self.pending:
+            self.fp.write(json.dumps(row, allow_nan=False) + "\n")
+        self.fp.flush()
+        self.pending = None
+        self.write("restart_timing", spans_ns=self.spans, flush_ns=[start, time.monotonic_ns()],
+                   spawn_ns=int(os.environ["RESIHP_SPAWN_NS"]))
 
     def write(self, event, **data):
         self.sequence += 1
@@ -34,6 +64,9 @@ class Events:
             host=socket.gethostname(),
             **data,
         )
+        if self.pending is not None:
+            self.pending.append(row)
+            return
         self.fp.write(json.dumps(row, allow_nan=False) + "\n")
         self.fp.flush()
 

@@ -165,6 +165,9 @@ def agent(
                                  TORCHELASTIC_USE_AGENT_STORE="True", TORCHELASTIC_RESTART_COUNT="0",
                                  CK14_NATIVE_DIR=str(vendor), PYTHONPATH=native_pythonpath(vendor))
             with (log_dir / f"rank_{rank}.out").open("w", encoding="utf-8") as stream:
+                if (os.environ.get("RESIHP_COMPONENT_STAGE") in ("m3a", "m3b")
+                        and os.environ.get("RESIHP_ATTEMPT") == "1"):
+                    cache_env["RESIHP_SPAWN_NS"] = str(time.monotonic_ns())
                 children[rank] = subprocess.Popen(
                     [sys.executable, "-m", *worker],
                     env={
@@ -186,7 +189,10 @@ def agent(
             if victim in children:
                 spec = json.loads((config_path.parent / "soft-spec.json").read_text())
                 delay_ns = round(spec["reference_step_s"] * spec["offset"] * 1e9)
-        monitor(children, store, log_dir, victim, delay_ns)
+        receipt_ns = monitor(children, store, log_dir, victim, delay_ns)
+        if receipt_ns:
+            with (log_dir.parent / "nodes" / f"{node_id}.log").open("a") as f:
+                print("exit_receipts_ns", *receipt_ns, file=f)
     finally:
         cleanup_children(children.values())
     return {rank: int(child.returncode) for rank, child in children.items()}
@@ -195,6 +201,7 @@ def agent(
 def monitor(children, store, log_dir, victim=None, delay_ns=0):
     """Poll real child exit. Only the targeted child's own agent can inject."""
     running, requested = dict(children), set()
+    receipts = []
     target_start = injected = None
     while running:
         if victim in running and injected is None:
@@ -220,7 +227,9 @@ def monitor(children, store, log_dir, victim=None, delay_ns=0):
                     evidence["requested_kill"] = rank in requested
                 # Publish before any NFS log write. The receipt still precedes agent exit.
                 store.set(EXIT_KEY.format(rank=rank), str(int(code)))
-                if os.environ.get("RESIHP_RUN_DIR"):
+                if victim is not None:
+                    receipts.append(dict(rank=rank, pid=child.pid, code=code, **evidence))
+                elif os.environ.get("RESIHP_RUN_DIR"):
                     with (log_dir / f"exit-{rank}.json").open("w") as f:
                         json.dump(dict(rank=rank, pid=child.pid, code=code, **evidence), f)
                 del running[rank]
@@ -231,6 +240,14 @@ def monitor(children, store, log_dir, victim=None, delay_ns=0):
         if target_start is not None and injected is None:
             interval = min(interval, max(0, (target_start + delay_ns - time.monotonic_ns()) / 1e9))
         time.sleep(interval)
+    # NFS must not delay the next local kill/poll. These writes can overlap
+    # reaping on other nodes, so retain their intervals per agent only.
+    if receipts and os.environ.get("RESIHP_RUN_DIR"):
+        start = time.monotonic_ns()
+        for row in receipts:
+            with (log_dir / f"exit-{row['rank']}.json").open("w") as f:
+                json.dump(row, f)
+        return [start, time.monotonic_ns()]
 
 
 # --- the controller -----------------------------------------------------------------
@@ -289,7 +306,8 @@ def controller(
         else:
             codes = supervisor.serve(timeout=timeout, clock=clock)
         if clock:
-            clock.events.write("exit_codes", codes=codes)
+            details = dict(reap_timing=clock.reap_timing) if hasattr(clock, "reap_timing") else {}
+            clock.events.write("exit_codes", codes=codes, **details)
             return codes, clock.targets
         return codes, scheduled
     finally:

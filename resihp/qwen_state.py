@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 
 from .checkpoint import CheckpointError
+from .observe import timed
 from .parallel.pp import PipelineRuntime
 from .parallel.reshard import ReshardError
 from .qwen import QwenStage, QwenUpdate
@@ -35,31 +36,39 @@ class Run:
         *,
         gradient_groups,
         initialize=True,
+        spans=None,
     ):
         stage = stage_of(plan, rank)
         if stage is None:
             return None
         self = cls()
         stages = [s for s in plan.stages if s.replica_id == stage.replica_id]
-        self.stage = QwenStage(
-            plan.config,
-            range(*stage.layer_range),
-            stage == stages[0],
-            stage == stages[-1],
-            tp_group,
-            device,
-            initialize=initialize,
-        )
-        self.runtime = PipelineRuntime(
-            self.stage,
-            rank=rank,
-            replica_id=stage.replica_id,
-            assignment=dp_assignment(plan),
-            group=executor_group,
-            boundary_groups=boundaries,
-            optimizer=QwenUpdate(self.stage, executor_group, plan, rank, gradient_groups),
-        )
-        self.samples = Samples(plan.config)
+        with timed(spans, "model_build"):
+            self.stage = QwenStage(
+                plan.config,
+                range(*stage.layer_range),
+                stage == stages[0],
+                stage == stages[-1],
+                tp_group,
+                device,
+                initialize=initialize,
+            )
+        with timed(spans, "assignment"):
+            assignment = dp_assignment(plan)
+        with timed(spans, "optimizer_build"):
+            optimizer = QwenUpdate(self.stage, executor_group, plan, rank, gradient_groups)
+        with timed(spans, "pipeline_build"):
+            self.runtime = PipelineRuntime(
+                self.stage,
+                rank=rank,
+                replica_id=stage.replica_id,
+                assignment=assignment,
+                group=executor_group,
+                boundary_groups=boundaries,
+                optimizer=optimizer,
+            )
+        with timed(spans, "samples_open"):
+            self.samples = Samples(plan.config)
         self.cursor = plan.step
         self.effective_tokens = 0
         return self
@@ -102,12 +111,16 @@ def gather(value, group):
     return values
 
 
-def commit_progress(run, plan, group):
+def commit_progress(run, plan, group, *, spans=None):
     """Commit a complete optimizer update and its sample witnesses on every survivor."""
     progress = None
     if run:
         progress = (run.cursor, run.runtime.optimizer.completed, run.effective_tokens)
+    if spans is not None:
+        start = time.monotonic_ns()
     records = gather((progress, run.runtime.sample_witnesses if run else []), group)
+    if spans is not None:
+        gathered = time.monotonic_ns()
     steps = {p for p, _ in records if p is not None}
     if len(steps) != 1:
         raise CheckpointError("inconsistent commit cursor or token count")
@@ -120,6 +133,9 @@ def commit_progress(run, plan, group):
     )
     if run:
         run.effective_tokens = tokens + sum(row[1] for row in batch)
+    if spans is not None:
+        spans[f"commit_gather_{cursor}"] = [start, gathered]
+        spans[f"commit_verify_{cursor}"] = [gathered, time.monotonic_ns()]
     return cursor
 
 

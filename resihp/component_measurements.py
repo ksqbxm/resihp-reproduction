@@ -30,7 +30,8 @@ def _attempt(run, spec, config, attempt, physical, hosts, data, issues):
         raise ValueError(f"invalid generation or log: {issues}")
     if spec["stage"] in NATIVE:
         return native_attempt(events, spec, nodes, endpoint)
-    codes = one(events, "exit_codes", attempt)["codes"]
+    exit_event = one(events, "exit_codes", attempt)
+    codes = exit_event["codes"]
     plan = fixed_plan(config, len(ranks), initial)
     check_plan_layout(plan, physical)
     layout_hash = plan.digest
@@ -64,8 +65,12 @@ def _attempt(run, spec, config, attempt, physical, hosts, data, issues):
         if events["commit"] or events["finished"] or events["checkpoint_save"]:
             raise ValueError("missed the requested in-step failure")
         record["agent"] = read(folder / f"ranks/exit-{victim}.json")
+        if "reap_timing" in exit_event:
+            record["reap_timing"] = exit_event["reap_timing"]
         record["peer_errors"] = events["error"]
         return record, [], {}
+    if m3 and events.get("restart_timing"):
+        record["restart_timing"] = sorted(events["restart_timing"], key=lambda e: e["rank"])
     if events["error"] or events["failure_detected"]:
         raise ValueError(f"unexpected worker error: {events['error'][:1]}")
     compare("finished ranks", ranks, sorted(e["rank"] for e in events["finished"]
@@ -118,4 +123,13 @@ def collect(run):
         result.update(clock=read(run / "component_clock.json"),
                       **{key: spec[key] for key in ("checkpoint_path", "reference_step_s", "sources",
                                                      "sequence", "sequence_sha256", "fault_rank", "offset")})
+        if "timing_version" in result["clock"]:
+            for i, attempt in enumerate(attempts):
+                keys = ["probe_start_ns", "probe_end_ns"] if i else ["exit_receipts_ns"]
+                attempt["node_timing_ns"] = []
+                for node in range(len(attempt["nodes"])):
+                    lines = (run / f"attempts/{i}/nodes/{node}.log").read_text().splitlines()
+                    rows = [line.split() for line in lines if line.startswith(tuple(keys))]
+                    compare("node timing markers", keys, [row[0] for row in rows])
+                    attempt["node_timing_ns"].append([int(t) for row in rows for t in row[1:]])
     return result

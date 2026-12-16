@@ -218,7 +218,10 @@ def launch(run, plan, *, smoke=False, timeout=1800):
             if smoke:
                 command = [str(rdzv / "tcp"), ",".join(hosts), *command]
             if attempt:
-                component_clock.send("restart", env["RESIHP_CLOCK"])
+                restart = component_clock.send("restart", env["RESIHP_CLOCK"])
+                record["restart_timing"] = dict(cleanup_check_ns=[drained, checked],
+                                                prepare_ns=[checked, restart],
+                                                notify_ns=[restart, time.monotonic_ns()])
             current = (folder, hosts)
             group = []
             for job in plan["jobids"]:
@@ -226,7 +229,9 @@ def launch(run, plan, *, smoke=False, timeout=1800):
                 if subset:
                     group.append(submit(job, subset, "smoke" if smoke else "train", command, attempt))
             wait(group)
+            drained = time.monotonic_ns()
             issues = cleanup_issues(*current)
+            checked = time.monotonic_ns()
             current = None
             if issues:
                 record["cleanup_issues"] = issues

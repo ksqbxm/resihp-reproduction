@@ -126,7 +126,11 @@ def test_split_restart_and_provenance(tmp_path, monkeypatch):
     write(tmp_path / "configs/soft-spec.json", dict(fault_rank=9))
     fired, started = [], []
     endpoint = "10.0.0.2:3333"
-    monkeypatch.setattr(slurm_steps.component_clock, "send", lambda event, addr: fired.append((event, addr)))
+    def send(event, addr):
+        fired.append((event, addr))
+        return slurm_steps.time.monotonic_ns()
+
+    monkeypatch.setattr(slurm_steps.component_clock, "send", send)
 
     class FakeStep:
         def __init__(self, job, nodes, role, command, env, wake):
@@ -165,6 +169,9 @@ def test_split_restart_and_provenance(tmp_path, monkeypatch):
                        ("train", "11", post), ("train", "11", post)]
     raw = dict(slurm=read(tmp_path / "slurm.json"), jobid="11", fault_rank=9,
                attempts=[dict(nodes=hosts), dict(nodes=post)])
+    timers = raw["slurm"]["restart_timing"]
+    stamps = [t for key in ("cleanup_check_ns", "prepare_ns", "notify_ns") for t in timers[key]]
+    assert stamps == sorted(stamps) and stamps[1] == stamps[2] and stamps[3] == stamps[4]
     assert component_results.slurm_provenance(raw)["steps"][-1]["attempt"] == 1
     raw["slurm"]["plan"]["excluded_nodes"] = ["z"]
     assert component_results.slurm_provenance(raw)["excluded_nodes"] == ["z"]

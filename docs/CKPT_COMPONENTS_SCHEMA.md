@@ -61,6 +61,20 @@ NFSv3 修复后的 attempts[].endpoint 额外包含 transport=tcp、agents、boo
 - wall_s 为 injected 至 commit_14，phase_ns 总和必须与该纳秒差精确相等。time_to_first_commit_s 截至 commit_7。restart_init_s 为进程、world、组、模型与优化器之和。warmup 逐列给出前 3 步相对 steady（10–14 步中位数）的有符号增量，保留负值。它们和 step 时长重叠，不能再次加入墙钟。训练步统计一直用 rank 0 本地时钟，墙钟分解一直用观察时钟。
 - 分项原始 measurements.json 的 steps[].workers 保存所有 rank 的训练证据及样本见证，attempts 含退出码、加载和恢复记录，storage 含保存、空间与清理记录。验收从原始证据重算，逐步查齐 rank、连续优化器步、GBS 个不重不漏且顺序正确的样本、有效 token、有限损失、显存和跨分项相同样本哈希。启动成功、done 文件或零退出码均不足以通过。
 
+## M3a、M3b 重启计时复核
+
+含 `clock.timing_version = 1` 的新测量可直接查看 M3 的 `measurements/measurements.json` 中的 `recovery_timing`。完整包在 `restarts.m3a.recovery_timing` 和 `restarts.m3b.recovery_timing` 增补下列字段。旧包只有接收端分段，不能事后推断各项开销。M1、M2、M4、原生参考和固定版本的 C1 口径不变。
+
+- `windows.commit_7` 与 `windows.commit_14` 分别从故障注入到首次恢复提交、最后一次提交。两者共用起点，不可相加。预读及其屏障、注入前这一步已经执行的时间、最后一条提交后的收尾、压包与校验均不在这两个窗口内。原始 `wall_s` 和 `time_to_first_commit_s` 仍含实际等待。
+- 观察端相邻时间戳之差的和等于首尾之差，单凭这点无法检出内部漏计。独立分项和 `timers_ns` 只采用观察端的检测和通知，接着使用 supervisor 记录的事件写入与杀进程到回收、登录节点清理核验和重启准备、重启头节点容器内探测、会合和 rank 0 启动、rank 0 的各段操作和测量开销。不同主机之间只比较时长。每个计时区间均有原始起止时间，按本进程事件顺序校验，拒绝缺项、负时长和重叠。
+- `wall_minus_timers_ns = wall_ns - timers_ns` 保留符号。它等于 `before_worker.drain_uncovered_ns + before_worker.launch_uncovered_ns + worker_uncovered_ns + receipt_delta_ns`。前两项主要覆盖旧容器和 Slurm step 排空、调度和新容器启动、日志收尾以及跨机通知边界差。第三项为 rank 0 发送端窗口内没有单列计时器的间隙。最后一项是接收端与发送端从 worker_ready 到该次提交的时长之差，可能为负。校验器核对这条等式，保留实际残差，不把残差填入训练时间。
+- `prefix_ns` 为注入至 worker_ready 的观察端时长。`worker_ns` 为 rank 0 发送端从 worker_ready 到提交的时长，等于 `worker_operations_ns + worker_harness_ns + worker_uncovered_ns`。外层墙钟等于 `prefix_ns + worker_ns + receipt_delta_ns`。窗口关闭的那次 TCP 发送从发送端终点才开始，只有后续窗口计入它。
+- `before_worker.kill_reap_ns` 从发出全停请求到 supervisor 确认所有旧进程退出。旧进程销毁设备上下文，没有单独的驱动显存释放完成事件，不能把此项当作纯显存释放耗时。`probe_to_spawn_ns` 从容器探测结束到拉起首个 worker，含会合。`rank0_bootstrap_ns` 从父进程调用 Popen 前到 worker_ready，含解释器导入、设备选择及初检。
+- `rank0_ns` 给出本地主机调用时长。模型参数、优化器和 FP32 主副本、流水线、数据打开分别计入 model_build、optimizer_build、pipeline_build、samples_open。Adam 状态分配 adam_state_alloc 位于加载之内，与 index_read_parse、shards_read_install、install_sync 一起落在逐卡 load_s 的边界内。load_consensus 是安装之后的跨卡进度确认。不能把这些子项与 load_s 或观察端 load 叠加。未新增设备同步，异步设备工作可能在后续同步点才完成。
+- `steps` 逐步给出发送端 step_start 到 commit 的操作、测量开销、未覆盖时间和接收时差。train、device_sync、commit_gather、commit_verify 对应训练调用、已有设备同步、提交进度与样本见证交换、提交校验。device_check_sync 是组建通信组前的设备信息交换。这些调用包含训练依赖或在等其他卡，全部保留并单列。不能把同步时长全部当作测试开销扣除。
+- `worker_harness_ns` 只合计 rank 0 在窗口内的 TCP 标记发送、运行环境与布局取证、就绪通知和步起止取证。`harness` 另列控制端写事件、发送通知、登录端核验和准备、各节点退出回执与容器探测、逐卡延后刷新日志。节点数组按本次 attempt 的 nodes 顺序，逐卡数组按逻辑 rank。多节点写入与等待可以并行，不能对这些数组求和后从墙钟扣减。实测耗时无法直接还原完全移除测量代码的反事实时长。
+- 原始区间保存在每次 M3 的 `measurements/measurements.json` 中，分别位于 attempts[0].reap_timing、slurm.restart_timing、两代 node_timing_ns 和 attempts[1].restart_timing。后者的 spans_ns 逐卡记录原始起止纳秒。新一代 worker 在 shutdown 后才打开并刷新事件文件，flush_ns 截至缓存事件写出，不含计时行本身。异常路径也尝试刷新，强杀可能丢失缓冲，证据不齐不能通过校验。故障前一代的 worker 日志仍即时写。
+
 ## 跨仓防复发检查
 
 SOFT 的 handoff_rank0_dataloader.md 记录了 rank 0 缺 loader 导致 do_train=False 广播的静默空跑，相关修复为 54ffab8。ckpt 主运行时和 ResiHP 都从 Samples 的只读 mmap 按游标取数，无此布尔广播；Chameleon 的独立数据及控制流程也没有这条 Megatron 路径。原生参考要求 rank 0 有数据，且每个 rank 实际完成 20 次更新。四者仍可能因输入不足、配置或导出器只看结束状态而误收空跑。ckpt 强制核验实际更新数、样本和提交。其余三仓建议同样核对每段新增和累计样本。本次只读排查，未修改其他仓库。

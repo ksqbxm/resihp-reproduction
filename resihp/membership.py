@@ -207,7 +207,8 @@ class Supervisor:
                         evidence = json.loads(self.store.get(component_clock.DEATH))
                         if [evidence["fault_rank"]] != targets or evidence["exit_code"] != -9:
                             raise RuntimeError("invalid agent exit report")
-                        component_clock.send("supervisor", agent=evidence)
+                        notify_start = component_clock.send("supervisor", agent=evidence)
+                        notify_end = time.monotonic_ns()
                         clock.targets.extend(targets)
                         clock.events.write("injection", event_id=event.event_id,
                                            iteration=event.after_iteration, failed_ranks=targets, targets=targets)
@@ -216,6 +217,8 @@ class Supervisor:
                     clock.events.write("failure_detected", event_id=event.event_id,
                                        iteration=event.after_iteration, targets=targets)
                     stopping = True
+                    if mid_step:
+                        kill_start = time.monotonic_ns()
                     self.kill_all()
                 if mid_step and stopping:
                     bad = any(code == 0 or (rank in clock.targets and code != -9)
@@ -231,6 +234,10 @@ class Supervisor:
                 time.sleep(POLL_SECONDS)
             if mid_step and stopping and self.store.check([component_clock.EARLY]):
                 raise RuntimeError("peer process exited before agent detection")
+            if mid_step and stopping:
+                clock.reap_timing = dict(notify_ns=[notify_start, notify_end],
+                                         evidence_ns=[notify_end, kill_start],
+                                         kill_reap_ns=[kill_start, time.monotonic_ns()])
             if not stopping:
                 # Rank 0 can signal its last commit between poll() and _reap().
                 clock.poll(self.store)

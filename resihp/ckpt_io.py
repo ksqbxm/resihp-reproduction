@@ -193,11 +193,12 @@ def save(run, path, plan, group, writer, *, slot=None, reserved=False):
                 shard_write_s=(shard_end - started) / 1e9 if active else 0.0)
 
 
-def load(run, path, plan, group, device):
+def load(run, path, plan, group, device, *, spans=None):
     """Install only this worker's logical slices, using the saved optimizer/data cursor."""
     import torch
 
     from .checkpoint import CheckpointError
+    from .observe import timed
     from .qwen_state import gather, parse_index, prepare_optimizer, read_shards
 
     path = Path(path)
@@ -205,20 +206,25 @@ def load(run, path, plan, group, device):
     started_unix = time.time_ns()
     started = time.monotonic_ns()
     try:
-        data = path.read_bytes()
-        index, _ = parse_index(data, plan, plan, restart=True)
-        prepare_optimizer(run, index["step"], index["effective_tokens"])
-        fields, tensor_bytes = read_shards(run, plan.config, path, index)
-        if torch.device(device).type == "cuda":
-            torch.cuda.synchronize(device)
+        with timed(spans, "index_read_parse"):
+            data = path.read_bytes()
+            index, _ = parse_index(data, plan, plan, restart=True)
+        with timed(spans, "adam_state_alloc"):
+            prepare_optimizer(run, index["step"], index["effective_tokens"])
+        with timed(spans, "shards_read_install"):
+            fields, tensor_bytes = read_shards(run, plan.config, path, index)
+        with timed(spans, "install_sync"):
+            if torch.device(device).type == "cuda":
+                torch.cuda.synchronize(device)
         end = time.monotonic_ns()
         progress = (run.cursor, run.effective_tokens)
     except Exception as exc:
         error = f"rank {run.runtime.rank}: {exc}"
-    reports = gather((error, progress), group)
-    failures = [msg for msg, _ in reports if msg]
-    if failures or len({state for _, state in reports}) != 1:
-        raise CheckpointError("; ".join(failures) or "inconsistent restart progress")
+    with timed(spans, "load_consensus"):
+        reports = gather((error, progress), group)
+        failures = [msg for msg, _ in reports if msg]
+        if failures or len({state for _, state in reports}) != 1:
+            raise CheckpointError("; ".join(failures) or "inconsistent restart progress")
     return dict(duration_s=(end - started) / 1e9, start_ns=started, end_ns=end, index_bytes=len(data),
                 start_unix_ns=started_unix,
                 bytes=tensor_bytes + len(data), tensor_bytes=tensor_bytes,

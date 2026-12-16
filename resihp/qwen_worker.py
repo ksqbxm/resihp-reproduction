@@ -11,7 +11,7 @@ import torch
 from .control import ConsistentStop, ControlPlane
 from .eval_contract import RUN_ENV
 from .memory import common_device_runtime, estimate_memory, qwen_memory_budget
-from .observe import Events
+from .observe import Events, timed
 from .plan import build_plan, InfeasiblePlan
 from .planner.pp import peak_in_flight
 from .recovery import initial_run
@@ -59,7 +59,12 @@ def train(loaded, path, device):
     from .observe import root
 
     rank = int(os.environ["RANK"])
-    log = Events(rank)
+    # The killed generation must publish evidence before injection. Only the
+    # bounded eight-step replacement can defer worker JSONL until shutdown.
+    deferred = (os.environ.get("RESIHP_COMPONENT_STAGE") in ("m3a", "m3b")
+                and os.environ.get("RESIHP_ATTEMPT") == "1")
+    log = Events(rank, deferred=deferred)
+    spans = log.spans
     c = loaded.train
     phase, step = "initialize", 0
     try:
@@ -117,9 +122,10 @@ def train(loaded, path, device):
             mark(log, "worker_ready")
         if ckpt:
             log.write("comm_start")
-        ctl = ControlPlane.initialize(
-            vocab_size=c.vocab, sequence_length=c.seq, memory_budget=budget
-        )
+        with timed(spans, "world_init"):
+            ctl = ControlPlane.initialize(
+                vocab_size=c.vocab, sequence_length=c.seq, memory_budget=budget
+            )
         if m3:
             mark(log, "world_ready")
         ctl.phase_observer = lambda name, duration: log.write(
@@ -128,7 +134,8 @@ def train(loaded, path, device):
         if actual is not None:
             phase = "runtime_validation"
             devices = [None] * ctl.world_size
-            torch.distributed.all_gather_object(devices, actual, group=ctl.world_group)
+            with timed(spans, "device_check_sync"):
+                torch.distributed.all_gather_object(devices, actual, group=ctl.world_group)
             if spec.get("_source"):
                 capacity = common_device_runtime(devices, spec["image"])["memory_bytes"]
             else:
@@ -137,16 +144,18 @@ def train(loaded, path, device):
                 capacity, int(spec.get("env", {}).get("NU_PREALLOC_VRAM_GB", 0)), budget
             )
             phase = "initialize"
-        log.write(
-            "runtime",
-            reference_runtime=actual,
-            runtime=runtime_identity(),
-            local_rank=int(os.environ.get("LOCAL_RANK", 0)),
-            capacity_bytes=actual["memory_bytes"] if actual else None,
-            memory_budget_bytes=budget,
-        )
+        with timed(spans, "runtime_evidence"):
+            log.write(
+                "runtime",
+                reference_runtime=actual,
+                runtime=runtime_identity(),
+                local_rank=int(os.environ.get("LOCAL_RANK", 0)),
+                capacity_bytes=actual["memory_bytes"] if actual else None,
+                memory_budget_bytes=budget,
+            )
         if ckpt:
-            plan = ckpt_training.fixed_plan(c, ctl.world_size, step)
+            with timed(spans, "plan_build"):
+                plan = ckpt_training.fixed_plan(c, ctl.world_size, step)
             c = plan.config
         else:
             plan = build_plan(
@@ -160,7 +169,8 @@ def train(loaded, path, device):
                     compare("initial PP placement", spec["initial_layer_ranges"][stage.stage_id],
                             list(stage.layer_range))
             compare("initial active ranks", list(range(c.world_size)), list(plan.active_ranks))
-        ctl.build_training_groups(plan)
+        with timed(spans, "groups_init"):
+            ctl.build_training_groups(plan)
         if m3:
             mark(log, "groups_ready")
         ctl.attach_run(
@@ -178,30 +188,42 @@ def train(loaded, path, device):
             checkpoint_path=path,
             device=device,
         )
-        placement(log, plan, ctl.training_run)
+        with timed(spans, "placement_evidence"):
+            placement(log, plan, ctl.training_run)
         schedule = {} if restart or components else {e.after_iteration: e for e in loaded.failures}
         failed = ()
-        log.write("train_ready", iteration=step)
-        if rank == 0:
-            ctl.store.set("experiment/train_ready", "1")
+        with timed(spans, "ready_evidence"):
+            log.write("train_ready", iteration=step)
+            if rank == 0:
+                ctl.store.set("experiment/train_ready", "1")
         if m3 and not restart:
             # Finish all preload evidence before starting the injection clock.
             torch.distributed.barrier(group=ctl.world_group)
         for step in range(step + 1, c.iterations + 1):
             phase = "training"
             run = ctl.training_run
+            if spans is not None:
+                evidence_start = time.monotonic_ns()
             if device.type == "cuda" and not (restart and step == plan.step + 1):
                 torch.cuda.reset_peak_memory_stats(device)
             log.write("step_start", iteration=step)
+            if spans is not None:
+                spans[f"start_evidence_{step}"] = [evidence_start, time.monotonic_ns()]
             if m3:
                 mark(log, "step_start", step, ctl.store)
             compute_start = time.monotonic_ns()
             loss = ctl.training_step()
             if loss is not None and not math.isfinite(loss):
                 raise FloatingPointError("non-finite loss")
+            if spans is not None:
+                sync_start = time.monotonic_ns()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
-            compute_only_s = (time.monotonic_ns() - compute_start) / 1e9 if run else None
+            compute_end = time.monotonic_ns()
+            compute_only_s = (compute_end - compute_start) / 1e9 if run else None
+            if spans is not None:
+                spans[f"train_{step}"] = [compute_start, sync_start]
+                spans[f"device_sync_{step}"] = [sync_start, compute_end]
             phase = "commit"
             # Gate the write using the existing progress collective. No shard can
             # start before rank 0 has checked free space. Keep df out of save_s.
@@ -223,7 +245,7 @@ def train(loaded, path, device):
                     space = ckpt_io.check_space(c)
                     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
                 log.write("disk_space", iteration=step, **space)
-            cursor = commit_progress(run, plan, ctl.world_group)
+            cursor = commit_progress(run, plan, ctl.world_group, spans=spans)
             if cursor != step:
                 raise RuntimeError("committed cursor differs from training step")
             save_s = 0.0
@@ -241,6 +263,8 @@ def train(loaded, path, device):
                     save_start = time.monotonic_ns()
                     ctl.commit_checkpoint(plan)
                     save_s = (time.monotonic_ns() - save_start) / 1e9
+            if spans is not None:
+                evidence_start = time.monotonic_ns()
             log.write(
                 "commit",
                 iteration=step,
@@ -261,6 +285,8 @@ def train(loaded, path, device):
             if m3:
                 if not restart:
                     raise RuntimeError("fault missed the requested training step")
+                if spans is not None:
+                    spans[f"commit_evidence_{step}"] = [evidence_start, time.monotonic_ns()]
                 mark(log, "commit", step)
             if slot is not None and step in (4, 5):
                 phase = "checkpoint_cleanup"
@@ -347,3 +373,5 @@ def train(loaded, path, device):
             status = "failed"
         log.write("error", status=status, iteration=step, phase=phase, error=repr(exc))
         raise
+    finally:
+        log.flush_deferred()

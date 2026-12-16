@@ -333,6 +333,11 @@ def audit(raw):
     if m3:
         summary.update(restart(raw, steps), preload=loads[0], load=loads[1],
                        load_s=loads[1]["duration_s"], initial_effective_tokens=next(iter(tokens)))
+        if "timing_version" in raw["clock"] or "restart_timing" in raw["attempts"][1]:
+            from .component_timing import recovery_timing
+            summary["recovery_timing"] = recovery_timing(raw)
+            if "recovery_timing" in raw:
+                compare("M3 timing summary", summary["recovery_timing"], raw["recovery_timing"])
     elif stage == "m2":
         summary.update(saves=saves_measured)
     else:
@@ -372,6 +377,13 @@ def export(run):
         print(f"[m2 step={space['iteration']}] minimum_free_bytes={space['minimum_free_bytes']} "
               f"available_bytes={space['available_bytes']}", flush=True)
     summary = audit(raw)
+    if "recovery_timing" in summary:
+        timing = summary["recovery_timing"]
+        for end, window in timing["windows"].items():
+            print(f"[{raw['stage']} injected -> {end}] " +
+                  " ".join(f"{key[:-3]}_s={value/1e9:.9f}" for key, value in window.items()), flush=True)
+        raw["recovery_timing"] = timing
+        print("M3 before worker", json.dumps(timing["before_worker"]), flush=True)
     if "step_2_20_s" in summary:
         raw["t0"] = t0_fields(summary)
         print(json.dumps(raw["t0"]), flush=True)
