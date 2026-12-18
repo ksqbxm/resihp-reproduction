@@ -3,8 +3,16 @@
 import json
 
 from resihp.chain_capacity import replay
-from resihp.chain_contract import SEQUENCES, events, map_fault, resolve_fault, stream_bytes
+from resihp.chain_contract import SEQUENCES, _spec, events, map_fault, resolve_fault, stream_bytes
 from resihp.memory import RECOVERY_LIMIT_BYTES, STEADY_LIMIT_BYTES, plan_memory
+
+
+def test_rccl_channel_limit_only_on_256_cards():
+    for world in (256, 128, 64):
+        for case in ("t0", *SEQUENCES[world]):
+            env = _spec(case, world)["env"]
+            assert env.get("NCCL_MAX_NCHANNELS") == ("16" if world == 256 else None)
+    assert "NCCL_MAX_NCHANNELS" not in _spec("smoke")["env"]
 
 
 def test_map_fault_vectors():

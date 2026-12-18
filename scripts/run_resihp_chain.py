@@ -148,7 +148,7 @@ def execute(run, case, args):
         print(f"{node} -> job {job}, ranks {8*i}-{8*i+7}", flush=True)
     token = uuid.uuid4().hex
     commands = {}
-    environment = dict(chain_contract.ENV)
+    environment = dict(spec["env"])
     if args.split_smoke:
         environment["RESIHP_CROSS_JOB_SMOKE"] = "1"
         print("Checking 16-GPU NCCL world and subgroup [0, 8] before training. See nodes/0.log.", flush=True)

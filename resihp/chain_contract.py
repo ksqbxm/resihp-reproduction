@@ -136,6 +136,10 @@ def _spec(case, world_size=256):
     width = model["layers"] // pp
     ranges = [[i * width, (i+1) * width] for i in range(pp)]
     world = tp * pp * dp
+    env = ENV.copy()
+    if world == 256:
+        # Match SOFT's RCCL cap to stay within the DCU XDP buffer limit.
+        env["NCCL_MAX_NCHANNELS"] = "16"
     layout = dict(version=2, replicas=[
         dict(replica_id=d, num_microbatches=gbs//dp, stages=[
             dict(layers=ranges[p], tp_size=tp, ranks=list(range((d*pp+p)*tp, (d*pp+p+1)*tp)))
@@ -150,7 +154,7 @@ def _spec(case, world_size=256):
                 mtti_s=600 if smoke else 600*256//world, budget_gib=30.6,
                 recovery_limit_gib=62.98, train_iters=20+9*len(seq),
                 checkpoint_interval=0, overlap_grad_reduce=False, diagnostic=False, recompute=True,
-                image=IMAGE, env=ENV, faults=seq, soft_commit=SOFT_COMMIT, contract=contract,
+                image=IMAGE, env=env, faults=seq, soft_commit=SOFT_COMMIT, contract=contract,
                 workload_id=digest(work), execution_contract_digest=digest(contract),
                 stream_source="SOFT" if seq else "none",
                 sequence_sha256=hashlib.sha256(stream_bytes(case)).hexdigest() if seq else None,
