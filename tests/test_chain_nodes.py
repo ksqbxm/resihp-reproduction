@@ -62,6 +62,13 @@ def test_priority_cross_job_fallback_rank_order_and_reuse(monkeypatch):
     assert chain_nodes.select(args, 2, 3600, [], split_smoke=True)[0] == {"n1": "11", "n3": "22"}
 
 
+def test_unusable_docker_host_is_not_selected(monkeypatch):
+    fake_slurm(monkeypatch, {"11": "11 RUNNING UNLIMITED 2 a14r4n[15-16]"},
+               {"a14r4n[15-16]": "a14r4n15\na14r4n16"},
+               {"11": "a14r4n15 TRUE_IDLE\na14r4n16 TRUE_IDLE"})
+    assert chain_nodes.select(["11"], 1, 60, ["a14r4n15"])[0] == {"a14r4n16": "11"}
+
+
 def test_time_expires_during_probes(monkeypatch):
     fake_slurm(monkeypatch, {"11": "11 RUNNING 01:00:01 1 n1"}, {"n1": "n1"}, {"11": "n1 TRUE_IDLE"})
     ticks = iter([1.0, 3.0])

@@ -206,6 +206,11 @@ def _read(lines, clock):
 def _reduce(out, spec, receipt, lines, soft_table=None):
     case, world, gbs = spec["case_id"], spec["world_size"], spec["gbs"]
     planned = events(case, world_size=world) if soft_table is None else soft_table["events"]
+    if "prefix_events" in spec:
+        n = spec["prefix_events"]
+        _check(0 < n < len(planned) == spec["full_stream_events"], "invalid fault prefix")
+        planned = planned[:n]
+        out.update(prefix_events=n, full_stream_events=spec["full_stream_events"])
     clock = 0 if soft_table is None else min(soft_table["events"][-1]["active_ranks"])
     layers = spec["model"]["layers"]
     layout = spec["initial_layout"]
@@ -222,7 +227,8 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
     if "injection" in spec:
         out["fault_injection"] = spec["injection"]
     for key in ("config_id", "workload_id", "execution_contract_digest", "soft_commit",
-                "sequence_sha256", "calibration_sha256", "recovery_limit_gib", "overlap_grad_reduce", "stream_source"):
+                "sequence_sha256", "calibration_sha256", "recovery_limit_gib", "overlap_grad_reduce",
+                "stream_source", "model_name"):
         if key in spec:
             out[key] = spec[key]
     _check(spec.get("cache_sha256", receipt["cache_sha256"]) == receipt["cache_sha256"],
@@ -427,6 +433,8 @@ def _publish(run, out):
              "各副本独立使用近似 min–max 重切，分层不计 lm_head，未在 DP 副本上统一求解（8A）。",
              "", "异构布局下按逻辑参数分片将对应持有者分组，在本地反向结束后、Adam 更新前执行同步 FP32 all-reduce，"
              "耗时计入提交间隔及稳态步长。", "", "## 测量结果", ""]
+    if "prefix_events" in out:
+        lines.append(f"本次仅测前 {out['prefix_events']} 次故障，完整序列为 {out['full_stream_events']} 次。")
     if "failure_reason" in out:
         lines.append(f"失败事件 {out['failed_fault_index']}，{out['failure_reason']}")
     if "t0" in out:
@@ -474,7 +482,7 @@ def report(run: Path) -> dict:
             raw = (run / "fault_sequence.json").read_bytes()
             _check(raw == stream_bytes(spec["case_id"])
                    and hashlib.sha256(raw).hexdigest() == spec["sequence_sha256"]
-                   and json.loads(raw)["events"] == spec["faults"], "SOFT v2 evidence mismatch")
+                   and json.loads(raw)["events"][:spec.get("prefix_events")] == spec["faults"], "SOFT v2 evidence mismatch")
         receipt = json.loads((meta / "shared_samples.json").read_bytes())
         with (meta / "events.jsonl").open(encoding="utf-8") as stream:
             _reduce(out, spec, receipt, stream)

@@ -44,6 +44,7 @@ class TrainConfig:
     initial_layer_ranges: list[list[int]] | None = None
     checkpoint_interval: int = 1
     chain: bool = False
+    chain_library: str | None = None
 
     @property
     def world_size(self) -> int:
@@ -129,7 +130,7 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
         raise ConfigError(f"missing Qwen3 fields: {sorted(extra - raw.keys())}")
     unknown = raw.keys() - _TRAIN_FIELDS - _OPTIONAL_TRAIN_FIELDS - extra
     if qwen:
-        unknown.difference_update(("lr_decay_iters", "initial_layer_ranges", "checkpoint_interval", "chain"))
+        unknown.difference_update(("lr_decay_iters", "initial_layer_ranges", "checkpoint_interval", "chain", "chain_library"))
     if unknown:
         raise ConfigError(f"训练配置包含未知字段: {sorted(unknown)}")
     values = {field: _positive_int(raw, field, "训练配置") for field in _TRAIN_FIELDS}
@@ -141,6 +142,10 @@ def _parse_train(raw: dict[str, Any]) -> TrainConfig:
         values["chain"] = raw.get("chain", False)
         if type(values["chain"]) is not bool:
             raise ConfigError("chain must be boolean")
+        if raw.get("chain_library") is not None:
+            if not values["chain"] or not isinstance(raw["chain_library"], str):
+                raise ConfigError("chain_library requires a chain and a path")
+            values["chain_library"] = raw["chain_library"]
         if values["chain"]:
             if type(raw.get("checkpoint_interval")) is not int or raw["checkpoint_interval"] != 0:
                 raise ConfigError("chain requires checkpoint_interval=0")

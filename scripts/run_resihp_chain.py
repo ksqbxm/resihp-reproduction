@@ -1,9 +1,8 @@
-"""Run ResiHP smoke, T0 and segmented 14B chains in specified Slurm allocations."""
+"""Run ResiHP smoke, T0 and segmented Qwen3 chains in specified Slurm allocations."""
 
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -12,13 +11,12 @@ import sys
 import tarfile
 import time
 import uuid
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from resihp import chain_contract, chain_gpu_smoke, chain_nodes, chain_report, chain_steps
+from resihp import chain_capacity, chain_contract, chain_gpu_smoke, chain_nodes, chain_report, chain_steps
 from resihp.sample_cache import file_hash
-
 
 RUNS = chain_contract.CACHE.parent
 
@@ -121,7 +119,17 @@ def execute(run, case, args):
     sha = args.expected_commit
     for name in ("nodes", "logs", "rdzv", "measurements"):
         (run / name).mkdir()
-    spec = chain_contract.prepare(run, case, chain_contract.CACHE, world_size=args.world_size)
+    model = getattr(args, "model", "14b")
+    prefix, library = getattr(args, "prefix_events", None), getattr(args, "library", None)
+    if case == chain_contract.SEQUENCES[args.world_size][0]:
+        checks = chain_capacity.preflight(args.world_size, model, prefix_events=prefix, library=library)
+        write(run / "cpu_preflight.json", checks)
+        if not checks["gate_ok"]:
+            raise ValueError(f"CPU gate failed at fault {checks['first_infeasible']}: {checks['detail']}")
+        print("CPU preflight OK", model, "steady margin GiB", checks["steady_margin_gib"],
+              checks.get("warning", ""), flush=True)
+    spec = chain_contract.prepare(run, case, chain_contract.CACHE, world_size=args.world_size,
+                                  model_name=model, prefix_events=prefix, library=library)
     if spec["faults"]:
         print(case, "SOFT v2 SHA-256", spec["sequence_sha256"], flush=True)
     count = spec["world_size"] // 8
@@ -267,6 +275,9 @@ def main(argv=None):
     parser.add_argument("--estimate-minutes", type=int, help="override estimated duration per case")
     parser.add_argument("--margin-minutes", type=int, default=30, help="extra time required per job")
     parser.add_argument("--world-size", type=int, choices=tuple(chain_contract.SEQUENCES), default=256)
+    parser.add_argument("--model", choices=chain_contract.MODELS, default="14b")
+    parser.add_argument("--library", type=Path, help="absolute sync27b/library path for custom 27b")
+    parser.add_argument("--prefix-events", type=int, help="measure only the first N A-11 faults")
     parser.add_argument("--only", metavar="CASE",
                         help="smoke (16 GPUs), t0, a single sequence, a pair, or t0 plus the first pair. "
                              "Defaults to t0 and both chains on 64/128 GPUs, A-11,B-11 on 256 GPUs.")
@@ -284,6 +295,12 @@ def main(argv=None):
         args.only = pair if args.world_size == 256 else first
     if args.only not in choices:
         parser.error(f"--world-size {args.world_size} expects --only from {choices}")
+    if args.model != "14b" and args.only not in ("t0", sequences[0]):
+        parser.error("model controls require --only t0 or the scale's A-11 sequence")
+    if args.prefix_events is not None and (args.only != sequences[0] or not 0 < args.prefix_events < args.world_size//8):
+        parser.error("prefix requires a strict nonempty A-11 prefix")
+    if (args.model == "27b") != bool(args.library):
+        parser.error("--library /absolute/path/to/sync27b/library is required only for 27b")
     if args.margin_minutes < 0 or (args.estimate_minutes is not None and args.estimate_minutes <= 0):
         parser.error("expected a positive estimate and nonnegative margin in minutes")
     if args.jobids is None and args.jobid is None:
@@ -304,16 +321,21 @@ def main(argv=None):
             or root == chain_contract.CACHE):
         parser.error(f"use a dedicated direct subdirectory of {RUNS} outside the repository without symlinks")
     checkout(args.expected_commit)
+    space(RUNS)
+    identity = dict(commit=args.expected_commit)
+    if args.model != "14b" or args.prefix_events is not None:
+        identity.update(model=args.model, prefix_events=args.prefix_events,
+                        calibration_sha256=file_hash(chain_contract.calibration_path(args.model, args.library)))
     if not root.exists():
         if args.resume:
             parser.error("--resume requires an existing experiment")
         root.mkdir(mode=0o700)
-        write(root / "resihp-chain.json", dict(commit=args.expected_commit))
+        write(root / "resihp-chain.json", identity)
     import fcntl
     with (root / "resihp-chain.json").open("r+", encoding="utf-8") as manifest:
         fcntl.flock(manifest, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if json.load(manifest) != dict(commit=args.expected_commit):
-            raise ValueError("different checkout for this experiment")
+        if json.load(manifest) != identity:
+            raise ValueError("different checkout, model, calibration or prefix for this experiment")
         print("Login PID", os.getpid(), flush=True)
         run_cases(args, root)
 
