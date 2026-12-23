@@ -153,11 +153,9 @@ def _run(loaded, device, spec, log, hashes):
     ctl = ControlPlane.initialize(vocab_size=c.vocab, sequence_length=c.seq, memory_budget=c.memory_budget_bytes)
     capacity = None
     if gpu:
-        if spec["faults"] != events(spec["case_id"], c.world_size)[:spec.get("prefix_events")]:
+        if spec["faults"] != events(spec["case_id"], c.world_size):
             raise ValueError("run events differ from the signed SOFT stream")
-        if train_config(spec["case_id"], os.path.dirname(c.cache), world_size=c.world_size,
-                        model_name=spec["model_name"], prefix_events=spec.get("prefix_events"),
-                        library=spec.get("chain_library")) != c:
+        if train_config(spec["case_id"], os.path.dirname(c.cache), world_size=c.world_size) != c:
             raise ValueError("training options differ from the frozen chain contract")
         for name, value in spec["env"].items():
             if os.environ.get(name) != value:
