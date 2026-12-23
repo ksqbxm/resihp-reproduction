@@ -464,7 +464,7 @@ def build_plan(
     capacities = {}
     if config.chain:
         from .chain_capacity import replica_capacities
-        capacities = replica_capacities(stages)
+        capacities = replica_capacities(stages, config)
     topology = DPTopology(
         config=config,
         stages=tuple(

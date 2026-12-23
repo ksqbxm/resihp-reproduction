@@ -50,7 +50,8 @@ def _probe(job, size, hosts, commands):
         states[fields[0]] = fields[1]
     if set(states) != set(nodes):
         raise ValueError("check_idle.py did not report exactly the allocation nodes")
-    return sorted(n for n in nodes if states[n] == "TRUE_IDLE")
+    # This host reports TRUE_IDLE but its damaged Docker network cannot start a container.
+    return sorted(n for n in nodes if states[n] == "TRUE_IDLE" and n != "a14r4n15")
 
 
 def select(jobids, count, min_seconds, preferred, *, split_smoke=False):

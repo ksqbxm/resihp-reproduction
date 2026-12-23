@@ -96,7 +96,7 @@ class ChainClock:
             from .chain_contract import resolve_fault
 
             step, active, victims = json.loads(store.get(key))
-            expected = resolve_fault(active, self.targets, event.kind, event.u)
+            expected = resolve_fault(active, self.targets, event.kind, event.u, event.target_ranks)
             low, high = (20, 20) if not self.index else (self.last + 6, self.last + 9)
             if not low <= step <= high or victims != expected["failed_ranks"]:
                 raise ValueError("chain cut differs from the frozen schedule")

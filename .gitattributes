@@ -1,3 +1,5 @@
 scripts/launch_dcu.sh text eol=lf
 contracts/resihp_chain/faults/* text eol=lf
 contracts/resihp_chain/faults/v2/* -text
+contracts/resihp_chain/calibration_*.json text eol=lf
+contracts/burst_v2.json text eol=lf

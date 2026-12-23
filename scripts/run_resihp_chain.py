@@ -1,9 +1,8 @@
-"""Run ResiHP smoke, T0 and segmented 14B chains in specified Slurm allocations."""
+"""Run ResiHP smoke, T0 and segmented Qwen3 chains in specified Slurm allocations."""
 
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -12,13 +11,12 @@ import sys
 import tarfile
 import time
 import uuid
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from resihp import chain_contract, chain_gpu_smoke, chain_nodes, chain_report, chain_steps
+from resihp import chain_capacity, chain_contract, chain_gpu_smoke, chain_nodes, chain_report, chain_steps
 from resihp.sample_cache import file_hash
-
 
 RUNS = chain_contract.CACHE.parent
 
@@ -121,9 +119,16 @@ def execute(run, case, args):
     sha = args.expected_commit
     for name in ("nodes", "logs", "rdzv", "measurements"):
         (run / name).mkdir()
-    spec = chain_contract.prepare(run, case, chain_contract.CACHE, world_size=args.world_size)
+    model = getattr(args, "model", "14b")
+    if case in chain_contract.BURST_CASE.values():
+        checks = chain_capacity.preflight(args.world_size, model, only=case)
+        write(run / "cpu_preflight.json", checks)
+        print("Burst preflight OK", case, model, "active", checks["active"],
+              "steady GiB", checks["steady_bytes"]/2**30, "recovery GiB", checks["recovery_bytes"]/2**30,
+              flush=True)
+    spec = chain_contract.prepare(run, case, chain_contract.CACHE, world_size=args.world_size, model_name=model)
     if spec["faults"]:
-        print(case, "SOFT v2 SHA-256", spec["sequence_sha256"], flush=True)
+        print(case, "Fault contract SHA-256", spec["sequence_sha256"], flush=True)
     count = spec["world_size"] // 8
     last = max((f.stat().st_mtime for pattern in ("*/status.json", "w*/*/status.json")
                 for f in args.output_root.glob(pattern)), default=0)
@@ -267,8 +272,9 @@ def main(argv=None):
     parser.add_argument("--estimate-minutes", type=int, help="override estimated duration per case")
     parser.add_argument("--margin-minutes", type=int, default=30, help="extra time required per job")
     parser.add_argument("--world-size", type=int, choices=tuple(chain_contract.SEQUENCES), default=256)
+    parser.add_argument("--model", choices=chain_contract.MODELS, default="14b")
     parser.add_argument("--only", metavar="CASE",
-                        help="smoke (16 GPUs), t0, a single sequence, a pair, or t0 plus the first pair. "
+                        help="smoke, t0, sequence(s), or the scale-specific S8/S16/S32 burst. "
                              "Defaults to t0 and both chains on 64/128 GPUs, A-11,B-11 on 256 GPUs.")
     parser.add_argument("--resume", action="store_true", help="skip verified cases and restart interrupted chains")
     args = parser.parse_args(argv)
@@ -277,13 +283,15 @@ def main(argv=None):
     sequences = chain_contract.SEQUENCES[args.world_size]
     pair = ",".join(sequences[:2])
     first = "t0," + pair
-    choices = ("smoke", "t0", *sequences, pair, first)
+    choices = ("smoke", "t0", *sequences, pair, first, chain_contract.BURST_CASE[args.world_size])
     if args.world_size == 256:
         choices += ("A-22,A-33",)
     if args.only is None:
         args.only = pair if args.world_size == 256 else first
     if args.only not in choices:
         parser.error(f"--world-size {args.world_size} expects --only from {choices}")
+    if args.model != "14b" and args.only != chain_contract.BURST_CASE[args.world_size]:
+        parser.error("model controls require the scale-specific S8/S16/S32 burst")
     if args.margin_minutes < 0 or (args.estimate_minutes is not None and args.estimate_minutes <= 0):
         parser.error("expected a positive estimate and nonnegative margin in minutes")
     if args.jobids is None and args.jobid is None:
@@ -304,16 +312,21 @@ def main(argv=None):
             or root == chain_contract.CACHE):
         parser.error(f"use a dedicated direct subdirectory of {RUNS} outside the repository without symlinks")
     checkout(args.expected_commit)
+    space(RUNS)
+    identity = dict(commit=args.expected_commit)
+    if args.only in chain_contract.BURST_CASE.values():
+        identity.update(model=args.model, case=args.only, sequence_sha256=chain_contract.BURST_SHA,
+                        calibration_sha256=file_hash(chain_contract.calibration_path(args.model)))
     if not root.exists():
         if args.resume:
             parser.error("--resume requires an existing experiment")
         root.mkdir(mode=0o700)
-        write(root / "resihp-chain.json", dict(commit=args.expected_commit))
+        write(root / "resihp-chain.json", identity)
     import fcntl
     with (root / "resihp-chain.json").open("r+", encoding="utf-8") as manifest:
         fcntl.flock(manifest, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if json.load(manifest) != dict(commit=args.expected_commit):
-            raise ValueError("different checkout for this experiment")
+        if json.load(manifest) != identity:
+            raise ValueError("different checkout, model, calibration or case for this experiment")
         print("Login PID", os.getpid(), flush=True)
         run_cases(args, root)
 

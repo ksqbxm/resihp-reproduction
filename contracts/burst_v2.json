@@ -1,0 +1,133 @@
+{
+  "schema_version": 3,
+  "id": "paper-burst-v2",
+  "gpus_per_node": 8,
+  "repair": false,
+  "seed": 1234,
+  "mbs": 1,
+  "seq_length": 2048,
+  "padded_vocab_size": 152576,
+  "initial_steps": 20,
+  "aftershock_steps": 2,
+  "steady_steps": [
+    3,
+    6
+  ],
+  "cv_limit": 0.03,
+  "models": [
+    "8b",
+    "14b",
+    "32b"
+  ],
+  "scales": {
+    "64": {
+      "gbs": 256,
+      "mtti_s": 2400,
+      "lr_decay_iters": 92,
+      "cases": [
+        "S8"
+      ]
+    },
+    "128": {
+      "gbs": 512,
+      "mtti_s": 1200,
+      "lr_decay_iters": 164,
+      "cases": [
+        "S16"
+      ]
+    },
+    "256": {
+      "gbs": 1024,
+      "mtti_s": 600,
+      "lr_decay_iters": 308,
+      "cases": [
+        "S32"
+      ]
+    }
+  },
+  "cases": {
+    "S8": [
+      {
+        "fault_index": 1,
+        "kind": "node_failure",
+        "target_ranks": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "offset": 0.20239074186485384
+      }
+    ],
+    "S16": [
+      {
+        "fault_index": 1,
+        "kind": "multi_node_failure",
+        "target_ranks": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47
+        ],
+        "offset": 0.20239074186485384
+      }
+    ],
+    "S32": [
+      {
+        "fault_index": 1,
+        "kind": "multi_node_failure",
+        "target_ranks": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          72,
+          73,
+          74,
+          75,
+          76,
+          77,
+          78,
+          79,
+          104,
+          105,
+          106,
+          107,
+          108,
+          109,
+          110,
+          111
+        ],
+        "offset": 0.20239074186485384
+      }
+    ]
+  }
+}

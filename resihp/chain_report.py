@@ -222,7 +222,8 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
     if "injection" in spec:
         out["fault_injection"] = spec["injection"]
     for key in ("config_id", "workload_id", "execution_contract_digest", "soft_commit",
-                "sequence_sha256", "calibration_sha256", "recovery_limit_gib", "overlap_grad_reduce", "stream_source"):
+                "sequence_sha256", "calibration_sha256", "recovery_limit_gib", "overlap_grad_reduce",
+                "stream_source", "fault_stream_version", "model_name"):
         if key in spec:
             out[key] = spec[key]
     _check(spec.get("cache_sha256", receipt["cache_sha256"]) == receipt["cache_sha256"],
@@ -278,8 +279,9 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
         _check(start == len(steps)+1 and stop > start, f"bad boundary at fault {k}")
         if soft_table is None:
             # Reconstruct the physical cut from the last committed layout, before applying the next one.
-            mapped = resolve_fault(active, set(range(world)) - alive, frozen["kind"], frozen["u"])
-            _check(plan["kind"] == frozen["kind"] and plan["u"] == frozen["u"]
+            mapped = resolve_fault(active, set(range(world)) - alive, frozen["kind"], frozen.get("u"),
+                                   frozen.get("target_ranks"))
+            _check(plan["kind"] == frozen["kind"] and plan["u"] == frozen.get("u")
                    and all(plan[field] == value for field, value in mapped.items()),
                    f"fault {k} differs from mapped stream")
             _check(math.isfinite(plan["predicted_step_s"]) and plan["predicted_step_s"] > 0,
@@ -289,6 +291,9 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
             original = spec["faults"][k-1]
             _check(original["kill_ranks"] == plan["failed_ranks"] and original["offset"] == frozen["offset"],
                    f"SOFT smoke fault {k} differs from its trace")
+        if spec.get("fault_stream_version") == 3:
+            _check(k == 1 and start == 21 and mark["target_ranks"] == frozen["target_ranks"],
+                   "expected one signed burst at step 21")
         failed = set(plan["failed_ranks"])
         victims = failed & active
         _check(victims and failed <= alive and mark["requested_offset"] == frozen["offset"]
@@ -353,7 +358,7 @@ def _reduce(out, spec, receipt, lines, soft_table=None):
             recovery_peak=peak(start, start+1), aftershock_peak=peak(start+1, start+3),
             steady_peak=peak(start+3, stop), **cost))
         if soft_table is None:
-            out["faults"][-1].update(u=frozen["u"], target_ranks=plan["target_ranks"],
+            out["faults"][-1].update(u=frozen.get("u"), target_ranks=plan["target_ranks"],
                                      active_count_before=plan["active_count_before"],
                                      previously_failed_ranks=plan["previously_failed_ranks"],
                                      detect_s=phases["detect_s"], planning_s=timings[k]["planning_s"])
@@ -427,6 +432,9 @@ def _publish(run, out):
              "各副本独立使用近似 min–max 重切，分层不计 lm_head，未在 DP 副本上统一求解（8A）。",
              "", "异构布局下按逻辑参数分片将对应持有者分组，在本地反向结束后、Adam 更新前执行同步 FP32 all-reduce，"
              "耗时计入提交间隔及稳态步长。", "", "## 测量结果", ""]
+    if out.get("fault_stream_version") == 3:
+        lines += ["burst-v2 统一在第 21 步触发一次故障。目标节点的全部训练进程在同一通信安全点退出，"
+                  "节点代理和控制面保留。", ""]
     if "failure_reason" in out:
         lines.append(f"失败事件 {out['failed_fault_index']}，{out['failure_reason']}")
     if "t0" in out:
@@ -474,7 +482,8 @@ def report(run: Path) -> dict:
             raw = (run / "fault_sequence.json").read_bytes()
             _check(raw == stream_bytes(spec["case_id"])
                    and hashlib.sha256(raw).hexdigest() == spec["sequence_sha256"]
-                   and json.loads(raw)["events"] == spec["faults"], "SOFT v2 evidence mismatch")
+                   and events(spec["case_id"], spec["world_size"]) == spec["faults"],
+                   "SOFT fault sequence evidence mismatch")
         receipt = json.loads((meta / "shared_samples.json").read_bytes())
         with (meta / "events.jsonl").open(encoding="utf-8") as stream:
             _reduce(out, spec, receipt, stream)

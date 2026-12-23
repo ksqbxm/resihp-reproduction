@@ -82,7 +82,7 @@ def _window(ctl, step, durations, final):
 
 def _cut(ctl, event, step, reference, plan, failed, device, log):
     k, offset = event.fault_index, event.offset
-    hit = resolve_fault(plan.active_ranks, failed, event.kind, event.u)
+    hit = resolve_fault(plan.active_ranks, failed, event.kind, event.u, event.target_ranks)
     victims = hit["failed_ranks"]
     signal = []
     timer = threading.Timer(offset * reference, lambda: signal.append(time.perf_counter()))
@@ -155,7 +155,8 @@ def _run(loaded, device, spec, log, hashes):
     if gpu:
         if spec["faults"] != events(spec["case_id"], c.world_size):
             raise ValueError("run events differ from the signed SOFT stream")
-        if train_config(spec["case_id"], os.path.dirname(c.cache), world_size=c.world_size) != c:
+        if train_config(spec["case_id"], os.path.dirname(c.cache), world_size=c.world_size,
+                        model_name=spec["model_name"]) != c:
             raise ValueError("training options differ from the frozen chain contract")
         for name, value in spec["env"].items():
             if os.environ.get(name) != value:
